@@ -221,6 +221,13 @@ def _text(value: object) -> str:
 
 def decode_hdf5(content: bytes, area: RadarArea = METROPOLE) -> RadarFrame:
     """L'image d'un fichier mosaïque `LAME_D_EAU` à 500 m de cette zone. `ValueError` si le fichier n'est pas celui qu'on sait lire."""
+    end, data = read_hdf5(content, area)
+    return RadarFrame(end=end, classes=classify(data), area=area)
+
+
+def read_hdf5(content: bytes, area: RadarArea = METROPOLE) -> tuple[datetime, np.ndarray]:
+    """La fin du cumul et l'image brute (`ACRR`, uint16 en 0,01 mm) d'un fichier `LAME_D_EAU` à 500 m de cette zone (pour la
+    pluie prolongée des îles, `app/radar_nowcast.py`). `ValueError` si le fichier n'est pas celui qu'on sait lire."""
     import h5py  # import tardif : la bibliothèque est lourde et seul ce chemin s'en sert
 
     try:
@@ -248,7 +255,7 @@ def decode_hdf5(content: bytes, area: RadarArea = METROPOLE) -> RadarFrame:
             raise ValueError(f"champ absent du fichier : {exc}") from exc
     if data.shape != (area.rows, area.cols) or data.dtype != np.uint16:
         raise ValueError("image inattendue")
-    return RadarFrame(end=end, classes=classify(data), area=area)
+    return end, data
 
 
 # ------------------------------------------------------------------------------------------------ tuiles

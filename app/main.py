@@ -68,6 +68,9 @@ from app.models import (
     RadarFrameInfo,
     RadarFramesResponse,
     RadarLegendClass,
+    RadarNowcastMotion,
+    RadarNowcastResponse,
+    RadarNowcastStep,
     RainNowcastBlock,
     RainNowcastFrameInfo,
     RainNowcastFramesResponse,
@@ -80,6 +83,13 @@ from app.models import (
 from app.piaf_grid import grid_bounds, piaf_tile_png
 from app.quota import SharedQuota
 from app.radar_grid import AREAS, MAX_ZOOM, METROPOLE, MIN_ZOOM, legend, tile_png
+from app.radar_nowcast import ATTRIBUTION as NOWCAST_ATTRIBUTION
+from app.radar_nowcast import ISLANDS as NOWCAST_ISLANDS
+from app.radar_nowcast import MIN_MM_H as NOWCAST_MIN_MM_H
+from app.radar_nowcast import SOURCE_MODEL as NOWCAST_SOURCE_MODEL
+from app.radar_nowcast import STEP_S as NOWCAST_STEP_S
+from app.radar_nowcast import STEPS as NOWCAST_STEPS
+from app.radar_nowcast import NowcastStore, OutsideError, speed_and_origin
 from app.security import ApiKeyMiddleware
 from app.services.weather import WeatherAggregatorService
 from app.tile_cache import TileCache, piaf_key, radar_key
@@ -152,12 +162,17 @@ def create_app(
         # Un collecteur par zone ; la métropole garde le dossier d'avant (`radar/`), les autres ont `radar/<zone>/`.
         wanted = [name.strip() for name in cfg.radar_areas.split(",") if name.strip() in AREAS] or [METROPOLE.slug]
         radars: dict[str, RadarCollector] = {}
+        nowcast_areas = {name.strip() for name in cfg.radar_nowcast_areas.split(",")} & set(NOWCAST_ISLANDS)
+        nowcasts: dict[str, NowcastStore] = {}
         for slug in dict.fromkeys(wanted):
             area = AREAS[slug]
             directory = radar_dir if area is METROPOLE else radar_dir / area.slug
+            if slug in nowcast_areas:
+                nowcasts[slug] = NowcastStore(directory / "nowcast", area)
             radars[slug] = RadarCollector(
-                client, RadarStore(directory, keep_seconds=cfg.radar_keep_minutes * 60, area=area), cfg, area
+                client, RadarStore(directory, keep_seconds=cfg.radar_keep_minutes * 60, area=area), cfg, area, nowcasts.get(slug)
             )
+        app_instance.state.radar_nowcasts = nowcasts
         # La métropole reste toujours servie (ses routes d'avant) : sans image si elle n'est pas dans la liste.
         radars.setdefault(METROPOLE.slug, RadarCollector(client, RadarStore(radar_dir, keep_seconds=cfg.radar_keep_minutes * 60), cfg))
         app_instance.state.radars = radars
@@ -300,6 +315,18 @@ def create_app(
                 age_seconds=None if newest is None else max(0, int(datetime.now(UTC).timestamp() - newest)),
                 last_error=radar.last_error,
             )
+            nowcast = radar.nowcast
+            if nowcast is not None:
+                now_s = datetime.now(UTC).timestamp()
+                latest = nowcast.latest(now_s)
+                kept = nowcast.epochs()
+                sources[f"vigie-radar-nowcast-{slug}"] = SourceStatus(
+                    status="fresh" if latest is not None else ("stale" if kept else "unavailable"),
+                    provider=f"vigie-radar-nowcast-{slug}",
+                    updated_at=datetime.fromtimestamp(kept[-1], tz=UTC) if kept else None,
+                    age_seconds=max(0, int(now_s - kept[-1])) if kept else None,
+                    last_error=radar.nowcast_error,
+                )
 
         aromepi: AromePiCollector = request.app.state.aromepi
         latest_run = await run_in_threadpool(aromepi.store.latest)
@@ -732,6 +759,50 @@ def create_app(
     async def get_radar_area_frames(request: Request, response: Response, area: str) -> RadarFramesResponse:
         """Les images d'une mosaïque radar (`france`, `antilles`, `reunion`, `new-caledonia`) gardées, toutes les 5 minutes."""
         return frames_of(request, response, area)
+
+    @app.get("/v1/radar/{area}/nowcast", response_model=RadarNowcastResponse, tags=["Radar"])
+    async def get_radar_area_nowcast(
+        request: Request,
+        response: Response,
+        area: str,
+        lat: float = Query(..., ge=-90, le=90),
+        lon: float = Query(..., ge=-180, le=180),
+    ) -> RadarNowcastResponse:
+        """La pluie des 30 prochaines minutes en un point des îles (Martinique, Guadeloupe) : la dernière image radar prolongée par
+        le mouvement des averses mesuré sur les 30 dernières minutes, 6 pas de 5 min (0 sous 0,5 mm/h). Rien au-delà de 30 min."""
+        nowcast: NowcastStore | None = request.app.state.radar_nowcasts.get(area)
+        if nowcast is None:
+            raise HTTPException(status_code=404, detail="Pas de pluie prolongée pour cette zone : " + ", ".join(request.app.state.radar_nowcasts) + ".")
+        try:
+            point = await run_in_threadpool(nowcast.forecast, lat, lon, datetime.now(UTC).timestamp())
+        except OutsideError as exc:
+            raise HTTPException(status_code=404, detail=f"Point hors des îles servies ({exc}).") from exc
+        if point is None:
+            raise HTTPException(status_code=503, detail="Pas d'image radar récente pour prolonger la pluie.")
+        speed, origin = speed_and_origin(point.vec)
+        response.headers["Cache-Control"] = "public, max-age=60"
+        end = point.radar_epoch
+        return RadarNowcastResponse(
+            area=area,
+            island=point.island,
+            latitude=lat,
+            longitude=lon,
+            radar_time=datetime.fromtimestamp(end, tz=UTC),
+            interval_minutes=NOWCAST_STEP_S // 60,
+            horizon_minutes=NOWCAST_STEPS * NOWCAST_STEP_S // 60,
+            min_mm_h=NOWCAST_MIN_MM_H,
+            steps=[
+                RadarNowcastStep(
+                    start=datetime.fromtimestamp(end + k * NOWCAST_STEP_S, tz=UTC),
+                    end=datetime.fromtimestamp(end + (k + 1) * NOWCAST_STEP_S, tz=UTC),
+                    mm_h=rate,
+                )
+                for k, rate in enumerate(point.rates_mm_h)
+            ],
+            motion=RadarNowcastMotion(state=point.state, speed_kmh=speed, from_deg=origin),
+            source_model=NOWCAST_SOURCE_MODEL,
+            attribution=NOWCAST_ATTRIBUTION,
+        )
 
     @app.get("/v1/radar/{area}/tiles/{epoch}/{z}/{x}/{y}.png", tags=["Radar"], response_class=Response)
     async def get_radar_area_tile(request: Request, area: str, epoch: int, z: int, x: int, y: int) -> Response:

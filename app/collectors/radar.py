@@ -27,7 +27,8 @@ import httpx
 import numpy as np
 
 from app.config import Settings, redact_secret
-from app.radar_grid import METROPOLE, RadarArea, RadarFrame, decode_hdf5
+from app.radar_grid import METROPOLE, RadarArea, RadarFrame, classify, read_hdf5
+from app.radar_nowcast import NowcastStore
 
 try:  # pragma: no cover - dépend du système
     import fcntl
@@ -153,10 +154,20 @@ def parse_validity(doc: object) -> int:
 class RadarCollector:
     """Lit la mosaïque quand une nouvelle image est publiée."""
 
-    def __init__(self, client: httpx.AsyncClient, store: RadarStore, settings: Settings, area: RadarArea = METROPOLE) -> None:
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        store: RadarStore,
+        settings: Settings,
+        area: RadarArea = METROPOLE,
+        nowcast: NowcastStore | None = None,
+    ) -> None:
         self._client = client
         self.store = store
         self.area = area
+        # Les îles dont la pluie est prolongée de 30 min (`app/radar_nowcast.py`) : leurs mm sont gardés à chaque image.
+        self.nowcast = nowcast
+        self.nowcast_error: str | None = None
         # L'adresse de la métropole est réglable (`METEOFRANCE_RADAR_URL`) ; les autres zones n'en changent que le nom de la zone.
         self._url = settings.radar_observation_url.replace(f"/mosaiques/{METROPOLE.dpradar}/", f"/mosaiques/{area.dpradar}/")
         self._settings = settings
@@ -208,9 +219,17 @@ class RadarCollector:
             f"{self._url}/produit", params={"maille": 500}, headers=headers, timeout=60.0
         )
         resp.raise_for_status()
-        frame = decode_hdf5(resp.content, self.area)
+        end, data = read_hdf5(resp.content, self.area)
+        frame = RadarFrame(end=end, classes=classify(data), area=self.area)
         self.store.save(frame)
         self.store.purge(now)
+        if self.nowcast is not None:
+            try:
+                self.nowcast.add(frame.epoch, data, now)
+                self.nowcast_error = None
+            except Exception as exc:  # la pluie prolongée ne doit jamais coûter l'image radar
+                self.nowcast_error = f"{type(exc).__name__}: {exc}"[:300]
+                log.warning("pluie prolongée %s : %s", self.area.slug, self.nowcast_error)
         self.last_success_at = now
         self.last_error = None
         return True
