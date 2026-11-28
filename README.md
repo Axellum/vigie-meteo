@@ -33,6 +33,7 @@ C'est la source météo interne de [Vigie](https://github.com/Axellum/vigie-api)
 | `GET /v1/radar/{area}/frames` | La même chose pour une zone : `france`, `antilles`, `reunion` ou `new-caledonia` (404 sinon, 503 sans image) |
 | `GET /v1/radar/tiles/{epoch}/{z}/{x}/{y}.png` | Tuile PNG 256 px (Web Mercator, zooms 3 à 10) d'une image radar de la métropole, classes d'intensité en couleurs, transparente sans pluie ; l'adresse porte la date de l'image : réponse immuable |
 | `GET /v1/radar/{area}/tiles/{epoch}/{z}/{x}/{y}.png` | La même chose pour une zone d'outre-mer (ou `france`) |
+| `GET /v1/radar/antilles/nowcast?lat=&lon=` | Pluie des 30 prochaines minutes en un point de la Martinique ou de l'archipel de la Guadeloupe : la dernière image radar prolongée par le mouvement des averses, 6 pas de 5 min en mm/h (0 sous 0,5 mm/h, null hors couverture des radars), mouvement mesuré (`measured`, `kept`, `none`) ; 404 hors des îles servies, 503 sans image de moins de 15 min. Rien au-delà de 30 min |
 | `GET /v1/health` | État de la base SQLite et des circuits breakers |
 
 ### Cache SQLite : appels partagés et purge
@@ -46,6 +47,17 @@ dès qu'une nouvelle est publiée (date lue dans un petit document JSON avant le
 de la base, ~230 Ko par image, `METEO_RADAR_KEEP_MINUTES`, 180 par défaut) et les tuiles sont calculées à la demande
 (`app/radar_grid.py` : projection stéréographique polaire de la métropole et Mercator des trois zones d'outre-mer, écrites en numpy, pas de pyproj ; une zone a son dossier `radar/<zone>/`, la métropole garde `radar/`). Deux requêtes toutes les 5 minutes par zone, soit 8 pour les quatre. `METEO_RADAR_ENABLED=0` coupe les tâches, `METEO_RADAR_AREAS` (défaut `france,antilles,reunion,new-caledonia`) choisit les zones lues.
 Source : Météo-France, Licence Ouverte 2.0 (jeu « Package Radar » de data.gouv.fr) ; crédit dans `/v1/radar/frames`.
+
+**Pluie de la demi-heure aux Antilles** (`app/radar_nowcast.py`, `/v1/radar/antilles/nowcast`) : à chaque image ANTILLES, la passerelle
+garde aussi ses mm (`ACRR`) dans une fenêtre de 160 km autour des deux îles (`radar/antilles/nowcast/`, 45 min gardées, ~10 à 100 Ko
+par image) et y mesure le mouvement des averses de chaque île (corrélation croisée par FFT entre l'image et celles de t-15 et t-30 min,
+sur un carré de 256 km réduit à 1 km, deux passes, moyenné avec le run d'avant). La pluie d'un point à +5... +30 min est lue dans la
+dernière image en remontant ce mouvement (moyenne de 3 x 3 pixels) ; sous 0,5 mm/h le pas est dit sec. Méthode et seuil du banc
+« pluie dans l'heure aux Antilles » du 28/11/2026 (variante « un vecteur par île ») : de 0 à 30 min, CSI 0,28 aux communes contre 0,14
+pour la persistance et 0,01 pour AROME-OM horaire ; au-delà, 0,05 : rien n'est annoncé après 30 min. Le code a été rejoué sur les
+140 images du banc : même verdict pluie/sec que le banc sur 99,97 % des pas, même score (CSI 0,32 contre 0,33 aux communes et
+stations). Aucune requête de plus à Météo-France. `METEO_RADAR_NOWCAST_AREAS` (défaut `antilles`, vide = coupé) ; santé :
+`vigie-radar-nowcast-antilles` dans `/v1/health`.
 
 ### Tuiles pluie dans l'heure (PIAF +1 h)
 

@@ -125,6 +125,39 @@ class RadarLegendClass(BaseModel):
     alpha: float = Field(..., description="Opacité propre de la couleur dans les tuiles (0 à 1).")
 
 
+class RadarNowcastStep(BaseModel):
+    """Un pas de 5 min de la pluie prolongée."""
+
+    start: datetime
+    end: datetime
+    mm_h: float | None = Field(..., description="Intensité moyenne prévue (mm/h), 0 sous `min_mm_h` ; null hors couverture des radars.")
+
+
+class RadarNowcastMotion(BaseModel):
+    """Le mouvement des averses de l'île, mesuré sur les dernières images."""
+
+    state: str = Field(..., description="`measured` (mesuré à cette image), `kept` (repris d'une mesure de moins de 30 min) ou `none` (rien de mesurable : la pluie reste en place).")
+    speed_kmh: float
+    from_deg: float | None = Field(default=None, description="D'où viennent les averses (degrés, 0 = nord) ; null à l'arrêt.")
+
+
+class RadarNowcastResponse(BaseModel):
+    """La pluie des 30 prochaines minutes en un point des îles (`GET /v1/radar/{area}/nowcast`)."""
+
+    area: str
+    island: str
+    latitude: float
+    longitude: float
+    radar_time: datetime = Field(..., description="Fin des 5 minutes de cumul de l'image prolongée (UTC) ; le premier pas commence là.")
+    interval_minutes: int = 5
+    horizon_minutes: int = 30
+    min_mm_h: float = Field(..., description="Sous cette intensité, le pas est dit sec (seuil du banc qui a mesuré la qualité).")
+    steps: list[RadarNowcastStep]
+    motion: RadarNowcastMotion
+    source_model: str
+    attribution: str
+
+
 class RadarFramesResponse(BaseModel):
     """Les images radar gardées (`GET /v1/radar/{area}/frames`), de la plus ancienne à la plus récente."""
 

@@ -209,6 +209,7 @@ def test_vigilance_and_observation_routes_are_gone(tmp_path: Path) -> None:
             "meteofrance-radar-antilles",
             "meteofrance-radar-reunion",
             "meteofrance-radar-new-caledonia",
+            "vigie-radar-nowcast-antilles",
             "meteofrance-aromepi",
             "meteofrance-aromeom",
             "meteofrance-dpclim",

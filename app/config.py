@@ -66,6 +66,9 @@ class Settings(BaseSettings):
     radar_keep_minutes: int = Field(default=180, ge=15, le=1440, alias="METEO_RADAR_KEEP_MINUTES")
     # Les mosaïques lues (noms de nos adresses, séparés par des virgules) : la métropole et les trois zones d'outre-mer de DPRadar.
     radar_areas: str = Field(default="france,antilles,reunion,new-caledonia", alias="METEO_RADAR_AREAS")
+    # Les zones dont la pluie des îles est prolongée de 30 min par le mouvement des averses (`app/radar_nowcast.py`, aucune
+    # requête de plus) : les Antilles seulement (banc du 28/11/2026). Vide = coupé.
+    radar_nowcast_areas: str = Field(default="antilles", alias="METEO_RADAR_NOWCAST_AREAS")
 
     # AROME-PI (prévision immédiate, WCS `aromepi/1.0`) : grêle, rafales, visibilité et type de précipitation, 24 échéances de 15 min.
     # Un run par heure, publié ~20 min après son heure (relevé le 18/11/2026) ; une échéance par requête (96 requêtes par run).
