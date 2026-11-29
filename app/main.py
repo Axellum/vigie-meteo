@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 import sqlite3
+import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -13,6 +14,7 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
@@ -115,6 +117,31 @@ async def purge_cache_forever(cache: CacheStore, cfg: Settings) -> None:
         except sqlite3.Error as exc:  # une base occupée ou illisible : on réessaie au prochain tour
             log.warning("purge du cache SQLite en échec : %s", exc)
         await asyncio.sleep(cfg.cache_purge_interval_seconds)
+
+
+def proxy_cache_control(status: SourceStatus, ttl_seconds: int) -> str:
+    """`Cache-Control` d'un proxy Open-Meteo : le temps qui reste à l'entrée du cache (sa durée moins son âge) ; une réponse
+    périmée (servie en panne) n'est pas gardée par le client, qui redemandera."""
+    if status.status != "fresh":
+        return "no-cache"
+    return f"public, max-age={max(0, ttl_seconds - (status.age_seconds or 0))}"
+
+
+def ready_until(now: float, max_age: int) -> float:
+    """Fin de validité d'une réponse prête : sa durée de cache HTTP (`max_age`), jamais au-delà de l'heure ronde suivante (heure du modèle)."""
+    next_hour = (int(now) // 3600 + 1) * 3600
+    return min(now + max_age, float(next_hour))
+
+
+def ready_json(body: bytes, expires_at: float, now: float) -> Response:
+    """Une réponse prête : ses octets tels quels, gardée par les clients le temps qui lui reste."""
+    remaining = max(0, int(expires_at - now))
+    return Response(content=body, media_type="application/json", headers={"Cache-Control": f"public, max-age={remaining}"})
+
+
+def render_ready(model: Any) -> bytes:
+    """Les octets qu'aurait envoyés FastAPI pour ce modèle de réponse (même encodage que `response_model`)."""
+    return JSONResponse(content=jsonable_encoder(model)).body
 
 
 def make_http_client(cfg: Settings) -> tuple[httpx.AsyncClient, SharedQuota | None]:
@@ -485,12 +512,30 @@ def create_app(
         lon: float = Query(..., ge=-180.0, le=180.0, description="Longitude WGS84."),
         days: int = Query(default=4, ge=1, le=7, description="Nombre de jours de prévision (1 à 7)."),
     ) -> UnifiedWeatherResponse:
-        """Retourne les prévisions fusionnées (AROME HD + ARPEGE) et la pluie à 1h."""
+        """Retourne les prévisions fusionnées (AROME HD + ARPEGE) et la pluie à 1h.
+
+        La réponse est gardée prête (ses octets) le temps de son `Cache-Control` et jamais au-delà de l'heure ronde : les
+        requêtes suivantes sur le même point la reçoivent telle quelle, sans relire ni réencoder la prévision. Une réponse dont
+        une source est périmée ou absente n'est pas gardée (la suivante redemande)."""
+        cache: CacheStore = request.app.state.cache
+        key = f"ready:weather:{lat!r}:{lon!r}:{days}"
+        now = time.time()
+        ready = cache.get_ready(key, now)
+        if ready is not None:
+            return ready_json(*ready, now)
         service: WeatherAggregatorService = request.app.state.weather_service
         result = await service.get_unified_weather(lat=lat, lon=lon, days=days)
         if result.sources["forecast"].status == "unavailable":
             raise HTTPException(status_code=503, detail="Source de prévision indisponible et aucun cache valide.")
-        response.headers["Cache-Control"] = f"public, max-age={min(cfg.nowcast_ttl_seconds, 180)}"
+        max_age = min(cfg.nowcast_ttl_seconds, 180)
+        response.headers["Cache-Control"] = f"public, max-age={max_age}"
+        if all(src.status not in ("stale", "unavailable") for src in result.sources.values()):
+            now = time.time()
+            expires = ready_until(now, max_age)
+            if expires > now:
+                body = render_ready(result)
+                cache.set_ready(key, body, expires)
+                return ready_json(body, expires, now)
         return result
 
     @app.get("/v1/compact", response_model=CompactWeatherResponse, tags=["Embarqué"])
@@ -500,10 +545,22 @@ def create_app(
         lat: float = Query(..., ge=-90.0, le=90.0),
         lon: float = Query(..., ge=-180.0, le=180.0),
     ) -> CompactWeatherResponse:
-        """Payload ultra-léger (< 4 Ko) optimisé pour ESP32 / LVGL / écrans domotiques."""
+        """Payload ultra-léger (< 4 Ko) optimisé pour ESP32 / LVGL / écrans domotiques (gardé prêt comme `/v1/weather`)."""
+        cache: CacheStore = request.app.state.cache
+        key = f"ready:compact:{lat!r}:{lon!r}"
+        now = time.time()
+        ready = cache.get_ready(key, now)
+        if ready is not None:
+            return ready_json(*ready, now)
         service: WeatherAggregatorService = request.app.state.weather_service
         result = await service.get_compact_weather(lat=lat, lon=lon)
         response.headers["Cache-Control"] = "public, max-age=180"
+        if not result.stale and result.temp_c is not None:
+            now = time.time()
+            expires = ready_until(now, 180)
+            body = render_ready(result)
+            cache.set_ready(key, body, expires)
+            return ready_json(body, expires, now)
         return result
 
     @app.get("/v1/rain-nowcast", response_model=RainNowcastBlock, tags=["Météo"])
@@ -893,11 +950,15 @@ def create_app(
             raise HTTPException(status_code=503, detail=f"Open-Meteo indisponible ({status.last_error}).")
         return JSONResponse(
             content=payload,
-            headers={"X-Cache-Status": status.status, "X-Cache-Age": str(status.age_seconds or 0)},
+            headers={
+                "X-Cache-Status": status.status,
+                "X-Cache-Age": str(status.age_seconds or 0),
+                "Cache-Control": proxy_cache_control(status, cfg.proxy_forecast_ttl_seconds),
+            },
         )
 
     @app.get("/v1/marine", tags=["Compatibilité Open-Meteo"])
-    async def proxy_open_meteo_marine(request: Request) -> dict[str, Any]:
+    async def proxy_open_meteo_marine(request: Request, response: Response) -> dict[str, Any]:
         """Proxy compatible Open-Meteo `/v1/marine` (MFWAM vagues, courants, SST) avec cache SQLite local."""
         om_collector: OpenMeteoCollector = request.app.state.om_collector
         params = dict(request.query_params)
@@ -906,6 +967,7 @@ def create_app(
         payload, status = await om_collector.proxy_raw_marine(params)
         if payload is None:
             raise HTTPException(status_code=503, detail=f"Open-Meteo Marine indisponible ({status.last_error}).")
+        response.headers["Cache-Control"] = proxy_cache_control(status, cfg.forecast_ttl_seconds)
         return payload
 
     return app

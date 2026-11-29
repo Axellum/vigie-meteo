@@ -23,7 +23,7 @@ C'est la source météo interne de [Vigie](https://github.com/Axellum/vigie-api)
 | `GET /v1/rain-nowcast?lat=48.85&lon=2.35` | Pluie dans l'heure PIAF (tranches de 5 min datées de leur fin ; repli AROME HD 15 min) : lue par Vigie |
 | `GET /v1/rain-nowcast/frames` | Échéances (+5 à +60 min, pas de 5 min) du run PIAF déjà en mémoire : heure du run, boîte France, légende et chemin des tuiles (503 sans run chargé) |
 | `GET /v1/rain-nowcast/tiles/{epoch}/{z}/{x}/{y}.png` | Tuile PNG 256 px (Web Mercator, zooms 3 à 10) d'une échéance PIAF en mémoire, même palette que le radar, transparente sans pluie ; `?run=` (le run lu dans `tile_path`) : immuable seulement si c'est le run qui l'a dessinée, sinon gardée 60 s, run dessiné dans `X-Piaf-Run` ; 404 hors run ou hors zooms, 503 sans run chargé |
-| `GET /v1/forecast?...` | Proxy 100 % compatible avec la signature Open-Meteo ; avec `models=meteofrance_seamless` : AROME HD puis ARPEGE Europe, variable par variable (lu par Vigie pour la météo de la France) ; en-têtes `X-Cache-Status` (`fresh` ou `stale`) et `X-Cache-Age` |
+| `GET /v1/forecast?...` | Proxy 100 % compatible avec la signature Open-Meteo ; avec `models=meteofrance_seamless` : AROME HD puis ARPEGE Europe, variable par variable (lu par Vigie pour la météo de la France) ; en-têtes `X-Cache-Status` (`fresh` ou `stale`), `X-Cache-Age` et `Cache-Control` (temps restant du cache) |
 | `GET /v1/shortterm?lat=48.85&lon=2.35` | Grêle, rafales, visibilité, type et cumul (mm) de précipitation des prochaines heures (jusqu'à 6 h, pas de 15 min) du modèle AROME-PI de Météo-France : une carte de la France par run en mémoire, 404 hors de la métropole et de la Corse, 503 sans run récent : lue par Vigie |
 | `GET /v1/overseas?lat=14.6&lon=-61.0` | Prévision horaire AROME-OM de Météo-France pour un point d'outre-mer (température, humidité, vent, rafales, pression, nébulosité, pluie ; jusqu'à +48 h ; deux runs recollés) : 404 hors des fenêtres servies, 503 sans run récent : lue par Vigie |
 | `GET /v1/station-daily?station=59343001&days=7` | Derniers jours mesurés par une station Météo-France (température minimale et maximale, pluie, vent moyen, rafale ; DPClim) : une commande par station et par jour au plus, hier après 11 h 30 UTC, 503 si le portail ne répond pas : lue par Vigie |
@@ -39,6 +39,15 @@ C'est la source météo interne de [Vigie](https://github.com/Axellum/vigie-api)
 ### Cache SQLite : appels partagés et purge
 
 Les prévisions Open-Meteo passent par un cache SQLite (`app/cache.py`, durée de vie `METEO_FORECAST_TTL_SECONDS`, 15 minutes par défaut, et `METEO_PROXY_FORECAST_TTL_SECONDS` pour `/v1/forecast` seulement, 90 secondes par défaut : l'Open-Meteo local répond en quelques millisecondes, inutile de garder plus longtemps ; entrées périmées servies en panne jusqu'à `METEO_MAX_STALE_SECONDS`, 24 h par défaut). Quand plusieurs requêtes arrivent en même temps sur une clé froide ou périmée, **un seul appel part vers la source** (par clé et adresse) : les autres attendent sa réponse, et une panne n'est comptée qu'une fois par le disjoncteur. Une tâche de fond supprime toutes les 6 h (`METEO_CACHE_PURGE_INTERVAL_SECONDS`) les entrées plus vieilles que `METEO_MAX_STALE_SECONDS`, que plus rien ne peut servir ; les relevés DPClim et la météo des forêts, qui ont leur propre renouvellement, sont conservés.
+
+**Réponses prêtes** : `/v1/weather` et `/v1/compact` gardent les octets de leur réponse (table `ready_responses` de la même base, partagée
+par les deux processus) le temps de leur `Cache-Control` (180 s) et jamais au-delà de l'heure ronde suivante : la requête suivante sur
+le même point (mêmes `lat`, `lon`, `days`) reçoit ces octets tels quels, sans relire la prévision ni la réencoder (banc local du 29/11/2026
+avec une vraie réponse Open-Meteo : 5,6 ms au lieu de 13,9 ms pour `/v1/weather`, client de test compris). Une réponse dont une source est
+périmée ou absente n'est pas gardée. Le `Cache-Control` d'une réponse prête est le temps qui lui reste.
+
+**`Cache-Control` des proxys** : `/v1/forecast` et `/v1/marine` disent le temps qui reste à leur entrée de cache (`METEO_PROXY_FORECAST_TTL_SECONDS`,
+90 s, et `METEO_FORECAST_TTL_SECONDS`, 15 min, moins son âge) ; une réponse périmée, servie en panne, est en `no-cache`.
 
 ### Radar (lame d'eau)
 
