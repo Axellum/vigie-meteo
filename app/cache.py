@@ -24,9 +24,13 @@ PRAGMAS = (
 class CacheStore:
     """Stockage clé/valeur JSON + état des circuit breakers sur SQLite WAL."""
 
+    # Les réponses prêtes expirées sont supprimées au plus une fois par minute (à l'écriture d'une autre).
+    READY_PURGE_EVERY_S = 60.0
+
     def __init__(self, db_path: str) -> None:
         self._db_path = db_path
         self._lock = threading.Lock()
+        self._ready_purged_at = 0.0
         if db_path != ":memory:":
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
@@ -48,6 +52,16 @@ class CacheStore:
                     provider TEXT NOT NULL,
                     payload_json TEXT NOT NULL,
                     updated_at_ts REAL NOT NULL
+                )
+                """
+            )
+            # Réponses prêtes (`/v1/weather`, `/v1/compact`) : les octets JSON envoyés, servis tels quels jusqu'à `expires_at_ts`.
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ready_responses (
+                    cache_key TEXT PRIMARY KEY,
+                    body BLOB NOT NULL,
+                    expires_at_ts REAL NOT NULL
                 )
                 """
             )
@@ -107,6 +121,34 @@ class CacheStore:
             )
             self._conn.commit()
         return now_ts
+
+    def get_ready(self, cache_key: str, now_ts: float | None = None) -> tuple[bytes, float] | None:
+        """Les octets d'une réponse prête et leur fin de validité, ou None si absente ou expirée."""
+        now_ts = time.time() if now_ts is None else now_ts
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT body, expires_at_ts FROM ready_responses WHERE cache_key = ? AND expires_at_ts > ?",
+                (cache_key, now_ts),
+            ).fetchone()
+        if row is None:
+            return None
+        return bytes(row["body"]), float(row["expires_at_ts"])
+
+    def set_ready(self, cache_key: str, body: bytes, expires_at_ts: float) -> None:
+        """Garde les octets d'une réponse jusqu'à `expires_at_ts` ; les réponses expirées partent au passage (une fois par minute)."""
+        now_ts = time.time()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO ready_responses (cache_key, body, expires_at_ts) VALUES (?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET body = excluded.body, expires_at_ts = excluded.expires_at_ts
+                """,
+                (cache_key, body, expires_at_ts),
+            )
+            if now_ts - self._ready_purged_at >= self.READY_PURGE_EVERY_S:
+                self._conn.execute("DELETE FROM ready_responses WHERE expires_at_ts <= ?", (now_ts,))
+                self._ready_purged_at = now_ts
+            self._conn.commit()
 
     def purge_older_than(self, max_age_seconds: float, keep_providers: tuple[str, ...] = ()) -> int:
         """Supprime les entrées plus vieilles que `max_age_seconds` (hors `keep_providers`) et rend leur nombre.
