@@ -153,8 +153,11 @@ class Settings(BaseSettings):
     # Le fichier partagé par les deux processus (défaut : `meteofrance_quota.db` à côté de la base SQLite).
     meteofrance_quota_path: str | None = Field(default=None, alias="METEOFRANCE_QUOTA_PATH")
 
-    # Cache mémoire des tuiles PNG (radar et PIAF) : borne en Mo, PAR PROCESSUS (la passerelle en lance deux). 0 = coupé.
-    tile_cache_mb: int = Field(default=32, ge=0, le=512, alias="METEO_TILE_CACHE_MB")
+    # Tuiles PNG (radar et PIAF) sur disque, partagées par les deux processus et gardées après un redémarrage (`app/tile_store.py`) :
+    # défaut `tiles/` à côté de la base SQLite. Les zooms 3 à `tiles_prerender_max_zoom` sont dessinés juste après chaque run
+    # PIAF et chaque image radar (0 = pas de pré-rendu, les tuiles sont alors dessinées et gardées à la première demande).
+    tiles_dir: str | None = Field(default=None, alias="METEO_TILES_DIR")
+    tiles_prerender_max_zoom: int = Field(default=7, ge=0, le=10, alias="METEO_TILES_PRERENDER_MAX_ZOOM")
 
     # Durées de vie du cache (TTL en secondes) et fenêtre de tolérance "stale"
     forecast_ttl_seconds: int = Field(default=900, alias="METEO_FORECAST_TTL_SECONDS")

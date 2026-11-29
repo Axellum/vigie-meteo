@@ -300,6 +300,18 @@ class CompactWeatherResponse(BaseModel):
     next_hours: list[dict[str, Any]] = Field(default_factory=list, description="Prochaines 12h condensées.")
 
 
+class TilePrerender(BaseModel):
+    """Le dernier pré-rendu de tuiles d'une sorte (`piaf`, `radar-<zone>`) fait par le processus qui répond."""
+
+    source: str  # le run PIAF ou l'image radar (époque UTC)
+    finished_at: datetime
+    tiles: int
+    drawn: int
+    empty: int
+    seconds: float
+    png_kb: int
+
+
 class HealthResponse(BaseModel):
     """État de santé global de l'API (`GET /v1/health`)."""
 
@@ -308,6 +320,8 @@ class HealthResponse(BaseModel):
     db_ok: bool
     api_key_required: bool
     sources: dict[str, SourceStatus]
+    # Informatif, sans effet sur `status` : chacun des deux processus a les siens (un seul pré-rend un dossier donné).
+    tile_prerender: dict[str, TilePrerender] = {}
 
 
 class OverseasStep(BaseModel):

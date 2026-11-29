@@ -44,7 +44,7 @@ Les prévisions Open-Meteo passent par un cache SQLite (`app/cache.py`, durée d
 
 `DPRadar/v1` (mosaïques `METROPOLE`, `ANTILLES`, `REUNION` et `NOUVELLE-CALEDONIE`, observation `LAME_D_EAU`, maille 500 m, HDF5) ne rend que la dernière image de chaque zone : une tâche de fond la lit
 dès qu'une nouvelle est publiée (date lue dans un petit document JSON avant le fichier de 2 Mo), la range sur disque (`radar/` à côté
-de la base, ~230 Ko par image, `METEO_RADAR_KEEP_MINUTES`, 180 par défaut) et les tuiles sont calculées à la demande
+de la base, ~230 Ko par image, `METEO_RADAR_KEEP_MINUTES`, 180 par défaut) et les tuiles sont pré-rendues jusqu'au zoom 7 puis calculées à la demande (voir « Tuiles sur disque »)
 (`app/radar_grid.py` : projection stéréographique polaire de la métropole et Mercator des trois zones d'outre-mer, écrites en numpy, pas de pyproj ; une zone a son dossier `radar/<zone>/`, la métropole garde `radar/`). Deux requêtes toutes les 5 minutes par zone, soit 8 pour les quatre. `METEO_RADAR_ENABLED=0` coupe les tâches, `METEO_RADAR_AREAS` (défaut `france,antilles,reunion,new-caledonia`) choisit les zones lues.
 Source : Météo-France, Licence Ouverte 2.0 (jeu « Package Radar » de data.gouv.fr) ; crédit dans `/v1/radar/frames`.
 
@@ -61,7 +61,7 @@ stations). Aucune requête de plus à Météo-France. `METEO_RADAR_NOWCAST_AREAS
 
 ### Tuiles pluie dans l'heure (PIAF +1 h)
 
-Les routes `/v1/rain-nowcast/frames` et `/v1/rain-nowcast/tiles/{epoch}/{z}/{x}/{y}.png` réutilisent directement les grilles PIAF (`PiafRun`, pas de 5 min jusqu'à +60 min) déjà gardées en mémoire pour `/v1/rain-nowcast` : aucune requête supplémentaire vers le portail Météo-France. Les deux processus de la passerelle (`uvicorn --workers 2`) ont chacun leur carte en mémoire mais **ne téléchargent un run qu'une fois** : un verrou de fichier fait télécharger l'un des deux, qui range le run dans `piaf/` à côté de la base (`app/piaf_store.py`, un `.npz` compressé par run, les 2 derniers gardés, `METEO_PIAF_DIR` et `METEO_PIAF_KEEP_RUNS`), et l'autre le relit. Si ce dossier est inutilisable, chaque processus télécharge de son côté, comme avant. Les tuiles PNG 256 px (Web Mercator, zooms 3 à 10) sont rendues à la demande (`app/piaf_grid.py`) avec la même échelle d'intensité et la même palette que la mosaïque radar ; les deux routes répondent `503` tant qu'aucun run PIAF n'a été chargé en mémoire.
+Les routes `/v1/rain-nowcast/frames` et `/v1/rain-nowcast/tiles/{epoch}/{z}/{x}/{y}.png` réutilisent directement les grilles PIAF (`PiafRun`, pas de 5 min jusqu'à +60 min) déjà gardées en mémoire pour `/v1/rain-nowcast` : aucune requête supplémentaire vers le portail Météo-France. Les deux processus de la passerelle (`uvicorn --workers 2`) ont chacun leur carte en mémoire mais **ne téléchargent un run qu'une fois** : un verrou de fichier fait télécharger l'un des deux, qui range le run dans `piaf/` à côté de la base (`app/piaf_store.py`, un `.npz` compressé par run, les 2 derniers gardés, `METEO_PIAF_DIR` et `METEO_PIAF_KEEP_RUNS`), et l'autre le relit. Si ce dossier est inutilisable, chaque processus télécharge de son côté, comme avant. Les tuiles PNG 256 px (Web Mercator, zooms 3 à 10) sont pré-rendues après chaque run jusqu'au zoom 7 et rendues à la demande au-delà, gardées sur disque (`app/piaf_grid.py`, voir « Tuiles sur disque ») avec la même échelle d'intensité et la même palette que la mosaïque radar ; les deux routes répondent `503` tant qu'aucun run PIAF n'a été chargé en mémoire (sauf une tuile demandée avec `?run=` déjà sur disque).
 Source : Météo-France, prévision immédiate PIAF (`portail-api.meteofrance.fr`) ; crédit dans `/v1/rain-nowcast/frames`.
 
 ### AROME-PI (grêle, rafales, visibilité, type de précipitation)
@@ -122,17 +122,31 @@ crochet httpx sur toute requête vers `meteofrance.fr` (les rythmes propres à c
 
 Le fichier survit à un redémarrage du conteneur (le quota déjà consommé reste compté). Le limiteur ne voit pas un autre programme qui utiliserait la même clé : c'est la raison de la marge.
 
-### Cache mémoire des tuiles (radar et PIAF)
+### Tuiles sur disque, pré-rendues (radar et PIAF)
 
-Les tuiles PNG ne sont plus redessinées à chaque requête : `app/tile_cache.py` garde les dernières en mémoire (LRU, **borné en octets**, `METEO_TILE_CACHE_MB`).
-Chacun des deux processus a le sien : la mémoire prise est au plus le double de la borne. La clé contient tout ce qui détermine l'image (produit ou zone,
-run PIAF ou date du fichier radar, fin de cumul, pas, z/x/y, style) : un nouveau run ou une nouvelle image radar ne resert jamais une ancienne tuile. Les en-têtes de cache HTTP ne changent pas.
+Les tuiles PNG sont gardées **sur disque** (`app/tile_store.py`, `tiles/` à côté de la base, `METEO_TILES_DIR`), partagées par les deux processus et
+toujours là après un redémarrage : `tiles/style-<palette>/piaf/<run>/<échéance>/<z>/<x>/<y>.png` et `tiles/style-<palette>/radar/<zone>/<image>-<date du fichier>/<z>/<x>/<y>.png`
+(une tuile sans pluie est un fichier vide). Tout ce qui décide de l'image est dans le chemin : un nouveau run ou une nouvelle image radar ne resert jamais une ancienne tuile.
+
+Juste après chaque nouveau run PIAF et chaque nouvelle image radar (les quatre zones), un fil de priorité basse dessine les zooms 3 à 7
+(`METEO_TILES_PRERENDER_MAX_ZOOM`) de toute la zone couverte, pour toutes les échéances ; les zooms 8 à 10 sont dessinés à la première demande puis
+gardés au même endroit. Un verrou de fichier fait travailler un seul des deux processus. Le dossier du run PIAF précédent est supprimé quand le
+suivant est complet ; celui d'une image radar quand l'image est purgée (3 h). Au démarrage, la dernière image de chaque zone est complétée si besoin.
+Une tuile PIAF demandée avec `?run=` est lue sur disque sans attendre le run en mémoire. Les adresses et les en-têtes de cache HTTP ne changent pas.
+Le dernier pré-rendu de chaque sorte (`piaf`, `radar-<zone>` : tuiles, sans pluie, secondes, Ko) est dans `tile_prerender` de `/v1/health`, pour le
+processus qui répond (informatif, sans effet sur `status`).
+
+Banc du 29/11/2026 sur la machine de production (arm64), vraies données du matin : un run PIAF de 12 échéances = 744 tuiles en 2,8 s et ~2,3 Mo
+(le run de 18 échéances en service : ~4,2 s et ~3,4 Mo, extrapolé) ; une image radar de la métropole = 146 tuiles en 1,1 s et ~0,23 Mo ; Antilles 30 tuiles
+en 0,24 s. Soit quelques secondes de calcul toutes les 5 minutes et une vingtaine de Mo sur disque pour les 3 h de radar. Jusqu'au zoom 8, le run PIAF
+de 12 échéances prenait 5,2 s et l'image de la métropole 3,4 s : le pré-rendu s'arrête à 7.
 
 ### Réglages de la passerelle (variables d'environnement)
 
 | Variable | Défaut | Rôle |
 | :--- | :--- | :--- |
-| `METEO_TILE_CACHE_MB` | `32` | Cache des tuiles, en Mo **par processus** (2 processus) ; `0` le coupe |
+| `METEO_TILES_DIR` | `tiles/` à côté de la base | Tuiles PNG radar et PIAF sur disque (les deux processus) ; `METEO_TILE_CACHE_MB` n'est plus lu |
+| `METEO_TILES_PRERENDER_MAX_ZOOM` | `7` | Dernier zoom pré-rendu après chaque run PIAF et chaque image radar (à partir de 3) ; `0` coupe le pré-rendu |
 | `METEOFRANCE_QUOTA_PER_MINUTE` | `45` | Requêtes par minute vers le portail Météo-France, tous produits et processus ; `0` coupe le limiteur |
 | `METEOFRANCE_QUOTA_RESERVE` | `15` | Places gardées à PIAF, au radar, à DPClim et aux forêts (les produits « en gros » n'ont que `limite - réserve`) |
 | `METEOFRANCE_QUOTA_MIN_GAP_MS` | `250` | Écart minimal entre deux requêtes vers le portail |

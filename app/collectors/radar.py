@@ -19,7 +19,7 @@ import os
 import time
 import zlib
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -174,6 +174,8 @@ class RadarCollector:
         self.last_success_at: float | None = None
         self.last_error: str | None = None
         self._last_try = 0.0
+        # Appelé avec chaque image écrite par ce processus et la date de son fichier : pré-rendu des tuiles (`app/tile_store.py`).
+        self.on_new_frame: Callable[[RadarFrame, int], None] | None = None
 
     def enabled(self) -> bool:
         key = self._settings.meteofrance_api_key
@@ -223,6 +225,12 @@ class RadarCollector:
         frame = RadarFrame(end=end, classes=classify(data), area=self.area)
         self.store.save(frame)
         self.store.purge(now)
+        stamp = self.store.stamp(frame.epoch)
+        if self.on_new_frame is not None and stamp is not None:
+            try:
+                self.on_new_frame(frame, stamp)
+            except Exception:  # le pré-rendu des tuiles ne doit jamais coûter l'image radar
+                log.exception("radar %s : pré-rendu des tuiles non lancé", self.area.slug)
         if self.nowcast is not None:
             try:
                 self.nowcast.add(frame.epoch, data, now)

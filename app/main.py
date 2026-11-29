@@ -6,6 +6,7 @@ import logging
 import sqlite3
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,7 @@ from app.collectors.meteofrance import (
     PIAF_SOURCE_MODEL,
     PIAF_STEP_SECONDS,
     MeteoFranceNowcastCollector,
+    PiafRun,
 )
 from app.collectors.open_meteo import OpenMeteoCollector
 from app.collectors.radar import ATTRIBUTION as RADAR_ATTRIBUTION
@@ -78,11 +80,12 @@ from app.models import (
     ShortTermStep,
     SourceStatus,
     StationDailyResponse,
+    TilePrerender,
     UnifiedWeatherResponse,
 )
 from app.piaf_grid import grid_bounds, piaf_tile_png
 from app.quota import SharedQuota
-from app.radar_grid import AREAS, MAX_ZOOM, METROPOLE, MIN_ZOOM, legend, tile_png
+from app.radar_grid import AREAS, MAX_ZOOM, METROPOLE, MIN_ZOOM, RadarFrame, legend, tile_png
 from app.radar_nowcast import ATTRIBUTION as NOWCAST_ATTRIBUTION
 from app.radar_nowcast import ISLANDS as NOWCAST_ISLANDS
 from app.radar_nowcast import MIN_MM_H as NOWCAST_MIN_MM_H
@@ -92,7 +95,7 @@ from app.radar_nowcast import STEPS as NOWCAST_STEPS
 from app.radar_nowcast import NowcastStore, OutsideError, speed_and_origin
 from app.security import ApiKeyMiddleware
 from app.services.weather import WeatherAggregatorService
-from app.tile_cache import TileCache, piaf_key, radar_key
+from app.tile_store import Prerenderer, TileStore
 
 log = logging.getLogger(__name__)
 
@@ -130,6 +133,34 @@ def make_http_client(cfg: Settings) -> tuple[httpx.AsyncClient, SharedQuota | No
     return httpx.AsyncClient(event_hooks=quota.event_hooks()), quota
 
 
+def prerender_piaf(prerenderer: Prerenderer, run: PiafRun) -> None:
+    """Pré-rendu des tuiles d'un nouveau run PIAF (toutes ses échéances)."""
+    steps = [(int(run.step_time(k).timestamp()), partial(piaf_tile_png, grid)) for k, grid in enumerate(run.steps)]
+    prerenderer.piaf_run(int(run.run.timestamp()), steps, grid_bounds(run.steps[0]))
+
+
+def prerender_radar(prerenderer: Prerenderer, radar: RadarCollector, frame: RadarFrame, stamp: int) -> None:
+    """Pré-rendu des tuiles d'une nouvelle image radar ; les dossiers des images purgées ou réécrites partent ensuite."""
+    store = radar.store
+    prerenderer.radar_frame(
+        radar.area.slug,
+        frame.epoch,
+        stamp,
+        partial(tile_png, frame),
+        radar.area.bounds,
+        keep=lambda epoch, written: store.stamp(epoch) == written,
+    )
+
+
+def prerender_latest_radar(prerenderer: Prerenderer, radar: RadarCollector) -> None:
+    """La dernière image gardée d'une zone (au démarrage) : rien à faire si ses tuiles sont déjà sur disque."""
+    epochs = radar.store.epochs()
+    stamp = radar.store.stamp(epochs[-1]) if epochs else None
+    frame = radar.store.load(epochs[-1]) if stamp is not None else None
+    if frame is not None and stamp is not None:
+        prerender_radar(prerenderer, radar, frame, stamp)
+
+
 def create_app(
     settings: Settings | None = None,
     http_client: httpx.AsyncClient | None = None,
@@ -152,7 +183,15 @@ def create_app(
         service = WeatherAggregatorService(om_collector, now_collector)
 
         app_instance.state.settings = cfg
-        app_instance.state.tile_cache = TileCache(cfg.tile_cache_mb * 1024 * 1024)
+        if cfg.db_path == ":memory:":
+            tiles = TileStore(None)
+        else:
+            tiles_dir = Path(cfg.tiles_dir) if cfg.tiles_dir else Path(cfg.db_path).resolve().parent / "tiles"
+            tiles = TileStore(tiles_dir, prerender_max_zoom=cfg.tiles_prerender_max_zoom)
+        app_instance.state.tiles = tiles
+        # Le pré-rendu n'est branché qu'avec les tâches de fond (client HTTP à nous) : les tests l'appellent eux-mêmes.
+        prerenderer = Prerenderer(tiles)
+        app_instance.state.prerenderer = prerenderer
         app_instance.state.cache = cache
         app_instance.state.om_collector = om_collector
         app_instance.state.now_collector = now_collector
@@ -211,6 +250,15 @@ def create_app(
 
         purge_task = asyncio.create_task(purge_cache_forever(cache, cfg)) if own_client else None
 
+        if own_client and tiles.enabled:
+            await run_in_threadpool(tiles.drop_other_styles)
+            now_collector.on_new_run = partial(prerender_piaf, prerenderer)
+            for radar in radars.values():
+                radar.on_new_frame = partial(prerender_radar, prerenderer, radar)
+            # Après un redémarrage : la dernière image de chaque zone, si ses tuiles ne sont pas déjà toutes sur disque.
+            for radar in radars.values():
+                await run_in_threadpool(prerender_latest_radar, prerenderer, radar)
+
         try:
             yield
         finally:
@@ -227,6 +275,7 @@ def create_app(
                 radar_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await radar_task
+            prerenderer.close()
             cache.close()
             if own_client:
                 await client.aclose()
@@ -414,6 +463,18 @@ def create_app(
             db_ok=db_ok,
             api_key_required=cfg.api_key is not None and bool(cfg.api_key.get_secret_value().strip()),
             sources=sources,
+            tile_prerender={
+                kind: TilePrerender(
+                    source=stats.name,
+                    finished_at=datetime.fromtimestamp(stats.finished_at, tz=UTC),
+                    tiles=stats.tiles,
+                    drawn=stats.written,
+                    empty=stats.empty,
+                    seconds=round(stats.seconds, 2),
+                    png_kb=stats.png_bytes // 1024,
+                )
+                for kind, stats in sorted(request.app.state.prerenderer.last.items())
+            },
         )
 
     @app.get("/v1/weather", response_model=UnifiedWeatherResponse, tags=["Météo"])
@@ -502,6 +563,17 @@ def create_app(
         """
         if not (MIN_ZOOM <= z <= MAX_ZOOM) or not (0 <= x < 2**z) or not (0 <= y < 2**z):
             raise HTTPException(status_code=404, detail="Tuile hors de la carte.")
+        tiles: TileStore = request.app.state.tiles
+        if run is not None and tiles.enabled:
+            # La tuile du run demandé déjà sur disque (pré-rendue, ou dessinée par l'un des deux processus) : servie sans attendre
+            # le run en mémoire, même juste après un redémarrage.
+            kept = await run_in_threadpool(tiles.read, tiles.piaf_tile(run, epoch, z, x, y))
+            if kept is not None:
+                return Response(
+                    content=kept,
+                    media_type="image/png",
+                    headers={"Cache-Control": "public, max-age=3600, immutable", "X-Piaf-Run": str(run)},
+                )
         now_collector: MeteoFranceNowcastCollector = request.app.state.now_collector
         piaf = await now_collector.ensure_run(required_epoch=epoch)
         if piaf is None:
@@ -510,12 +582,7 @@ def create_app(
         if grid is None:
             raise HTTPException(status_code=404, detail="Échéance PIAF inconnue dans le run courant.")
         drawn = int(piaf.run.timestamp())
-        tile_cache: TileCache = request.app.state.tile_cache
-        key = piaf_key(drawn, epoch, PIAF_STEP_SECONDS, z, x, y)
-        png = tile_cache.get(key)
-        if png is None:
-            png = await run_in_threadpool(piaf_tile_png, grid, z, x, y)
-            tile_cache.put(key, png)
+        png = await run_in_threadpool(tiles.fetch, tiles.piaf_tile(drawn, epoch, z, x, y), partial(piaf_tile_png, grid, z, x, y))
         return Response(
             content=png,
             media_type="image/png",
@@ -732,17 +799,18 @@ def create_app(
         radar = radar_of(request, slug)
         if not (0 <= z <= MAX_ZOOM) or not (0 <= x < 2**z) or not (0 <= y < 2**z):
             raise HTTPException(status_code=404, detail="Tuile hors de la carte.")
-        tile_cache: TileCache = request.app.state.tile_cache
         stamp = radar.store.stamp(epoch)
-        key = radar_key(radar.area.slug, epoch, stamp, z, x, y) if stamp is not None else None
-        png = tile_cache.get(key) if key is not None else None
+        if stamp is None:
+            raise HTTPException(status_code=404, detail="Image radar inconnue ou déjà purgée.")
+        tiles: TileStore = request.app.state.tiles
+
+        def draw() -> bytes | None:
+            frame = radar.store.load(epoch)
+            return tile_png(frame, z, x, y) if frame is not None else None
+
+        png = await run_in_threadpool(tiles.fetch, tiles.radar_tile(radar.area.slug, epoch, stamp, z, x, y), draw)
         if png is None:
-            frame = await run_in_threadpool(radar.store.load, epoch)
-            if frame is None:
-                raise HTTPException(status_code=404, detail="Image radar inconnue ou déjà purgée.")
-            png = await run_in_threadpool(tile_png, frame, z, x, y)
-            if key is not None:
-                tile_cache.put(key, png)
+            raise HTTPException(status_code=404, detail="Image radar inconnue ou déjà purgée.")
         return Response(content=png, media_type="image/png", headers={"Cache-Control": "public, max-age=86400, immutable"})
 
     @app.get("/v1/radar/frames", response_model=RadarFramesResponse, tags=["Radar"])
