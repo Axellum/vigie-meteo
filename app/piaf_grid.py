@@ -1,9 +1,10 @@
 """Rendu en tuiles PNG Web Mercator de la pluie dans l'heure PIAF (Météo-France).
 
 Les cartes PIAF (`LatLonGrid`, pas de 0,01°, cumul sur 5 min en mm) sont déjà gardées en mémoire
-par `MeteoFranceNowcastCollector`. Ce module les projette à la demande en tuiles PNG 256 px
-(zooms 3 à 10) avec exactement la même échelle d'intensité et la même palette que la mosaïque
-radar (`app/radar_grid.py`) : aucune écriture disque et aucune requête Météo-France en plus.
+par `MeteoFranceNowcastCollector`. Ce module les projette en tuiles PNG 256 px (zooms 3 à 10)
+avec exactement la même échelle d'intensité et la même palette que la mosaïque radar
+(`app/radar_grid.py`), sans requête Météo-France en plus ; les tuiles sont gardées sur disque
+par `app/tile_store.py` (pré-rendues jusqu'au zoom 7 après chaque run).
 """
 
 from __future__ import annotations

@@ -16,6 +16,7 @@ import asyncio
 import logging
 import math
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -155,6 +156,8 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
         self._refresh: asyncio.Task[None] | None = None
         # Le run rangé sur disque : les deux processus de la passerelle n'en téléchargent qu'un (voir `app/piaf_store.py`).
         self._store = self._open_store(settings)
+        # Appelé avec chaque run nouveau pour ce processus (téléchargé ou relu sur disque) : pré-rendu des tuiles (`app/tile_store.py`).
+        self.on_new_run: Callable[[PiafRun], None] | None = None
 
     @staticmethod
     def _open_store(settings: Settings) -> PiafStore | None:
@@ -337,7 +340,17 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
 
     async def _load(self, headers: dict[str, str], now: datetime, seen: PiafRun | None) -> PiafRun:
         """Le dernier run publié : relu sur disque si l'autre processus l'a déjà téléchargé, sinon téléchargé (une requête
-        par échéance), une seule fois à la fois dans ce processus et entre les deux processus."""
+        par échéance), une seule fois à la fois dans ce processus et entre les deux processus. Un run nouveau pour ce
+        processus est passé à `on_new_run` (pré-rendu des tuiles)."""
+        run = await self._load_locked(headers, now, seen)
+        if run is not seen and run.steps and self.on_new_run is not None:
+            try:
+                self.on_new_run(run)
+            except Exception:  # le pré-rendu des tuiles ne doit jamais coûter la pluie
+                log.exception("PIAF : pré-rendu des tuiles non lancé")
+        return run
+
+    async def _load_locked(self, headers: dict[str, str], now: datetime, seen: PiafRun | None) -> PiafRun:
         async with self._lock:
             if self._run is not seen and self._run is not None:
                 return self._run  # chargé par une autre requête pendant l'attente du verrou
