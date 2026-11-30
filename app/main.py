@@ -20,7 +20,7 @@ from fastapi.responses import JSONResponse
 
 from app import __version__
 from app.aromeom_grid import AromeOmStore, find_window, merged_series
-from app.aromepi_grid import STEP_SECONDS
+from app.aromepi_grid import STEP_SECONDS, STEPS, AromePiRun, rain_grid
 from app.cache import CacheStore
 from app.collectors.aromeom import ATTRIBUTION as AROMEOM_ATTRIBUTION
 from app.collectors.aromeom import SOURCE_MODEL as AROMEOM_SOURCE_MODEL
@@ -78,6 +78,7 @@ from app.models import (
     RainNowcastBlock,
     RainNowcastFrameInfo,
     RainNowcastFramesResponse,
+    ShortTermRainGridResponse,
     ShortTermResponse,
     ShortTermStep,
     SourceStatus,
@@ -334,6 +335,7 @@ def create_app(
             status_code=exc.status_code,
             content=problem.model_dump(),
             media_type="application/problem+json",
+            headers=exc.headers,  # `X-Aromepi-Runs` d'un 404 de `/v1/shortterm/grid`
         )
 
     @app.exception_handler(RequestValidationError)
@@ -687,6 +689,70 @@ def create_app(
             raise HTTPException(status_code=503, detail="Aucun run AROME-PI récent.")
         response.headers["Cache-Control"] = "public, max-age=300"
         return ShortTermResponse(source_model=AROMEPI_SOURCE_MODEL, attribution=AROMEPI_ATTRIBUTION, run=run.run, steps=steps)
+
+    rain_grids: dict[tuple[int, int], bytes] = {}  # (run, échéance) -> réponse prête : une échéance d'un run ne change plus
+
+    def rain_grid_body(run: AromePiRun, step: int) -> bytes | None:
+        key = (int(run.run.timestamp()), step)
+        body = rain_grids.get(key)
+        if body is None:
+            payload = rain_grid(run, step)
+            if payload is None:
+                return None
+            model = ShortTermRainGridResponse(source_model=AROMEPI_SOURCE_MODEL, attribution=AROMEPI_ATTRIBUTION, **payload)
+            body = model.model_dump_json().encode()
+            if len(rain_grids) >= 3 * STEPS:
+                rain_grids.clear()
+            rain_grids[key] = body
+        return body
+
+    older_run: list[AromePiRun] = []  # le dernier run plus ancien chargé (21 Mo) : pas relu pour chacune de ses échéances
+
+    def held_run(store: AromePiStore, epoch: int | None) -> tuple[AromePiRun | None, list[int]]:
+        """Le run demandé (le plus récent sans `run`) et les runs gardés."""
+        epochs = store.epochs()
+        latest = store.latest()
+        if epoch is None or (latest is not None and int(latest.run.timestamp()) == epoch):
+            return latest, epochs
+        if epoch not in epochs:
+            return None, epochs
+        if older_run and int(older_run[0].run.timestamp()) == epoch:
+            return older_run[0], epochs
+        loaded = store.load(epoch)
+        if loaded is not None:
+            older_run[:] = [loaded]
+        return loaded, epochs
+
+    @app.get(
+        "/v1/shortterm/grid",
+        response_model=ShortTermRainGridResponse,
+        tags=["Météo"],
+        responses={404: {"description": "Run non gardé, ou échéance hors du run."}, 503: {"description": "Aucun run AROME-PI récent."}},
+    )
+    async def get_shortterm_grid(
+        request: Request,
+        run: int | None = Query(None, description="Heure du run (secondes Unix, UTC) ; le plus récent sans elle."),
+        step: int = Query(..., ge=1, le=STEPS, description="Échéance de 15 minutes, de 1 (+15 min) à 24 (+6 h)."),
+    ) -> Response:
+        """La pluie des 15 minutes d'une échéance AROME-PI sur toute la grille de la France et de la Corse (blocs de 0,04°).
+
+        La grille que la passerelle garde déjà pour `/v1/shortterm` : la carte de la pluie au quart d'heure de Vigie la lit ici au lieu de
+        redemander le même run au portail. Un run n'est servi que complet. L'en-tête `X-Aromepi-Runs` liste les runs gardés (secondes Unix),
+        aussi sur un 404 : le lecteur sait alors que la route existe et que le run viendra. Réponse immuable (une échéance ne change plus)."""
+        aromepi: AromePiCollector = request.app.state.aromepi
+        found, epochs = await run_in_threadpool(held_run, aromepi.store, run)
+        held = {"X-Aromepi-Runs": ",".join(str(e) for e in epochs)}
+        if found is None:
+            if run is None:
+                raise HTTPException(status_code=503, detail="Aucun run AROME-PI récent.", headers=held)
+            raise HTTPException(status_code=404, detail="Run AROME-PI non gardé (pas encore lu, ou trop ancien).", headers=held)
+        if run is None and datetime.now(UTC) - found.run > timedelta(minutes=cfg.aromepi_max_age_minutes):
+            raise HTTPException(status_code=503, detail="Aucun run AROME-PI récent.", headers=held)
+        body = await run_in_threadpool(rain_grid_body, found, step)
+        if body is None:
+            raise HTTPException(status_code=404, detail="Pas de pluie pour cette échéance dans ce run.", headers=held)
+        cache = "public, max-age=86400, immutable" if run is not None else "public, max-age=300"
+        return Response(content=body, media_type="application/json", headers={"Cache-Control": cache, **held})
 
     @app.get("/v1/overseas", response_model=OverseasResponse, tags=["Météo"])
     async def get_overseas(
