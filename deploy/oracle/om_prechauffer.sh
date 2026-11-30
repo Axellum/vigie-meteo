@@ -16,7 +16,7 @@ set -euo pipefail
 
 CONTENEUR="${OM_PRECHAUFFE_CONTENEUR:-open-meteo-api}"
 HEURES="${OM_PRECHAUFFE_HEURES:-48}"
-MODELES="${OM_PRECHAUFFE_MODELES:-meteofrance_arome_france_hd meteofrance_arome_france_hd_15min meteofrance_arpege_europe}"
+MODELES="${OM_PRECHAUFFE_MODELES:-meteofrance_arome_france_hd meteofrance_arome_france_hd_15min meteofrance_arome_france0025 meteofrance_arpege_europe}"
 
 # shellcheck disable=SC2086  # MODELES : une liste séparée par des espaces, volontairement découpée
 docker exec "$CONTENEUR" python3 -I -c '
