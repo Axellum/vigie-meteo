@@ -161,7 +161,10 @@ class RadarNowcastResponse(BaseModel):
 class RadarFramesResponse(BaseModel):
     """Les images radar gardées (`GET /v1/radar/{area}/frames`), de la plus ancienne à la plus récente."""
 
-    area: str = Field(default="france", description="La zone : `france` (métropole), `antilles`, `reunion` ou `new-caledonia`.")
+    area: str = Field(
+        default="france",
+        description="La zone : `france` (métropole), `antilles`, `reunion`, `new-caledonia` (Météo-France), `europe` (OPERA) ou `north-america` (ECCC).",
+    )
     source_model: str
     attribution: str
     interval_minutes: int = 5

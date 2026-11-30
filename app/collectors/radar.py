@@ -154,6 +154,11 @@ def parse_validity(doc: object) -> int:
 class RadarCollector:
     """Lit la mosaïque quand une nouvelle image est publiée."""
 
+    # Lus par les routes et la santé, comme ceux des radars hors de France (`app/collectors/radar_world.py`).
+    source_model = SOURCE_MODEL
+    attribution = ATTRIBUTION
+    interval_s = INTERVAL_S
+
     def __init__(
         self,
         client: httpx.AsyncClient,
@@ -176,6 +181,10 @@ class RadarCollector:
         self._last_try = 0.0
         # Appelé avec chaque image écrite par ce processus et la date de son fichier : pré-rendu des tuiles (`app/tile_store.py`).
         self.on_new_frame: Callable[[RadarFrame, int], None] | None = None
+
+    @property
+    def health_name(self) -> str:
+        return "meteofrance-radar" if self.area is METROPOLE else f"meteofrance-radar-{self.area.slug}"
 
     def enabled(self) -> bool:
         key = self._settings.meteofrance_api_key

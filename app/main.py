@@ -54,9 +54,8 @@ from app.collectors.meteofrance import (
     PiafRun,
 )
 from app.collectors.open_meteo import OpenMeteoCollector
-from app.collectors.radar import ATTRIBUTION as RADAR_ATTRIBUTION
 from app.collectors.radar import FRESH_WITHIN_S, RadarCollector, RadarStore
-from app.collectors.radar import SOURCE_MODEL as RADAR_SOURCE_MODEL
+from app.collectors.radar_world import WORLD_COLLECTORS
 from app.config import Settings, get_settings, redact_secret
 from app.models import (
     CompactWeatherResponse,
@@ -96,6 +95,7 @@ from app.radar_nowcast import SOURCE_MODEL as NOWCAST_SOURCE_MODEL
 from app.radar_nowcast import STEP_S as NOWCAST_STEP_S
 from app.radar_nowcast import STEPS as NOWCAST_STEPS
 from app.radar_nowcast import NowcastStore, OutsideError, speed_and_origin
+from app.radar_world import WORLD_AREAS
 from app.security import ApiKeyMiddleware
 from app.services.weather import WeatherAggregatorService
 from app.tile_store import Prerenderer, TileStore
@@ -242,12 +242,18 @@ def create_app(
         app_instance.state.radar_nowcasts = nowcasts
         # La métropole reste toujours servie (ses routes d'avant) : sans image si elle n'est pas dans la liste.
         radars.setdefault(METROPOLE.slug, RadarCollector(client, RadarStore(radar_dir, keep_seconds=cfg.radar_keep_minutes * 60), cfg))
+        # Hors de France (`app/radar_world.py`) : OPERA en Europe, ECCC en Amérique du Nord, chacun dans `radar/<zone>/`.
+        world_wanted = [name.strip() for name in cfg.radar_world_areas.split(",") if name.strip() in WORLD_AREAS]
+        for slug in dict.fromkeys(world_wanted):
+            area = WORLD_AREAS[slug]
+            store = RadarStore(radar_dir / slug, keep_seconds=cfg.radar_world_keep_minutes * 60, area=area)
+            radars[slug] = WORLD_COLLECTORS[slug](client, store, cfg, area)
         app_instance.state.radars = radars
         app_instance.state.radar = radars[METROPOLE.slug]
         radar_tasks = [
             asyncio.create_task(radar.run_forever())
             for slug, radar in radars.items()
-            if slug in wanted and radar.enabled() and own_client
+            if (slug in wanted or slug in world_wanted) and radar.enabled() and own_client
         ]
 
         aromepi_dir = Path(cfg.aromepi_dir) if cfg.aromepi_dir else Path(cfg.db_path).resolve().parent / "aromepi"
@@ -385,7 +391,7 @@ def create_app(
                 radar_status = "fresh"
             else:
                 radar_status = "stale" if newest is not None else "unavailable"
-            name = "meteofrance-radar" if slug == METROPOLE.slug else f"meteofrance-radar-{slug}"
+            name = radar.health_name
             sources[name] = SourceStatus(
                 status=radar_status,
                 provider=name,
@@ -891,7 +897,7 @@ def create_app(
     def radar_of(request: Request, slug: str) -> RadarCollector:
         radar = request.app.state.radars.get(slug)
         if radar is None:
-            raise HTTPException(status_code=404, detail="Zone radar inconnue : " + ", ".join(AREAS) + ".")
+            raise HTTPException(status_code=404, detail="Zone radar inconnue : " + ", ".join(request.app.state.radars) + ".")
         return radar
 
     def frames_of(request: Request, response: Response, slug: str) -> RadarFramesResponse:
@@ -908,8 +914,9 @@ def create_app(
         )
         return RadarFramesResponse(
             area=area.slug,
-            source_model=RADAR_SOURCE_MODEL,
-            attribution=RADAR_ATTRIBUTION,
+            source_model=radar.source_model,
+            attribution=radar.attribution,
+            interval_minutes=radar.interval_s // 60,
             bounds=list(area.bounds),
             min_zoom=MIN_ZOOM,
             max_zoom=MAX_ZOOM,
@@ -948,7 +955,8 @@ def create_app(
 
     @app.get("/v1/radar/{area}/frames", response_model=RadarFramesResponse, tags=["Radar"])
     async def get_radar_area_frames(request: Request, response: Response, area: str) -> RadarFramesResponse:
-        """Les images d'une mosaïque radar (`france`, `antilles`, `reunion`, `new-caledonia`) gardées, toutes les 5 minutes."""
+        """Les images d'une mosaïque radar gardées : Météo-France (`france`, `antilles`, `reunion`, `new-caledonia`, toutes les 5 min),
+        le composite européen OPERA (`europe`, 5 min) et la mosaïque nord-américaine d'ECCC (`north-america`, 6 min)."""
         return frames_of(request, response, area)
 
     @app.get("/v1/radar/{area}/nowcast", response_model=RadarNowcastResponse, tags=["Radar"])

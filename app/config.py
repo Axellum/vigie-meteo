@@ -69,6 +69,13 @@ class Settings(BaseSettings):
     # Les zones dont la pluie des îles est prolongée de 30 min par le mouvement des averses (`app/radar_nowcast.py`, aucune
     # requête de plus) : les Antilles seulement (banc du 28/11/2026). Vide = coupé.
     radar_nowcast_areas: str = Field(default="antilles", alias="METEO_RADAR_NOWCAST_AREAS")
+    # Radar hors de France (`app/radar_world.py`, aucune clé) : `europe` = composite OPERA d'EUMETNET (API Open Radar Data de
+    # MeteoGate, anonyme, ~650 Mo lus par jour), `north-america` = mosaïque d'ECCC (GeoMet WMS). Vide = coupé.
+    radar_world_areas: str = Field(default="europe,north-america", alias="METEO_RADAR_WORLD_AREAS")
+    # Gardées moins longtemps que celles de Météo-France : une image de ces zones pèse plus lourd, et la carte n'en montre que 35 min.
+    radar_world_keep_minutes: int = Field(default=60, ge=15, le=1440, alias="METEO_RADAR_WORLD_KEEP_MINUTES")
+    opera_api_url: str = Field(default="https://api.meteogate.eu/eu-eumetnet-weather-radar", alias="METEO_OPERA_API_URL")
+    geomet_wms_url: str = Field(default="https://geo.weather.gc.ca/geomet", alias="METEO_GEOMET_WMS_URL")
 
     # AROME-PI (prévision immédiate, WCS `aromepi/1.0`) : grêle, rafales, visibilité et type de précipitation, 24 échéances de 15 min.
     # Un run par heure, publié ~20 min après son heure (relevé le 18/11/2026) ; une échéance par requête (96 requêtes par run).

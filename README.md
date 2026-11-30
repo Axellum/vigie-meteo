@@ -31,9 +31,9 @@ C'est la source météo interne de [Vigie](https://github.com/Axellum/vigie-api)
 | `GET /v1/forests?department=11` | Météo des forêts (danger de feux de forêt par département, niveaux 1 à 4, J+1 et J+2) : `status` `available` de juin à septembre, `out_of_season` sinon : lue par Vigie |
 | `GET /v1/probabilities?lat=48.85&lon=2.35` | Probabilités des prévisions d'ensemble de Météo-France : PE-AROME (tranches de 3 h jusqu'à +51 h : pluie ≥ 1 et 5 mm, neige, rafales, grêle, orage) et PE-ARPEGE (24 h jusqu'à +96 h : pluie ≥ 1, 5, 10 et 20 mm), les cartes du dernier run en mémoire ; 404 hors de la métropole et de la Corse, 503 sans run récent des deux |
 | `GET /v1/radar/frames` | Images de la mosaïque radar Météo-France (lame d'eau, métropole, une toutes les 5 min, 3 h gardées) : dates, zone couverte, modèle de chemin des tuiles (= `/v1/radar/france/frames`) |
-| `GET /v1/radar/{area}/frames` | La même chose pour une zone : `france`, `antilles`, `reunion` ou `new-caledonia` (404 sinon, 503 sans image) |
+| `GET /v1/radar/{area}/frames` | La même chose pour une zone : `france`, `antilles`, `reunion` ou `new-caledonia` (Météo-France), `europe` (composite OPERA d'EUMETNET, 5 min, 1 h gardée) ou `north-america` (mosaïque d'ECCC, 6 min, 1 h gardée) ; 404 sinon, 503 sans image |
 | `GET /v1/radar/tiles/{epoch}/{z}/{x}/{y}.png` | Tuile PNG 256 px (Web Mercator, zooms 3 à 10) d'une image radar de la métropole, classes d'intensité en couleurs, transparente sans pluie ; l'adresse porte la date de l'image : réponse immuable |
-| `GET /v1/radar/{area}/tiles/{epoch}/{z}/{x}/{y}.png` | La même chose pour une zone d'outre-mer (ou `france`) |
+| `GET /v1/radar/{area}/tiles/{epoch}/{z}/{x}/{y}.png` | La même chose pour une autre zone (outre-mer, `europe`, `north-america`, ou `france`) |
 | `GET /v1/radar/antilles/nowcast?lat=&lon=` | Pluie des 30 prochaines minutes en un point de la Martinique ou de l'archipel de la Guadeloupe : la dernière image radar prolongée par le mouvement des averses, 6 pas de 5 min en mm/h (0 sous 0,5 mm/h, null hors couverture des radars), mouvement mesuré (`measured`, `kept`, `none`) ; 404 hors des îles servies, 503 sans image de moins de 15 min. Rien au-delà de 30 min |
 | `GET /v1/health` | État de la base SQLite et des circuits breakers |
 
@@ -68,6 +68,39 @@ pour la persistance et 0,01 pour AROME-OM horaire ; au-delà, 0,05 : rien n'est 
 140 images du banc : même verdict pluie/sec que le banc sur 99,97 % des pas, même score (CSI 0,32 contre 0,33 aux communes et
 stations). Aucune requête de plus à Météo-France. `METEO_RADAR_NOWCAST_AREAS` (défaut `antilles`, vide = coupé) ; santé :
 `vigie-radar-nowcast-antilles` dans `/v1/health`.
+
+### Radar hors de France (OPERA, GeoMet)
+
+Deux zones de plus, dans la même chaîne (images gardées en classes d'intensité, mêmes palette et légende, tuiles pré-rendues
+jusqu'au zoom 7), sans clé, dans `app/radar_world.py` et `app/collectors/radar_world.py` :
+
+- **`europe`** : le composite européen **OPERA** d'EUMETNET (CC BY 4.0), lu par l'API Open Radar Data de MeteoGate en anonyme
+  (`METEO_OPERA_API_URL`) : une requête donne les liens des derniers composites, puis le fichier est lu là où l'API l'indique (le
+  30/11/2026, sur le stockage de secours d'EUMETNET). Le seul produit à 1 km et 5 min est la **réflectivité maximale** (`DBZH`,
+  HDF5 de 2,2 Mo, publié ~4,2 min après sa fin, ~650 Mo par jour) : les dBZ deviennent des classes de pluie par Marshall-Palmer
+  (Z = 200 R^1,6, la relation du `RATE` d'OPERA), rien sous 15 dBZ (seuil mesuré contre le `RATE` d'OPERA, voir l'en-tête du module).
+  C'est la pluie la plus forte de la colonne : elle dépasse de 0,6 à 1,1 classe la pluie de surface d'OPERA là où les deux pleuvent.
+- **`north-america`** : la mosaïque nord-américaine d'**ECCC** (`RADAR_1KM_RRAI` de GeoMet WMS, `METEO_GEOMET_WMS_URL`), radars du
+  Canada et des États-Unis, 1 km, toutes les 6 minutes. GeoMet ne sert que des images : une image entière de la grille (Web Mercator
+  au zoom 6, 5 477 x 3 394, ~1,7 km au sol à 45° N) est demandée à la date de la dernière, avec le style discret dont chaque couleur
+  est une tranche de mm/h ; une image aux couleurs inconnues est refusée. Licence d'utilisation finale du serveur de données d'ECCC
+  (usage commercial permis, mention dans `attribution`).
+
+`METEO_RADAR_WORLD_AREAS` (défaut `europe,north-america`, vide = coupé), `METEO_RADAR_WORLD_KEEP_MINUTES` (défaut 60 : la carte n'en
+montre que 35 min) ; dossiers `radar/europe/` et `radar/north-america/` ; santé : `opera-radar-europe` et `eccc-radar-north-america`.
+
+Coût mesuré le 30/11/2026 sur de vrais fichiers (`tools/measure_radar_world.py`, PC de développement ; la même mesure de la
+métropole y prend 0,50 s contre 1,19 s sur la machine de production) :
+
+| Zone | Lecture | Pic de mémoire | Image gardée | Pré-rendu z3-z7 |
+|---|---|---|---|---|
+| métropole (référence) | 0,19 s | 53 Mo | 59 Ko | 146 tuiles, 0,50 s, 11 Ko |
+| `europe` (pluie sur 3,1 % de la grille) | 0,28 s | 68 Mo | 291 Ko | 1 438 tuiles, 6,2 s, 508 Ko |
+| `north-america` (3,0 %) | 0,32 s | 155 Mo | 279 Ko | 1 645 tuiles, 3,8 s, 433 Ko |
+
+Soit, à la vitesse de la production estimée par le rapport de la métropole (x 2,4) : ~15 s de calcul toutes les 5 min pour l'Europe
+et ~9 s toutes les 6 min pour l'Amérique du Nord, dans le fil de pré-rendu de priorité basse (~8 % d'un cœur) ; une image de 17 à
+19 Mo en mémoire (deux par processus et par zone) ; ~0,7 Go lus par jour ; une dizaine de Mo sur disque pour l'heure gardée.
 
 ### Tuiles pluie dans l'heure (PIAF +1 h)
 
