@@ -247,11 +247,22 @@ Le 30/11/2026, deux trous vus dans Vigie en production :
 Le même jour, trois modèles régionaux du bucket rejoignent `open-meteo-world-sync`. `best_match` (Open-Meteo 1.8.0) a une
 branche par région, prise même quand son modèle manque : Oslo, Amsterdam et Londres suivaient ECMWF IFS 9 km seul.
 
-| Modèle | Zone | Téléchargement estimé (listing du bucket) |
-|---|---|---|
-| `metno_nordic_pp` | Norvège, Suède, Finlande, Danemark (au nord de 54,9° N), 1 km | ≈ 1 Go par run, un run par heure |
-| `knmi_harmonie_arome_netherlands` | Pays-Bas, Belgique, 2 km | ≈ 0,07 Go par run, un par heure |
-| `dwd_icon_d2_15min` | Europe centrale, pluie au quart d'heure | ≈ 0,2 Go par run, toutes les 3 h |
+| Modèle | Zone | Téléchargement estimé (listing du bucket) | Place gardée sur `/mnt/om-monde` |
+|---|---|---|---|
+| `metno_nordic_pp` | Norvège, Suède, Finlande, Danemark (au nord de 54,9° N), 1 km | ≈ 1 Go par run, un run par heure (≈ 25 Go par jour) | ≈ 1,0 Go, au plus ≈ 2,1 Go |
+| `knmi_harmonie_arome_netherlands` | Pays-Bas, Belgique, 2 km | ≈ 0,07 Go par run, un par heure (≈ 1,7 Go par jour) | ≈ 0,1 Go, au plus ≈ 0,2 Go |
+| `dwd_icon_d2_15min` | Europe centrale, pluie au quart d'heure | ≈ 0,2 Go par run, toutes les 3 h (≈ 1,3 Go par jour) | ≈ 0,4 Go, au plus ≈ 0,8 Go |
+
+**Place gardée.**
+- Un run réécrit les mêmes morceaux (`chunk_N.om`) : le volume téléchargé chaque jour ne s'ajoute pas sur le disque.
+- Le chiffre bas correspond aux morceaux des 2 derniers jours et de la prévision.
+- Le chiffre haut ajoute les morceaux remplacés que `om_menage_morceaux.sh` garde 3 jours.
+- Mesure du 30/11 sur les modèles déjà copiés, contre l'estimation : DMI 3,4 Go contre 3,6 ; KNMI Europe 0,46 contre 0,5 ; ICON-CH1 0,62 contre 0,6.
+- Les trois modèles ajoutent donc environ 1,5 Go, au plus environ 3 Go, sur le disque du monde (197 Go, 115 Go libres le 30/11). Le disque de démarrage (`/`, 96 Go) n'est pas touché.
+
+**ICON-CH1 et KNMI Europe**, copiés aujourd'hui, ne sont lus ni par `best_match` ni par le code de Vigie. Les arrêter
+rendrait ≈ 1,1 Go de disque (0,62 + 0,46 Go mesurés) et ≈ 8,6 Go par jour de téléchargement (3,1 + 5,5, estimés). Ils
+restent jusqu'au bilan du banc qui compare peut-être ICON-CH1.
 
 L'estimateur donne 54 Go par run pour ECMWF IFS, mesuré à 44-46 Go avant l'ajout du maximum et du minimum : il surestime
 un peu. Laissés de côté : ICON-CH2 et ICON-2I (`best_match` ne les lit pas), UKMO 2 km (licence CC BY-SA ; sa branche lit
