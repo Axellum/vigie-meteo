@@ -387,3 +387,69 @@ def test_no_step_is_served_after_the_last_one(tmp_path: Path, hours_after: int) 
         resp = client.get("/v1/shortterm", params={"lat": PARIS[0], "lon": PARIS[1]})
         assert resp.status_code == 200
         assert len(resp.json()["steps"]) <= STEPS
+
+
+# ------------------------------------------------------------------------------------------------ la grille de la pluie
+
+
+def _grid_values(body: dict) -> np.ndarray:
+    import base64
+    import zlib
+
+    raw = zlib.decompress(base64.b64decode(body["data"]))
+    return np.frombuffer(raw, dtype="<f2").reshape(body["rows"], body["cols"])
+
+
+def test_grid_route_gives_the_rain_of_a_step_south_first(tmp_path: Path) -> None:
+    run_time = recent_run()
+    epoch = int(run_time.timestamp())
+    with api_client(tmp_path, make_run(run_time)) as client:
+        resp = client.get("/v1/shortterm/grid", params={"run": epoch, "step": SPOT_STEP + 1})
+        assert resp.status_code == 200
+        assert resp.headers["cache-control"] == "public, max-age=86400, immutable"
+        assert resp.headers["x-aromepi-runs"] == str(epoch)
+        body = resp.json()
+        assert body["source_model"] == "meteofrance-arome-pi" and "Météo-France" in body["attribution"]
+        assert body["step"] == SPOT_STEP + 1 and body["interval_minutes"] == 15 and body["pool"] == POOL
+        valid = datetime.fromisoformat(body["valid"].replace("Z", "+00:00"))
+        assert valid == run_time + timedelta(minutes=15 * (SPOT_STEP + 1))
+        assert (body["rows"], body["cols"]) == (-(-PIAF_NJ // POOL), -(-PIAF_NI // POOL))
+        assert body["south"] == pytest.approx(41.015) and body["west"] == pytest.approx(-5.985)
+        assert body["dlat"] == pytest.approx(0.04) and body["dlon"] == pytest.approx(0.04)
+        values = _grid_values(body)
+        j, i = PARIS_J // POOL, PARIS_I // POOL
+        assert values[j, i] == pytest.approx(3.5) and float(values.sum()) == pytest.approx(3.5)
+        # le bloc de Paris est bien à Paris : son centre est à moins d'un demi-bloc du point
+        assert abs(body["south"] + j * body["dlat"] - PARIS[0]) <= 0.02 + 1e-9
+        assert abs(body["west"] + i * body["dlon"] - PARIS[1]) <= 0.02 + 1e-9
+        dry = client.get("/v1/shortterm/grid", params={"run": epoch, "step": 1})
+        assert dry.status_code == 200 and float(_grid_values(dry.json()).sum()) == 0.0
+        latest = client.get("/v1/shortterm/grid", params={"step": 1})
+        assert latest.status_code == 200 and latest.headers["cache-control"] == "public, max-age=300"
+
+
+def test_grid_route_says_which_runs_it_holds_when_the_asked_one_is_not(tmp_path: Path) -> None:
+    run_time = recent_run()
+    epoch = int(run_time.timestamp())
+    with api_client(tmp_path / "a", make_run(run_time)) as client:
+        later = client.get("/v1/shortterm/grid", params={"run": epoch + 3600, "step": 3})
+        assert later.status_code == 404 and later.headers["x-aromepi-runs"] == str(epoch)
+        assert client.get("/v1/shortterm/grid", params={"run": epoch, "step": 25}).status_code == 422
+        assert client.get("/v1/shortterm/grid", params={"run": epoch, "step": 0}).status_code == 422
+    with api_client(tmp_path / "b", make_run(run_time, with_rain=False)) as client:
+        before_rain = client.get("/v1/shortterm/grid", params={"run": epoch, "step": 3})
+        assert before_rain.status_code == 404 and before_rain.headers["x-aromepi-runs"] == str(epoch)
+    with api_client(tmp_path / "c", None) as client:
+        nothing = client.get("/v1/shortterm/grid", params={"step": 3})
+        assert nothing.status_code == 503 and nothing.headers["x-aromepi-runs"] == ""
+
+
+def test_grid_route_serves_an_older_run_still_held(tmp_path: Path) -> None:
+    newest = recent_run()
+    older = newest - timedelta(hours=1)
+    AromePiStore(tmp_path / "aromepi").save(make_run(older))
+    with api_client(tmp_path, make_run(newest)) as client:
+        resp = client.get("/v1/shortterm/grid", params={"run": int(older.timestamp()), "step": SPOT_STEP + 1})
+        assert resp.status_code == 200
+        assert datetime.fromisoformat(resp.json()["run"].replace("Z", "+00:00")) == older
+        assert resp.headers["x-aromepi-runs"] == f"{int(older.timestamp())},{int(newest.timestamp())}"

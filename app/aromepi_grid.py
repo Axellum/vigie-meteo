@@ -13,12 +13,18 @@ bloc est verglaçant ou de la grêle, qui l'emportent (les plus graves). Une val
 La pluie des 15 minutes est l'exception : la **moyenne** du bloc (mm). Un cumul est une quantité, pas un danger : le maximum
 de 16 nœuds ferait tomber sur tout le bloc l'averse d'un seul kilomètre. Que la pluie touche le bloc, le type de
 précipitation le dit déjà. Un run écrit avant la pluie (fichier sans `rain_mm`) se lit encore : `rain_mm` vaut alors None.
+
+La pluie d'une échéance se rend aussi en grille entière (`rain_grid`, route `GET /v1/shortterm/grid`) : la carte de la pluie au quart
+d'heure de Vigie la lit ici au lieu de redemander le même run au portail (ADR 0062 de vigie-api).
 """
 
 from __future__ import annotations
 
+import base64
+import zlib
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
+from typing import Any
 
 import numpy as np
 
@@ -115,3 +121,35 @@ class AromePiRun:
             "precip_type": self.ptype[:, j, i].astype(int).tolist(),
             "rain_mm": [None] * steps if self.rain_mm is None else [round(float(v), 2) for v in self.rain_mm[:, j, i]],
         }
+
+
+def rain_grid(run: AromePiRun, step: int) -> dict[str, Any] | None:
+    """La pluie des 15 minutes de l'échéance `step` (1 = run + 15 min, 24 = run + 6 h) sur toute la grille de 0,04°, ou None
+    (échéance hors du run, run écrit avant la pluie).
+
+    Les valeurs (mm des 15 min, moyenne du bloc) sont des flottants de 16 bits petit-boutistes, ligne après ligne **du sud au
+    nord**, chaque ligne d'ouest en est, compressés par zlib puis en base64 : environ 220 Ko bruts, quelques dizaines une fois
+    compressés (la plupart des blocs sont secs). `south` et `west` sont le centre du premier bloc : le bloc (J, I) couvre les
+    nœuds 4J à 4J+3 et 4I à 4I+3 de la grille d'origine, le dernier bloc de chaque bord prolongé par la dernière valeur."""
+    if run.rain_mm is None or not 1 <= step <= run.rain_mm.shape[0]:
+        return None
+    values = np.ascontiguousarray(run.rain_mm[step - 1], dtype="<f2")
+    g = run.geometry
+    half = (POOL - 1) / 2
+    west = g.lon0 + half * g.dlon
+    west = (west + 180.0) % 360.0 - 180.0  # la grille compte les longitudes de 0 à 360 (354 = 6° ouest)
+    rows, cols = values.shape
+    return {
+        "run": run.run,
+        "step": step,
+        "valid": run.run + timedelta(seconds=STEP_SECONDS * step),
+        "interval_minutes": STEP_SECONDS // 60,
+        "pool": POOL,
+        "south": round(g.lat0 + half * g.dlat, 6),
+        "west": round(west, 6),
+        "dlat": round(g.dlat * POOL, 6),
+        "dlon": round(g.dlon * POOL, 6),
+        "rows": rows,
+        "cols": cols,
+        "data": base64.b64encode(zlib.compress(values.tobytes(), 6)).decode("ascii"),
+    }

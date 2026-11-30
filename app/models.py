@@ -229,6 +229,30 @@ class ShortTermResponse(BaseModel):
     steps: list[ShortTermStep] = Field(..., description="Les échéances qui ne sont pas encore entièrement passées, de la plus proche à la plus lointaine.")
 
 
+
+class ShortTermRainGridResponse(BaseModel):
+    """La pluie d'une échéance AROME-PI sur toute la grille de 0,04° (`GET /v1/shortterm/grid`)."""
+
+    source_model: str
+    attribution: str
+    run: datetime = Field(..., description="Heure du run AROME-PI (UTC).")
+    step: int = Field(..., description="L'échéance : 1 = les 15 minutes qui suivent le run, 24 = celles qui finissent 6 h après.")
+    valid: datetime = Field(..., description="Fin des 15 minutes (UTC).")
+    interval_minutes: int = 15
+    quantity: str = Field("rain_mm", description="Cumul de précipitation des 15 minutes (mm), la moyenne des 4 x 4 nœuds du bloc.")
+    pool: int = Field(..., description="Nœuds de 0,01° de chaque côté d'un bloc.")
+    south: float = Field(..., description="Latitude du centre de la première ligne de blocs (la plus au sud).")
+    west: float = Field(..., description="Longitude du centre de la première colonne de blocs (la plus à l'ouest).")
+    dlat: float = Field(..., description="Pas des blocs en latitude (degrés).")
+    dlon: float = Field(..., description="Pas des blocs en longitude (degrés).")
+    rows: int
+    cols: int
+    dtype: str = Field("<f2", description="Flottants de 16 bits petit-boutistes.")
+    row_order: str = Field("south_to_north", description="Lignes du sud au nord, chaque ligne d'ouest en est.")
+    encoding: str = Field("zlib+base64", description="Les `rows` x `cols` valeurs compressées par zlib puis en base64.")
+    data: str
+
+
 class ProbabilityWindow(BaseModel):
     """Les probabilités d'une fenêtre qui finit à `time` (UTC) et dure `window_hours` heures."""
 
