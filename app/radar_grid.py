@@ -104,10 +104,13 @@ class RadarArea:
     ref_lat: float  # latitude où l'on calcule la taille d'un pixel d'écran (réduction de l'image)
     project: Callable[[Any, Any], tuple[Any, Any]]
     expected_proj: tuple[str, ...]
+    # Le côté d'un pixel dans le repère de `project` : 500 m pour les mosaïques de Météo-France, 1 km pour OPERA, et un pixel de
+    # la carte Web Mercator au zoom 6 pour l'Amérique du Nord (`app/radar_world.py`).
+    pixel_m: float = PIXEL_M
 
     @property
     def top_m(self) -> float:
-        return self.rows * PIXEL_M
+        return self.rows * self.pixel_m
 
 
 def mercator(lat_ts: float, x0: float, y0: float) -> Callable[[Any, Any], tuple[Any, Any]]:
@@ -285,11 +288,12 @@ def encode_png(indexed: np.ndarray) -> bytes:
 TRANSPARENT_TILE = encode_png(np.zeros((TILE, TILE), dtype=np.uint8))
 
 
-def pool_factor(zoom: int, ref_lat: float = 46.5) -> int:
-    """Le facteur de réduction de l'image à ce zoom : un pixel d'écran vaut 1 à 8 pixels de 500 m (calculé à la latitude de la zone)."""
+def pool_factor(zoom: int, ref_lat: float = 46.5, pixel_m: float = PIXEL_M) -> int:
+    """Le facteur de réduction de l'image à ce zoom : un pixel d'écran vaut 1 à 8 pixels de la grille (500 m par défaut), calculé à
+    la latitude de la zone (une grille en Web Mercator, dont les pixels se mesurent comme ceux de l'écran, passe `ref_lat` = 0)."""
     metres_per_pixel = 156543.03 * np.cos(np.radians(ref_lat)) / (2**zoom)
-    for factor, limit in ((1, 1000.0), (2, 2000.0), (4, 4000.0)):
-        if metres_per_pixel < limit:
+    for factor in (1, 2, 4):
+        if metres_per_pixel < 2 * factor * pixel_m:
             return factor
     return 8
 
@@ -305,8 +309,8 @@ def tile_png(frame: RadarFrame, z: int, x: int, y: int) -> bytes:
     lon_grid, lat_grid = np.meshgrid(lon, lat)
     area = frame.area
     px, py = area.project(lat_grid, lon_grid)
-    factor = pool_factor(z, area.ref_lat)
-    cell = PIXEL_M * factor
+    factor = pool_factor(z, area.ref_lat, area.pixel_m)
+    cell = area.pixel_m * factor
     col = np.floor(px / cell).astype(np.int64)
     row = np.floor((area.top_m - py) / cell).astype(np.int64)
     pooled = frame.pooled(factor)
