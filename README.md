@@ -235,6 +235,15 @@ Le 27/11/2026, Vigie s'est mis à demander la durée d'ensoleillement de chaque 
   qui la donnent ; ni ECMWF IFS ni GFS 0,11° ne l'ont dans Open-Meteo, ni les modèles de Météo-France. Place estimée
   ≈ 1 Go (une variable de GFS 0,25° prend 0,2 à 0,5 Go ici).
 
+Le 30/11/2026, deux trous vus dans Vigie en production :
+
+- **Maximum et minimum du jour** : nuls à Londres et Oslo, et sur 76 points d'une grille de 3° en Europe (Royaume-Uni,
+  Irlande, Scandinavie, Finlande, pays baltes), là où `best_match` prend ECMWF IFS 9 km. Open-Meteo tire le maximum et le
+  minimum du jour de ce modèle de `temperature_2m_max` et `temperature_2m_min`, que la synchro ne demandait pas. Elles
+  sont ajoutées à `open-meteo-world-sync-lourds` (≈ 2,4 Go chacune dans le bucket, ≈ 5 Go de plus à chaque run).
+- **Pollens d'Europe** : nuls, l'API publique donne une valeur (0,0 hors saison). Les 6 pollens n'existent que dans CAMS
+  Europe ; ils sont ajoutés à `open-meteo-world-sync` (quelques Mo).
+
 ## Ménage des vieux morceaux d'Open-Meteo (France et monde)
 
 Open-Meteo range chaque variable en morceaux de quelques jours (`chunk_N.om`). La synchro (`sync --past-days 2`) écrit
