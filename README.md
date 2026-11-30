@@ -244,6 +244,19 @@ Le 30/11/2026, deux trous vus dans Vigie en production :
 - **Pollens d'Europe** : nuls, l'API publique donne une valeur (0,0 hors saison). Les 6 pollens n'existent que dans CAMS
   Europe ; ils sont ajoutés à `open-meteo-world-sync` (quelques Mo).
 
+Le même jour, trois modèles régionaux du bucket rejoignent `open-meteo-world-sync`. `best_match` (Open-Meteo 1.8.0) a une
+branche par région, prise même quand son modèle manque : Oslo, Amsterdam et Londres suivaient ECMWF IFS 9 km seul.
+
+| Modèle | Zone | Téléchargement estimé (listing du bucket) |
+|---|---|---|
+| `metno_nordic_pp` | Norvège, Suède, Finlande, Danemark (au nord de 54,9° N), 1 km | ≈ 1 Go par run, un run par heure |
+| `knmi_harmonie_arome_netherlands` | Pays-Bas, Belgique, 2 km | ≈ 0,07 Go par run, un par heure |
+| `dwd_icon_d2_15min` | Europe centrale, pluie au quart d'heure | ≈ 0,2 Go par run, toutes les 3 h |
+
+L'estimateur donne 54 Go par run pour ECMWF IFS, mesuré à 44-46 Go avant l'ajout du maximum et du minimum : il surestime
+un peu. Laissés de côté : ICON-CH2 et ICON-2I (`best_match` ne les lit pas), UKMO 2 km (licence CC BY-SA ; sa branche lit
+aussi le global à 10 km, ≈ 52 Go par jour), HRRR au quart d'heure et NBM aux États-Unis (≈ 74 et 148 Go par jour).
+
 ## Ménage des vieux morceaux d'Open-Meteo (France et monde)
 
 Open-Meteo range chaque variable en morceaux de quelques jours (`chunk_N.om`). La synchro (`sync --past-days 2`) écrit
