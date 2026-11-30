@@ -79,10 +79,22 @@ services:
     # et D2, HRRR et les autres modèles qui la donnent ; ni ECMWF IFS ni GFS 0,11° ne l'ont dans Open-Meteo.
     # Les 6 pollens (ajoutés le 30/11/2026) n'existent que dans CAMS Europe : sans eux, Vigie demandait les pollens de
     # l'Europe et recevait null (vu à Berlin), là où l'API publique d'Open-Meteo donne une valeur (0,0 hors saison).
+    # Deux modèles régionaux ajoutés le 30/11/2026 (CC BY 4.0) : best_match d'Open-Meteo 1.8.0 a une branche par région,
+    # prise même quand son modèle manque ; Oslo, Amsterdam et Londres suivaient alors ECMWF IFS 9 km seul.
+    # - metno_nordic_pp (MET Nordic 1 km, au nord de 54,9° N) : ≈ 1 Go par run, un run par heure (≈ 25 Go par jour).
+    #   Température à J0 contre les METAR, 21 jours : Oslo 0,50 °C contre 0,88 pour IFS, Copenhague 0,42 contre 0,62,
+    #   Helsinki 0,38 contre 0,60, Stockholm 1,44 contre 1,17.
+    # - dwd_icon_d2_15min (pluie au quart d'heure d'ICON-D2, quand Vigie demande minutely_15) : ≈ 0,2 Go par run, toutes les 3 h.
+    # Pas copiés :
+    # - knmi_harmonie_arome_netherlands : moins bon qu'IFS sur 4 aéroports sur 5 (même mesure ; Schiphol 1,32 contre 0,85,
+    #   moyenne 0,98 contre 0,84) ; sa branche place IFS devant ICON-D2, le meilleur ici (0,51 à 0,64).
+    # - meteoswiss_icon_ch2 et italia_meteo_arpae_icon_2i : best_match ne les lit pas.
+    # - UKMO 2 km : licence CC BY-SA, décision d'Axel ; sa branche lit aussi le global 10 km, ≈ 52 Go par jour.
+    # - HRRR au quart d'heure et NBM (États-Unis) : ≈ 74 et 148 Go par jour.
     # ECMWF IFS 9 km et GFS 0,11° (les trois quarts du volume) ont leur propre synchro, juste après.
     # --concurrent 1 ici et 1 là-bas : 2 téléchargements à la fois comme avant, le disque plafonne vers 50 Mo/s.
     command: >
-      sync ncep_gfs025,ncep_gefs025,ecmwf_ifs025_ensemble,cams_global,cams_europe,dwd_icon_eu,dwd_icon_d2,ncep_hrrr_conus,cmc_gem_hrdps,jma_msm,jma_gsm,dmi_harmonie_arome_europe,knmi_harmonie_arome_europe,meteoswiss_icon_ch1
+      sync ncep_gfs025,ncep_gefs025,ecmwf_ifs025_ensemble,cams_global,cams_europe,dwd_icon_eu,dwd_icon_d2,dwd_icon_d2_15min,ncep_hrrr_conus,cmc_gem_hrdps,jma_msm,jma_gsm,dmi_harmonie_arome_europe,knmi_harmonie_arome_europe,metno_nordic_pp,meteoswiss_icon_ch1
       temperature_2m,apparent_temperature,relative_humidity_2m,dew_point_2m,pressure_msl,surface_pressure,wind_speed_10m,wind_direction_10m,wind_u_component_10m,wind_v_component_10m,wind_gusts_10m,precipitation,rain,showers,snowfall,snowfall_water_equivalent,weather_code,uv_index,cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,shortwave_radiation,direct_radiation,diffuse_radiation,cape,convective_inhibition,precipitation_probability,visibility,is_day,sunshine_duration,frozen_precipitation_percent,freezing_level_height,pm10,pm2_5,ozone,nitrogen_dioxide,sulphur_dioxide,carbon_monoxide,dust,aerosol_optical_depth,european_aqi,us_aqi,alder_pollen,birch_pollen,grass_pollen,mugwort_pollen,olive_pollen,ragweed_pollen
       --past-days 2 --repeat-interval 60 --concurrent 1
     deploy:
