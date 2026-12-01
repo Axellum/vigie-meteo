@@ -1,6 +1,6 @@
 # Stack Docker optimisée pour Oracle Cloud (Ampere A1 : 4 OCPU ARM64, 24 Go RAM depuis le 18/11/2026).
 # Démarre :
-# 1. open-meteo-sync : synchronise uniquement AROME HD + ARPEGE Europe (France)
+# 1. open-meteo-sync : synchronise uniquement AROME HD, AROME 2,5 km et ARPEGE Europe (France), plus la mer
 # 2. open-meteo      : moteur API Open-Meteo local (4 Go de cache RAM)
 # 3. meteo-api       : facade FastAPI unifiée sur le port 8000 (accessible via WireGuard 192.168.27.65:8000)
 # 4. et 5., profil « monde » seulement (COMPOSE_PROFILES=monde) : Open-Meteo pour le monde entier sur un disque à part
@@ -24,9 +24,15 @@ services:
     volumes:
       - open_meteo_data:/app/data
     # Synchronisation ciblée Météo-France (AROME HD 1,5 km + 15 min, ARPEGE Europe 11 km, MFWAM vagues, courants et SST)
+    # AROME 2,5 km (meteofrance_arome_france0025, ajouté le 30/11/2026) : meteofrance_seamless le mêle entre ARPEGE Europe et
+    # AROME HD. Il donne la nébulosité totale, la pression et le rayonnement, qu'AROME HD n'a pas : sans lui, ces trois
+    # champs (et le code du temps qui en dépend) venaient d'ARPEGE à 11 km. ≈ 0,35 Go par run, toutes les 3 h ; ≈ 0,8 Go de
+    # disque. Pas copiés, alors que meteofrance_seamless les lit aussi : ARPEGE monde (en France, mêmes variables et même
+    # horizon qu'ARPEGE Europe, qui la couvre toute) et AROME 2,5 km au quart d'heure (Vigie et la passerelle ne
+    # demandent au quart d'heure que la pluie, qu'AROME HD donne déjà).
     # --concurrent 1 pour préserver les cœurs et le disque Oracle
     command: >
-      sync meteofrance_arome_france_hd,meteofrance_arome_france_hd_15min,meteofrance_arpege_europe,meteofrance_wave,meteofrance_currents,meteofrance_sea_surface_temperature
+      sync meteofrance_arome_france_hd,meteofrance_arome_france_hd_15min,meteofrance_arome_france0025,meteofrance_arpege_europe,meteofrance_wave,meteofrance_currents,meteofrance_sea_surface_temperature
       temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,precipitation_probability,wind_speed_10m,wind_gusts_10m,wind_direction_10m,wind_u_component_10m,wind_v_component_10m,cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,surface_pressure,pressure_msl,uv_index,shortwave_radiation,weather_code,snowfall_water_equivalent,cape,wave_height,wave_direction,wave_period,swell_wave_height,swell_wave_direction,swell_wave_period,secondary_swell_wave_height,secondary_swell_wave_direction,secondary_swell_wave_period,wind_wave_height,wind_wave_direction,wind_wave_period,ocean_u_current,ocean_v_current,sea_surface_temperature
       --past-days 2 --repeat-interval 60 --concurrent 1
     deploy:
@@ -43,6 +49,10 @@ services:
       <<: *om-env
     volumes:
       - open_meteo_data:/app/data
+      # Relief à 90 m (30/11/2026) : celui du serveur monde, en lecture seule, sans le télécharger une deuxième fois
+      # (9,8 Go). Sans lui, l'altitude d'un point était celle de la maille du modèle (Chamonix : 1 046 m au lieu de
+      # 1 034 m sur le serveur monde et l'API publique) et la température n'était pas corrigée de la différence.
+      - ${OM_WORLD_DATA:-/mnt/om-monde/data}/copernicus_dem90:/app/data/copernicus_dem90:ro
     command: ["serve", "--env", "production", "--hostname", "0.0.0.0", "--port", "8080"]
     # Sur Oracle, la chaîne DOCKER-USER bloque l'interface publique et autorise WireGuard (wg0)
     ports:

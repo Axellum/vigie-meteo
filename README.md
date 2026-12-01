@@ -23,7 +23,7 @@ C'est la source météo interne de [Vigie](https://github.com/Axellum/vigie-api)
 | `GET /v1/rain-nowcast?lat=48.85&lon=2.35` | Pluie dans l'heure PIAF (tranches de 5 min datées de leur fin ; repli AROME HD 15 min) : lue par Vigie |
 | `GET /v1/rain-nowcast/frames` | Échéances (+5 à +60 min, pas de 5 min) du run PIAF déjà en mémoire : heure du run, boîte France, légende et chemin des tuiles (503 sans run chargé) |
 | `GET /v1/rain-nowcast/tiles/{epoch}/{z}/{x}/{y}.png` | Tuile PNG 256 px (Web Mercator, zooms 3 à 10) d'une échéance PIAF en mémoire, même palette que le radar, transparente sans pluie ; `?run=` (le run lu dans `tile_path`) : immuable seulement si c'est le run qui l'a dessinée, sinon gardée 60 s, run dessiné dans `X-Piaf-Run` ; 404 hors run ou hors zooms, 503 sans run chargé |
-| `GET /v1/forecast?...` | Proxy 100 % compatible avec la signature Open-Meteo ; avec `models=meteofrance_seamless` : AROME HD puis ARPEGE Europe, variable par variable (lu par Vigie pour la météo de la France) ; en-têtes `X-Cache-Status` (`fresh` ou `stale`), `X-Cache-Age` et `Cache-Control` (temps restant du cache) |
+| `GET /v1/forecast?...` | Proxy 100 % compatible avec la signature Open-Meteo ; avec `models=meteofrance_seamless` : AROME HD, AROME 2,5 km puis ARPEGE Europe, variable par variable (lu par Vigie pour la météo de la France) ; en-têtes `X-Cache-Status` (`fresh` ou `stale`), `X-Cache-Age` et `Cache-Control` (temps restant du cache) |
 | `GET /v1/shortterm?lat=48.85&lon=2.35` | Grêle, rafales, visibilité, type et cumul (mm) de précipitation des prochaines heures (jusqu'à 6 h, pas de 15 min) du modèle AROME-PI de Météo-France : une carte de la France par run en mémoire, 404 hors de la métropole et de la Corse, 503 sans run récent : lue par Vigie |
 | `GET /v1/shortterm/grid?run=<secondes Unix>&step=1..24` | La pluie des 15 min d'une échéance AROME-PI sur toute la grille de la métropole et de la Corse (blocs de 0,04°, moyenne du bloc, mm), flottants de 16 bits du sud au nord compressés (zlib + base64), la grille déjà gardée pour `/v1/shortterm` ; sans `run`, le plus récent ; en-tête `X-Aromepi-Runs` (runs gardés), aussi sur le 404 d'un run pas encore lu ; réponse immuable : lue par la carte de la pluie au quart d'heure de Vigie, qui ne redemande plus le run au portail |
 | `GET /v1/overseas?lat=14.6&lon=-61.0` | Prévision horaire AROME-OM de Météo-France pour un point d'outre-mer (température, humidité, vent, rafales, pression, nébulosité, pluie ; jusqu'à +48 h ; deux runs recollés) : 404 hors des fenêtres servies, 503 sans run récent : lue par Vigie |
@@ -219,6 +219,21 @@ Le défaut du code (12) n'est pas changé : le service tourne avec `METEO_PIAF_S
    docker compose up -d --build
    ```
 
+### Relief et AROME 2,5 km du serveur France (30/11/2026)
+
+Deux écarts avec le `meteofrance_seamless` de l'API publique d'Open-Meteo, corrigés le 30/11/2026 :
+
+- **Relief à 90 m** : le serveur France n'avait pas `copernicus_dem90`. L'altitude d'un point était celle de la maille du
+  modèle (Chamonix : 1 046 m, contre 1 034 m au public et sur le serveur monde), sans correction de la température.
+  `open-meteo-api` lit maintenant celui du serveur monde (`OM_WORLD_DATA`, 9,8 Go), en lecture seule, sans second
+  téléchargement. Sans le disque du monde, Docker crée un dossier vide à cet endroit (cas non essayé avec Open-Meteo).
+- **AROME 2,5 km** (`meteofrance_arome_france0025`) : il donne la nébulosité totale, la pression et le rayonnement,
+  qu'AROME HD n'a pas ; ces champs venaient d'ARPEGE à 11 km. ≈ 0,35 Go par run toutes les 3 h, ≈ 0,8 Go de disque
+  (estimation par le listing du bucket, qui retombe sur la taille réelle d'AROME HD et d'ARPEGE Europe).
+
+Pas copiés, alors que `meteofrance_seamless` les lit aussi : ARPEGE monde (en France, mêmes variables et même horizon
+qu'ARPEGE Europe) et AROME 2,5 km au quart d'heure (Vigie et la passerelle n'y demandent que la pluie, qu'AROME HD donne).
+
 ## Open-Meteo pour le monde entier (profil « monde »)
 
 En plus de la France, la pile peut servir Open-Meteo pour le monde entier (prévisions, probabilités, qualité de l'air),
@@ -347,7 +362,8 @@ demandé ensuite lit le disque (~50 Mo/s). Le 24/11/2026, 11 % des données de l
 40 points neufs répondaient en 293 ms de médiane (722 ms au 9e décile).
 
 `om_prechauffer.sh` lit, dans le conteneur de l'API (le cache est compté dans sa limite de 12 Go), les morceaux réécrits
-depuis 48 heures des modèles que Vigie lit pour la météo : AROME HD, ses quarts d'heure et ARPEGE, ~5 Go. Premier
+depuis 48 heures des modèles que Vigie lit pour la météo : AROME HD, ses quarts d'heure, AROME 2,5 km (depuis le
+30/11/2026) et ARPEGE, ~6 Go. Premier
 passage : 55 s ; ensuite moins d'une seconde. Après : 40 points neufs en 8 ms de médiane (9 ms au 9e décile). La mer
 (MFWAM) répondait déjà en 2,5 ms à froid et n'est pas préchauffée. `posix_fadvise(WILLNEED)` ne chargeait qu'un tiers
 des fichiers : ils sont vraiment lus.
