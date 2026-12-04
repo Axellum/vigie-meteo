@@ -6,7 +6,9 @@ valide connue en l'indiquant explicitement (`status: "stale"`).
 """
 
 import asyncio
+import contextlib
 import json
+import random
 import sqlite3
 import threading
 import time
@@ -34,58 +36,75 @@ class CacheStore:
         self._ready_purged_at = 0.0
         if db_path != ":memory:":
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(db_path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._init_schema()
+        self._conn = sqlite3.connect(db_path, timeout=10.0, check_same_thread=False)
+        try:
+            self._conn.row_factory = sqlite3.Row
+            self._init_schema()
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
+                self._conn.close()
+            raise
 
     def _init_schema(self) -> None:
         with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute("PRAGMA synchronous=NORMAL;")
-            # Réglages par connexion (donc par processus) : 16 Mo de cache de pages, fichier projeté en mémoire jusqu'à 256 Mo
-            # (une réponse « hourly » pèse ~145 Ko), tris et index temporaires en mémoire, attente d'un verrou tenu par l'autre processus.
-            for pragma in PRAGMAS:
-                self._conn.execute(f"PRAGMA {pragma};")
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS cache_entries (
-                    cache_key TEXT PRIMARY KEY,
-                    provider TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    updated_at_ts REAL NOT NULL
-                )
-                """
-            )
-            # Réponses prêtes (`/v1/weather`, `/v1/compact`) : les octets JSON envoyés, servis tels quels jusqu'à `expires_at_ts`.
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS ready_responses (
-                    cache_key TEXT PRIMARY KEY,
-                    body BLOB NOT NULL,
-                    expires_at_ts REAL NOT NULL
-                )
-                """
-            )
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS circuit_state (
-                    provider TEXT PRIMARY KEY,
-                    fail_count INTEGER NOT NULL DEFAULT 0,
-                    open_until_ts REAL NOT NULL DEFAULT 0,
-                    last_success_ts REAL,
-                    last_error TEXT
-                )
-                """
-            )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_cache_entries_updated_at_provider "
-                "ON cache_entries (updated_at_ts, provider)"
-            )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_ready_responses_expires_at "
-                "ON ready_responses (expires_at_ts)"
-            )
-            self._conn.commit()
+            for attempt in range(10):
+                try:
+                    # Configure busy_timeout before switching to WAL so concurrent startup connections wait instead of failing immediately.
+                    self._conn.execute("PRAGMA busy_timeout=5000;")
+                    self._conn.execute("PRAGMA journal_mode=WAL;")
+                    self._conn.execute("PRAGMA synchronous=NORMAL;")
+                    # Réglages par connexion (donc par processus) : 16 Mo de cache de pages, fichier projeté en mémoire jusqu'à 256 Mo
+                    # (une réponse « hourly » pèse ~145 Ko), tris et index temporaires en mémoire, attente d'un verrou tenu par l'autre processus.
+                    for pragma in PRAGMAS:
+                        self._conn.execute(f"PRAGMA {pragma};")
+                    self._conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS cache_entries (
+                            cache_key TEXT PRIMARY KEY,
+                            provider TEXT NOT NULL,
+                            payload_json TEXT NOT NULL,
+                            updated_at_ts REAL NOT NULL
+                        )
+                        """
+                    )
+                    # Réponses prêtes (`/v1/weather`, `/v1/compact`) : les octets JSON envoyés, servis tels quels jusqu'à `expires_at_ts`.
+                    self._conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS ready_responses (
+                            cache_key TEXT PRIMARY KEY,
+                            body BLOB NOT NULL,
+                            expires_at_ts REAL NOT NULL
+                        )
+                        """
+                    )
+                    self._conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS circuit_state (
+                            provider TEXT PRIMARY KEY,
+                            fail_count INTEGER NOT NULL DEFAULT 0,
+                            open_until_ts REAL NOT NULL DEFAULT 0,
+                            last_success_ts REAL,
+                            last_error TEXT
+                        )
+                        """
+                    )
+                    self._conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_cache_entries_updated_at_provider "
+                        "ON cache_entries (updated_at_ts, provider)"
+                    )
+                    self._conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_ready_responses_expires_at "
+                        "ON ready_responses (expires_at_ts)"
+                    )
+                    self._conn.commit()
+                    return
+                except sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if attempt == 9 or ("locked" not in msg and "busy" not in msg):
+                        raise
+                    with contextlib.suppress(sqlite3.Error):
+                        self._conn.rollback()
+                time.sleep(random.uniform(0.01, 0.05))
 
     def close(self) -> None:
         """Ferme proprement la connexion SQLite."""

@@ -476,8 +476,10 @@ class PeAromeCollector(_EnsembleCollector):
             self._partial_run, self._partial, self._geometry = run, {}, None
             await asyncio.to_thread(self._resume, run)
         sem = asyncio.Semaphore(self._settings.pearome_concurrency)
+        forget_partial = False
 
         async def one(product: Product, hour: int) -> None:
+            nonlocal forget_partial
             if (product.key, hour) in self._partial:
                 return
             async with sem:
@@ -487,7 +489,8 @@ class PeAromeCollector(_EnsembleCollector):
                 self._geometry = geometry
                 await _to_thread_complete(self.store.save_piece, epoch, "geometry", geometry_to_array(geometry))
             elif geometry != self._geometry:
-                await self._aforget(epoch)
+                # Defer partial cleanup until TaskGroup exits so in-flight _to_thread_complete writes cannot recreate files.
+                forget_partial = True
                 raise ValueError(f"cartes PE-AROME de géométries différentes dans le run {run_stamp(run)}")
 
             def _reduce_and_save() -> np.ndarray:
@@ -504,6 +507,9 @@ class PeAromeCollector(_EnsembleCollector):
                     for hour in product.hours:
                         group.create_task(one(product, hour))
         except ExceptionGroup as errors:
+            if forget_partial:
+                await self._aforget(epoch)
+                self._partial, self._geometry = {}, None
             raise errors.exceptions[0] from None
         geometry = self._geometry
         assert geometry is not None
@@ -568,8 +574,10 @@ class PeArpegeCollector(_EnsembleCollector):
             await asyncio.to_thread(self._resume, run)
         sem = asyncio.Semaphore(self._settings.pearp_concurrency)
         thresholds = tuple(ARPEGE_THRESHOLDS_MM.values())
+        forget_partial = False
 
         async def one(member: int, hour: int) -> None:
+            nonlocal forget_partial
             if (hour, member) in self._done:
                 return
             async with sem:
@@ -583,7 +591,8 @@ class PeArpegeCollector(_EnsembleCollector):
                 self._geometry = geometry
                 await _to_thread_complete(self.store.save_piece, epoch, "geometry", geometry_to_array(geometry))
             elif geometry != self._geometry:
-                await self._aforget(epoch)
+                # Defer partial cleanup until TaskGroup exits so in-flight _to_thread_complete writes cannot recreate files.
+                forget_partial = True
                 raise ValueError(f"cartes PE-ARPEGE de géométries différentes dans le run {run_stamp(run)}")
 
             def _compute_and_save() -> np.ndarray:
@@ -600,6 +609,9 @@ class PeArpegeCollector(_EnsembleCollector):
                     for member in range(MEMBERS):
                         group.create_task(one(member, hour))
         except ExceptionGroup as errors:
+            if forget_partial:
+                await self._aforget(epoch)
+                self._counts, self._done, self._geometry = {}, set(), None
             raise errors.exceptions[0] from None
         geometry = self._geometry
         assert geometry is not None

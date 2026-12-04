@@ -7,6 +7,7 @@ petites (la grille entière n'est pas utile aux tests) mais gardent la même ori
 
 from __future__ import annotations
 
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -198,6 +199,54 @@ def test_an_unfinished_run_is_never_listed_or_served(tmp_path: Path) -> None:
     store = AromeOmStore(tmp_path)
     (store.work_dir(int(RUN.timestamp()))).mkdir(parents=True)
     assert store.epochs() == [] and store.latest_runs() == []
+
+
+def test_latest_runs_concurrent_finish_never_evicts_newly_finished_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AromeOmStore.latest_runs must read epochs under _lock so concurrent runs cannot evict a newly finished epoch."""
+    store = AromeOmStore(tmp_path, keep_runs=4)
+    write_run(store, RUN, temperature=20.0)
+    write_run(store, RUN + timedelta(hours=6), temperature=22.0)
+
+    orig_epochs = store.epochs
+    lock_states: list[bool] = []
+
+    def spy_epochs() -> list[int]:
+        lock_states.append(store._lock.locked())
+        return orig_epochs()
+
+    monkeypatch.setattr(store, "epochs", spy_epochs)
+    assert len(store.latest_runs(2)) == 2
+    assert lock_states == [True]
+    monkeypatch.setattr(store, "epochs", orig_epochs)
+
+    errors: list[Exception] = []
+    final_run = RUN + timedelta(hours=18)
+    final_epoch = int(final_run.timestamp())
+    stop = threading.Event()
+
+    def reader() -> None:
+        try:
+            while not stop.is_set():
+                store.latest_runs(2)
+        except Exception as exc:  # pragma: no cover - asserted empty below
+            errors.append(exc)
+
+    readers = [threading.Thread(target=reader) for _ in range(4)]
+    for t in readers:
+        t.start()
+    try:
+        for h in (12, 18):
+            write_run(store, RUN + timedelta(hours=h), temperature=24.0 + h)
+            store.latest_runs(2)
+    finally:
+        stop.set()
+        for t in readers:
+            t.join(timeout=5.0)
+
+    assert errors == []
+    assert final_epoch in store._memory
 
 
 def test_merged_series_takes_the_newest_run_for_each_hour_and_keeps_the_previous_gust(tmp_path: Path) -> None:

@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import json
 import logging
 import sqlite3
 import threading
@@ -329,13 +330,18 @@ def create_app(
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
-        safe_detail = redact_secret(str(exc.detail), cfg)
+        raw_detail = (
+            json.dumps(exc.detail, ensure_ascii=False, default=str)
+            if isinstance(exc.detail, (dict, list))
+            else str(exc.detail)
+        )
+        safe_detail = redact_secret(raw_detail, cfg)
         problem = ProblemDetail(
             type=f"https://httpstatuses.com/{exc.status_code}",
             title=safe_detail,
             status=exc.status_code,
             detail=safe_detail,
-            instance=str(request.url.path),
+            instance=redact_secret(str(request.url.path), cfg),
         )
         return JSONResponse(
             status_code=exc.status_code,
@@ -346,12 +352,13 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+        raw_detail = json.dumps(exc.errors(), ensure_ascii=False, default=str)
         problem = ProblemDetail(
             type="https://httpstatuses.com/422",
             title="Unprocessable Entity",
             status=422,
-            detail=redact_secret(str(exc.errors()), cfg),
-            instance=str(request.url.path),
+            detail=redact_secret(raw_detail, cfg),
+            instance=redact_secret(str(request.url.path), cfg),
         )
         return JSONResponse(
             status_code=422,

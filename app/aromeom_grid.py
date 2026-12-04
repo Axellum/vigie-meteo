@@ -218,8 +218,8 @@ class AromeOmStore:
 
     def latest_runs(self, count: int = 2) -> list[AromeOmRun]:
         """Les `count` runs complets les plus récents, du plus récent au plus ancien."""
-        epochs = self.epochs()
         with self._lock:
+            epochs = self.epochs()
             runs = []
             for epoch in reversed(epochs):
                 if epoch not in self._memory:

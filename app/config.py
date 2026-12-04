@@ -3,6 +3,9 @@
 Les secrets (clés API) ne sont jamais journalisés ni exposés dans les réponses HTTP.
 """
 
+import json
+import re
+import urllib.parse
 from functools import lru_cache
 
 from pydantic import Field, SecretStr
@@ -191,11 +194,24 @@ def get_settings() -> Settings:
 
 
 def redact_secret(text: str, settings: Settings) -> str:
-    """Masque toute occurrence des secrets connus dans une chaîne d'erreur ou de log."""
-    cleaned = text
+    """Mask any known secret occurrences (raw, stripped, URL-encoded, and escaped variants) in an error or log string."""
+    needles: set[str] = set()
     for secret in (settings.api_key, settings.meteofrance_api_key):
-        if secret is not None:
-            raw = secret.get_secret_value()
-            if raw:
-                cleaned = cleaned.replace(raw, "***REDACTED***")
-    return cleaned
+        if secret is None:
+            continue
+        raw = secret.get_secret_value()
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        for candidate in (raw, stripped):
+            if not candidate:
+                continue
+            needles.add(candidate)
+            needles.add(urllib.parse.quote(candidate, safe=""))
+            needles.add(repr(candidate)[1:-1])
+            needles.add(candidate.replace("\\", "\\\\"))
+            needles.add(json.dumps(candidate, ensure_ascii=False)[1:-1])
+    if not needles:
+        return text
+    pattern = re.compile("|".join(re.escape(n) for n in sorted(needles, key=len, reverse=True)))
+    return pattern.sub("***REDACTED***", text)

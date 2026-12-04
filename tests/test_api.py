@@ -8,7 +8,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import Settings
+from app.config import Settings, redact_secret
 from app.main import create_app
 from tests.piaf_grib import piaf_filled
 
@@ -510,3 +510,81 @@ def test_validation_error_redacts_secrets_in_detail(tmp_path: Path) -> None:
             problem = resp.json()
             assert "***REDACTED***" in problem["detail"]
             assert secret not in resp.text
+
+
+def test_redact_secret_handles_whitespace_overlap_escaping_and_url_encoding() -> None:
+    """redact_secret must handle .env padding, overlapping keys, URL encoding, and escaped strings."""
+    settings = Settings(
+        METEO_API_KEY="secret\n",
+        METEOFRANCE_API_KEY="  prefix-secret-suffix  ",
+    )
+    msg = (
+        "overlap=prefix-secret-suffix raw=secret\n"
+        "stripped=secret padded=prefix-secret-suffix "
+        "url=prefix-secret-suffix%20%20"
+    )
+    cleaned = redact_secret(msg, settings)
+    assert "secret" not in cleaned
+    assert "prefix" not in cleaned
+    assert "suffix" not in cleaned
+    assert cleaned.count("***REDACTED***") == 5
+
+    special = Settings(
+        METEO_API_KEY=r"key$1.*+?[](^)\|end",
+        METEOFRANCE_API_KEY="ab+cd/ef=12",
+    )
+    encoded_msg = (
+        r"raw=key$1.*+?[](^)\|end "
+        r"escaped=key$1.*+?[](^)\\|end "
+        "url=ab%2Bcd%2Fef%3D12"
+    )
+    cleaned_special = redact_secret(encoded_msg, special)
+    assert "key$1" not in cleaned_special
+    assert "ab%2Bcd" not in cleaned_special
+    assert cleaned_special.count("***REDACTED***") == 3
+
+
+def test_http_exception_dict_detail_and_validation_error_redact_escaped_secrets(tmp_path: Path) -> None:
+    """400 dict detail and 422 RequestValidationError must redact secrets containing backslashes and quotes."""
+    api_secret = r"sec\ret'123"
+    mf_secret = 'key$1.*+?[](^)\\|"end'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_sample_open_meteo_payload())
+
+    transport = httpx.MockTransport(handler)
+    settings = Settings(
+        METEO_DB_PATH=str(tmp_path / "test_cache.db"),
+        METEO_API_KEY=api_secret,
+        METEOFRANCE_API_KEY=mf_secret,
+        OPEN_METEO_BASE_URL="http://open-meteo.local:8080",
+        OPEN_METEO_FALLBACK_URL=None,
+    )
+    app = create_app(settings=settings, http_client=httpx.AsyncClient(transport=transport))
+
+    from fastapi import HTTPException
+
+    @app.get("/_test_dict_400")
+    async def _raise_dict_400() -> None:
+        raise HTTPException(status_code=400, detail={"k1": api_secret, "nested": [mf_secret]})
+
+    with TestClient(app) as client:
+        r400 = client.get("/_test_dict_400", headers={"X-API-Key": api_secret})
+        assert r400.status_code == 400
+        p400 = r400.json()
+        assert "***REDACTED***" in p400["title"]
+        assert "***REDACTED***" in p400["detail"]
+        for needle in (api_secret, mf_secret, r"sec\\ret", r'\\|"end'):
+            assert needle not in r400.text
+
+        for secret in (api_secret, mf_secret):
+            r422 = client.get(
+                "/v1/weather",
+                params={"lat": secret, "lon": 2.35},
+                headers={"X-API-Key": api_secret},
+            )
+            assert r422.status_code == 422
+            p422 = r422.json()
+            assert "***REDACTED***" in p422["detail"]
+            assert secret not in r422.text
+            assert secret.replace("\\", "\\\\") not in r422.text
