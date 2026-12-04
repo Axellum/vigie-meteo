@@ -10,7 +10,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from app.config import Settings
+from app.config import Settings, redact_secret
 from app.models import ProblemDetail
 
 PUBLIC_PATHS = {"/v1/health", "/docs", "/redoc", "/openapi.json"}
@@ -43,7 +43,7 @@ class ApiKeyMiddleware(BaseHTTPMiddleware):
                 title="Unauthorized",
                 status=401,
                 detail="Clé API manquante ou invalide (X-API-Key ou Authorization: Bearer).",
-                instance=str(request.url.path),
+                instance=redact_secret(str(request.url.path), self._settings),
             )
             return JSONResponse(
                 status_code=401,

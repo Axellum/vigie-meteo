@@ -193,6 +193,9 @@ def get_settings() -> Settings:
     return Settings()
 
 
+_HEX_ESCAPE_RE = re.compile(r"%[0-9A-F]{2}")
+
+
 def redact_secret(text: str, settings: Settings) -> str:
     """Mask any known secret occurrences (raw, stripped, URL-encoded, and escaped variants) in an error or log string."""
     needles: set[str] = set()
@@ -207,11 +210,22 @@ def redact_secret(text: str, settings: Settings) -> str:
             if not candidate:
                 continue
             needles.add(candidate)
-            needles.add(urllib.parse.quote(candidate, safe=""))
             needles.add(repr(candidate)[1:-1])
             needles.add(candidate.replace("\\", "\\\\"))
             needles.add(json.dumps(candidate, ensure_ascii=False)[1:-1])
-    if not needles:
+            # Cover full encoding, path-safe encoding, Starlette/ASGI pchar normalization, and httpx query (+) encoding.
+            url_variants = (
+                urllib.parse.quote(candidate, safe=""),
+                urllib.parse.quote(candidate),
+                urllib.parse.quote(candidate, safe="/:@!$&'()*+,;=-._~"),
+                urllib.parse.quote_plus(candidate),
+            )
+            for encoded in url_variants:
+                needles.add(encoded)
+                # Also match lowercase %xx hex escapes without altering literal uppercase characters in the secret.
+                needles.add(_HEX_ESCAPE_RE.sub(lambda m: m.group(0).lower(), encoded))
+    non_empty = [n for n in needles if n]
+    if not non_empty:
         return text
-    pattern = re.compile("|".join(re.escape(n) for n in sorted(needles, key=len, reverse=True)))
+    pattern = re.compile("|".join(re.escape(n) for n in sorted(non_empty, key=len, reverse=True)))
     return pattern.sub("***REDACTED***", text)

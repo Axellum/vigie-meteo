@@ -588,3 +588,72 @@ def test_http_exception_dict_detail_and_validation_error_redact_escaped_secrets(
             assert "***REDACTED***" in p422["detail"]
             assert secret not in r422.text
             assert secret.replace("\\", "\\\\") not in r422.text
+
+
+def test_redact_secret_covers_partial_url_quote_plus_and_lowercase_hex() -> None:
+    """redact_secret must mask httpx quote_plus (+), path-safe, pchar-safe, and lowercase %xx variants."""
+    space_settings = Settings(
+        METEO_API_KEY="sec/ret with spaces",
+        METEOFRANCE_API_KEY="my-token with spaces",
+    )
+    httpx_url = str(
+        httpx.Request(
+            "GET",
+            "https://api.meteofrance.fr/test",
+            params={"apikey": "my-token with spaces"},
+        ).url
+    )
+    cleaned_url = redact_secret(f"HTTPStatusError for url '{httpx_url}'", space_settings)
+    assert "my-token+with+spaces" not in cleaned_url
+    assert "my-token" not in cleaned_url
+    assert cleaned_url.endswith("?apikey=***REDACTED***'")
+
+    cleaned_path = redact_secret("GET /path/sec/ret%20with%20spaces/tail", space_settings)
+    assert cleaned_path == "GET /path/***REDACTED***/tail"
+
+    hex_settings = Settings(
+        METEO_API_KEY=r"MySec\ret'123",
+        METEOFRANCE_API_KEY=r"tok:en'123\456",
+    )
+    msg = (
+        "lower_full=MySec%5cret%27123 "
+        "lower_partial=MySec%5cret'123 "
+        "pchar_upper=tok:en'123%5C456 "
+        "pchar_lower=tok:en'123%5c456 "
+        "wrong_case=mysec%5cret%27123"
+    )
+    cleaned_hex = redact_secret(msg, hex_settings)
+    assert cleaned_hex == (
+        "lower_full=***REDACTED*** "
+        "lower_partial=***REDACTED*** "
+        "pchar_upper=***REDACTED*** "
+        "pchar_lower=***REDACTED*** "
+        "wrong_case=mysec%5cret%27123"
+    )
+
+
+def test_partial_url_encoded_secret_redacted_in_404_and_401_instance(tmp_path: Path) -> None:
+    """404 and 401 ProblemDetail.instance must redact partial ASGI-normalized URL secrets."""
+    api_secret = r"tok:en'123\456"
+    mf_secret = r"sec\ret'123"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_sample_open_meteo_payload())
+
+    with _make_client(tmp_path, handler, api_key=api_secret, mf_key=mf_secret) as client:
+        for encoded_path in (
+            "/v1/radar/sec%5Cret%27123/frames",
+            "/v1/radar/tok:en%27123%5C456/frames",
+        ):
+            r401 = client.get(encoded_path)
+            assert r401.status_code == 401
+            p401 = r401.json()
+            assert p401["instance"] == "/v1/radar/***REDACTED***/frames"
+            assert "123" not in r401.text
+
+            r404 = client.get(encoded_path, headers={"X-API-Key": api_secret})
+            assert r404.status_code == 404
+            p404 = r404.json()
+            assert p404["instance"] == "/v1/radar/***REDACTED***/frames"
+            assert "123" not in r404.text
+
