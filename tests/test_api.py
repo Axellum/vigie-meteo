@@ -631,6 +631,33 @@ def test_redact_secret_covers_partial_url_quote_plus_and_lowercase_hex() -> None
         "wrong_case=mysec%5cret%27123"
     )
 
+    mixed_settings = Settings(
+        METEO_API_KEY="foo%abbar",
+        METEOFRANCE_API_KEY=r"a\b:c",
+    )
+    mixed_msg = (
+        "raw=foo%abbar "
+        "wrong_lit=foo%ABbar "
+        "enc=foo%25abbar "
+        "wrong_enc=foo%25ABbar "
+        "mixed_1=a%5cb%3Ac "
+        "mixed_2=a%5Cb%3ac"
+    )
+    assert redact_secret(mixed_msg, mixed_settings) == (
+        "raw=***REDACTED*** "
+        "wrong_lit=foo%ABbar "
+        "enc=***REDACTED*** "
+        "wrong_enc=foo%25ABbar "
+        "mixed_1=***REDACTED*** "
+        "mixed_2=***REDACTED***"
+    )
+
+    starlette_settings = Settings(METEOFRANCE_API_KEY="a#b?c%d")
+    starlette_msg = "upper=a%23b%3Fc%d lower=a%23b%3fc%d wrong_pct=a%23b%3Fc%D"
+    assert redact_secret(starlette_msg, starlette_settings) == (
+        "upper=***REDACTED*** lower=***REDACTED*** wrong_pct=a%23b%3Fc%D"
+    )
+
 
 def test_partial_url_encoded_secret_redacted_in_404_and_401_instance(tmp_path: Path) -> None:
     """404 and 401 ProblemDetail.instance must redact partial ASGI-normalized URL secrets."""
@@ -656,4 +683,26 @@ def test_partial_url_encoded_secret_redacted_in_404_and_401_instance(tmp_path: P
             p404 = r404.json()
             assert p404["instance"] == "/v1/radar/***REDACTED***/frames"
             assert "123" not in r404.text
+
+    starlette_cases = [
+        (r"key$1.*+?[](^)\|end", "/v1/radar/key%241.%2A%2B%3F%5B%5D%28%5E%29%5C%7Cend/frames", "key$1"),
+        (r"a[b]c\d", "/v1/radar/a%5Bb%5Dc%5Cd/frames", "a[b]c"),
+        ("my secret\\123", "/v1/radar/my%20secret%5C123/frames", "my secret"),
+        ("a#b?c%d", "/v1/radar/a%23b%3Fc%25d/frames", "a%23b"),
+    ]
+    for idx, (secret, encoded_path, leak_marker) in enumerate(starlette_cases):
+        case_dir = tmp_path / f"starlette_{idx}"
+        case_dir.mkdir()
+        with _make_client(case_dir, handler, api_key=secret, mf_key=secret) as client:
+            r401 = client.get(encoded_path)
+            assert r401.status_code == 401
+            assert r401.json()["instance"] == "/v1/radar/***REDACTED***/frames"
+            assert leak_marker not in r401.text
+            assert secret not in r401.text
+
+            r404 = client.get(encoded_path, headers={"X-API-Key": secret})
+            assert r404.status_code == 404
+            assert r404.json()["instance"] == "/v1/radar/***REDACTED***/frames"
+            assert leak_marker not in r404.text
+            assert secret not in r404.text
 

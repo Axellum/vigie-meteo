@@ -193,12 +193,41 @@ def get_settings() -> Settings:
     return Settings()
 
 
-_HEX_ESCAPE_RE = re.compile(r"%[0-9A-F]{2}")
+_HEX_ESCAPE_RE = re.compile(r"(%[0-9A-Fa-f]{2})")
+_STARLETTE_PATH_ESCAPE_RE = re.compile(r"([?#\\])")
+_STARLETTE_PATH_ESCAPES = {"?": "%3F", "#": "%23", "\\": "%5C"}
+
+
+def _compile_url_variant_pattern(encoded: str) -> str:
+    """Escape a URL-encoded variant while matching %XX hex escapes case-insensitively."""
+    return "".join(
+        f"(?i:{part})" if _HEX_ESCAPE_RE.fullmatch(part) else re.escape(part)
+        for part in _HEX_ESCAPE_RE.split(encoded)
+        if part
+    )
+
+
+def _compile_starlette_path_pattern(candidate: str) -> tuple[str, int]:
+    """Match Starlette URL.path normalization (? -> %3F, # -> %23, \\ -> %5C) with case-insensitive hex."""
+    parts: list[str] = []
+    matched_len = 0
+    for chunk in _STARLETTE_PATH_ESCAPE_RE.split(candidate):
+        if not chunk:
+            continue
+        escaped = _STARLETTE_PATH_ESCAPES.get(chunk)
+        if escaped is not None:
+            parts.append(f"(?i:{escaped})")
+            matched_len += len(escaped)
+        else:
+            parts.append(re.escape(chunk))
+            matched_len += len(chunk)
+    return "".join(parts), matched_len
 
 
 def redact_secret(text: str, settings: Settings) -> str:
     """Mask any known secret occurrences (raw, stripped, URL-encoded, and escaped variants) in an error or log string."""
-    needles: set[str] = set()
+    # Map compiled regex fragment -> matched length so longest variants take precedence over substrings.
+    patterns: dict[str, int] = {}
     for secret in (settings.api_key, settings.meteofrance_api_key):
         if secret is None:
             continue
@@ -209,10 +238,15 @@ def redact_secret(text: str, settings: Settings) -> str:
         for candidate in (raw, stripped):
             if not candidate:
                 continue
-            needles.add(candidate)
-            needles.add(repr(candidate)[1:-1])
-            needles.add(candidate.replace("\\", "\\\\"))
-            needles.add(json.dumps(candidate, ensure_ascii=False)[1:-1])
+            literal_variants = (
+                candidate,
+                repr(candidate)[1:-1],
+                candidate.replace("\\", "\\\\"),
+                json.dumps(candidate, ensure_ascii=False)[1:-1],
+            )
+            for needle in literal_variants:
+                if needle:
+                    patterns.setdefault(re.escape(needle), len(needle))
             # Cover full encoding, path-safe encoding, Starlette/ASGI pchar normalization, and httpx query (+) encoding.
             url_variants = (
                 urllib.parse.quote(candidate, safe=""),
@@ -221,11 +255,13 @@ def redact_secret(text: str, settings: Settings) -> str:
                 urllib.parse.quote_plus(candidate),
             )
             for encoded in url_variants:
-                needles.add(encoded)
-                # Also match lowercase %xx hex escapes without altering literal uppercase characters in the secret.
-                needles.add(_HEX_ESCAPE_RE.sub(lambda m: m.group(0).lower(), encoded))
-    non_empty = [n for n in needles if n]
-    if not non_empty:
+                if encoded:
+                    patterns.setdefault(_compile_url_variant_pattern(encoded), len(encoded))
+            starlette_pat, starlette_len = _compile_starlette_path_pattern(candidate)
+            if starlette_pat:
+                patterns.setdefault(starlette_pat, starlette_len)
+    if not patterns:
         return text
-    pattern = re.compile("|".join(re.escape(n) for n in sorted(non_empty, key=len, reverse=True)))
+    ordered = sorted(patterns.items(), key=lambda item: (-item[1], item[0]))
+    pattern = re.compile("|".join(pat for pat, _ in ordered))
     return pattern.sub("***REDACTED***", text)
