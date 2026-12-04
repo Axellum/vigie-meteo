@@ -26,6 +26,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import threading
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -37,6 +38,7 @@ import numpy as np
 
 from app.aromepi_grid import STEP_SECONDS, STEPS, AromePiRun, Geometry, pool_code, pool_max, pool_mean, pool_min
 from app.collectors.grib2 import LatLonGrid, decode_latlon_simple
+from app.collectors.radar import _aexclusive
 from app.config import Settings, redact_secret
 
 try:  # pragma: no cover - dépend du système
@@ -91,6 +93,7 @@ class AromePiStore:
         self.directory = Path(directory)
         self.keep_runs = keep_runs
         self._memory: AromePiRun | None = None
+        self._lock = threading.Lock()
 
     def _path(self, epoch: int) -> Path:
         return self.directory / f"{epoch}.npz"
@@ -108,19 +111,24 @@ class AromePiStore:
         self.directory.mkdir(parents=True, exist_ok=True)
         epoch = int(run.run.timestamp())
         target = self._path(epoch)
-        tmp = target.with_suffix(".tmp")
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         g = run.geometry
-        with open(tmp, "wb") as handle:
-            np.savez_compressed(
-                handle,
-                geometry=np.array([g.lat0, g.lon0, g.dlat, g.dlon, g.nj, g.ni], dtype=np.float64),
-                gust_kmh=run.gust_kmh,
-                hail=run.hail,
-                visibility_m=run.visibility_m,
-                ptype=run.ptype,
-                **({} if run.rain_mm is None else {"rain_mm": run.rain_mm}),
-            )
-        os.replace(tmp, target)
+        try:
+            with open(tmp, "wb") as handle:
+                np.savez_compressed(
+                    handle,
+                    geometry=np.array([g.lat0, g.lon0, g.dlat, g.dlon, g.nj, g.ni], dtype=np.float64),
+                    gust_kmh=run.gust_kmh,
+                    hail=run.hail,
+                    visibility_m=run.visibility_m,
+                    ptype=run.ptype,
+                    **({} if run.rain_mm is None else {"rain_mm": run.rain_mm}),
+                )
+            os.replace(tmp, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
 
     def load(self, epoch: int) -> AromePiRun | None:
         try:
@@ -143,18 +151,19 @@ class AromePiStore:
 
     def latest(self) -> AromePiRun | None:
         """Le run le plus récent du disque ; le même objet tant qu'aucun plus récent n'est écrit."""
-        epochs = self.epochs()
-        if not epochs:
+        with self._lock:
+            epochs = self.epochs()
+            if not epochs:
+                return None
+            newest = int(self._memory.run.timestamp()) if self._memory is not None else None
+            if newest == epochs[-1]:
+                return self._memory
+            for epoch in reversed(epochs):  # un fichier illisible : le précédent
+                run = self.load(epoch)
+                if run is not None:
+                    self._memory = run
+                    return run
             return None
-        newest = int(self._memory.run.timestamp()) if self._memory is not None else None
-        if newest == epochs[-1]:
-            return self._memory
-        for epoch in reversed(epochs):  # un fichier illisible : le précédent
-            run = self.load(epoch)
-            if run is not None:
-                self._memory = run
-                return run
-        return None
 
     def purge(self) -> int:
         removed = 0
@@ -311,20 +320,25 @@ class AromePiCollector:
                         group.create_task(one(product, k))
         except ExceptionGroup as errors:
             raise errors.exceptions[0] from None
-        assert self._geometry is not None
+        geometry = self._geometry
+        assert geometry is not None
+        partial = self._partial
 
-        def stack(key: str) -> np.ndarray:
-            return np.stack([self._partial[(key, k)] for k in range(1, STEPS + 1)])
+        def _build_run() -> AromePiRun:
+            def stack(key: str) -> np.ndarray:
+                return np.stack([partial[(key, k)] for k in range(1, STEPS + 1)])
 
-        result = AromePiRun(
-            run=run,
-            geometry=self._geometry,
-            gust_kmh=stack("gust"),
-            hail=stack("hail"),
-            visibility_m=stack("visibility"),
-            ptype=stack("ptype"),
-            rain_mm=stack("rain"),
-        )
+            return AromePiRun(
+                run=run,
+                geometry=geometry,
+                gust_kmh=stack("gust"),
+                hail=stack("hail"),
+                visibility_m=stack("visibility"),
+                ptype=stack("ptype"),
+                rain_mm=stack("rain"),
+            )
+
+        result = await asyncio.to_thread(_build_run)
         self._partial_run, self._partial, self._geometry = None, {}, None
         return result
 
@@ -338,10 +352,10 @@ class AromePiCollector:
     async def refresh(self, now: float | None = None) -> bool:
         """Télécharge le dernier run publié s'il est plus récent que le dernier gardé. Vrai si un run a été écrit."""
         now = time.time() if now is None else now
-        if not self.enabled() or not self.due(now):
+        if not self.enabled() or not await asyncio.to_thread(self.due, now):
             return False
         self._last_try = now
-        with _exclusive(self.store.directory) as mine:
+        async with _aexclusive(self.store.directory) as mine:
             if not mine:
                 return False
             try:
@@ -356,7 +370,7 @@ class AromePiCollector:
                 return False
 
     async def _fetch_new(self, now: float) -> bool:
-        epochs = self.store.epochs()
+        epochs = await asyncio.to_thread(self.store.epochs)
         latest = epochs[-1] if epochs else 0
         for run in run_candidates(datetime.fromtimestamp(now, tz=UTC), self._settings.aromepi_publish_delay_minutes):
             if int(run.timestamp()) <= latest:
@@ -364,8 +378,8 @@ class AromePiCollector:
             if not await self._exists(run):
                 continue
             loaded = await self._download(run)
-            self.store.save(loaded)
-            self.store.purge()
+            await asyncio.to_thread(self.store.save, loaded)
+            await asyncio.to_thread(self.store.purge)
             self.last_success_at = now
             self.last_error = None
             return True

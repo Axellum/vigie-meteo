@@ -40,6 +40,7 @@ from app.aromeom_grid import (
     windows_of,
 )
 from app.collectors.grib2_fields import FieldKey, decode_fields
+from app.collectors.radar import _aexclusive
 from app.config import Settings, redact_secret
 
 try:  # pragma: no cover - dépend du système
@@ -240,11 +241,14 @@ class AromeOmCollector:
                     hourly[:, :, VARIABLES.index("precip_mm")] = np.maximum(rain - previous_rain[name], 0.0)
                 previous_rain[name] = rain
                 arrays[name][lead] = hourly
-        work.mkdir(parents=True, exist_ok=True)
-        for name, array in arrays.items():
-            tmp = work / f"{name}.tmp.npy"
-            np.save(tmp, array)
-            tmp.replace(work / f"{name}.npy")
+        def _write_territory() -> None:
+            work.mkdir(parents=True, exist_ok=True)
+            for name, array in arrays.items():
+                tmp = work / f"{name}.tmp.npy"
+                np.save(tmp, array)
+                tmp.replace(work / f"{name}.npy")
+
+        await asyncio.to_thread(_write_territory)
         return crops
 
     async def _download(self, run: datetime) -> None:
@@ -252,22 +256,31 @@ class AromeOmCollector:
         work = self.store.work_dir(epoch)
         crops: dict[str, Crop] = {}
         meta_path = work / "crops.json"
-        if meta_path.is_file():
+
+        def _load_saved_crops() -> dict[str, Crop]:
+            if not meta_path.is_file():
+                return {}
             saved = json.loads(meta_path.read_text(encoding="utf-8"))
-            crops = {name: Crop(**c) for name, c in saved.items() if (work / f"{name}.npy").is_file()}
+            return {name: Crop(**c) for name, c in saved.items() if (work / f"{name}.npy").is_file()}
+
+        def _save_crops() -> None:
+            payload = {
+                n: {"j0": c.j0, "j1": c.j1, "i0": c.i0, "i1": c.i1, "lat0": c.lat0, "lon0": c.lon0, "dlat": c.dlat, "dlon": c.dlon}
+                for n, c in crops.items()
+            }
+            meta_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        crops = await asyncio.to_thread(_load_saved_crops)
         for territory in TERRITORIES:
             names = [w.name for w in windows_of(territory.key)]
             if all(n in crops for n in names):
                 continue  # déjà lu avant une reprise
             got = await self._download_territory(run, territory, work)
             crops.update(got)
-            meta_path.write_text(
-                json.dumps({n: {"j0": c.j0, "j1": c.j1, "i0": c.i0, "i1": c.i1, "lat0": c.lat0, "lon0": c.lon0, "dlat": c.dlat, "dlon": c.dlon} for n, c in crops.items()}),
-                encoding="utf-8",
-            )
+            await asyncio.to_thread(_save_crops)
         if set(crops) != set(WINDOWS_BY_NAME):
             raise ValueError("fenêtres manquantes à la fin du run")
-        self.store.finish(epoch, crops)
+        await asyncio.to_thread(self.store.finish, epoch, crops)
 
     def due(self, now: float) -> bool:
         if now - self._last_try < RETRY_EVERY_S:
@@ -279,10 +292,10 @@ class AromeOmCollector:
     async def refresh(self, now: float | None = None) -> bool:
         """Télécharge le dernier run publié s'il est plus récent que le dernier gardé. Vrai si un run a été écrit."""
         now = time.time() if now is None else now
-        if not self.enabled() or not self.due(now):
+        if not self.enabled() or not await asyncio.to_thread(self.due, now):
             return False
         self._last_try = now
-        with _exclusive(self.store.directory) as mine:
+        async with _aexclusive(self.store.directory) as mine:
             if not mine:
                 return False
             try:
@@ -297,7 +310,7 @@ class AromeOmCollector:
                 return False
 
     async def _fetch_new(self, now: float) -> bool:
-        epochs = self.store.epochs()
+        epochs = await asyncio.to_thread(self.store.epochs)
         latest = epochs[-1] if epochs else 0
         for run in run_candidates(datetime.fromtimestamp(now, tz=UTC), self._settings.aromeom_publish_delay_minutes):
             if int(run.timestamp()) <= latest:
@@ -305,7 +318,7 @@ class AromeOmCollector:
             if not await self._listed(run):
                 continue
             await self._download(run)
-            self.store.purge()
+            await asyncio.to_thread(self.store.purge)
             self.last_success_at = now
             self.last_error = None
             return True

@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import threading
 import time
 import zipfile
 from collections.abc import AsyncIterator
@@ -97,8 +98,8 @@ class PiafStore:
             yield got
         finally:
             if got:
-                _unlock(handle)
-            handle.close()
+                await asyncio.to_thread(_unlock, handle)
+            await asyncio.to_thread(handle.close)
 
     def epochs(self) -> list[int]:
         if not self.directory.is_dir():
@@ -123,7 +124,7 @@ class PiafStore:
         self.directory.mkdir(parents=True, exist_ok=True)
         epoch = int(run.timestamp())
         target = self._path(epoch)
-        tmp = target.with_suffix(".tmp")
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         first = steps[0]
         arrays = {f"s{k}": grid.values for k, grid in enumerate(steps)}
         with open(tmp, "wb") as handle:

@@ -56,15 +56,15 @@ class ResilientCollector:
         - En cas d'échec réseau/HTTP, enregistre la panne et sert le cache `stale` si présent.
         """
         now_ts = time.time()
-        cached = self._cache.get_cache(cache_key)
+        cached = await self._cache.aget_cache(cache_key)
         if cached is not None:
             payload, updated_ts = cached
             age = max(0, int(now_ts - updated_ts))
             if age < ttl_seconds:
                 return payload, self._build_status("fresh", updated_ts, age)
 
-        if self._cache.is_circuit_open(self.provider_name):
-            return self._fallback_from_cache(cached, now_ts)
+        if await self._cache.ais_circuit_open(self.provider_name):
+            return await self._fallback_from_cache(cached, now_ts)
 
         # Une requête déjà partie pour cette clé : on attend sa réponse au lieu de refaire le même appel amont.
         flight_key = (cache_key, url)
@@ -100,30 +100,30 @@ class ResilientCollector:
                     timeout=self._settings.http_timeout_seconds,
                 )
                 response.raise_for_status()
-                data = response.json()
+                data = await asyncio.to_thread(response.json)
             except (httpx.HTTPError, ValueError) as exc:
                 err_msg = redact_secret(str(exc), self._settings)
-                self._cache.record_failure(
+                await self._cache.arecord_failure(
                     self.provider_name,
                     err_msg,
                     self._settings.circuit_fail_threshold,
                     self._settings.circuit_cooldown_seconds,
                 )
-                return self._fallback_from_cache(cached, now_ts, last_error=err_msg)
+                return await self._fallback_from_cache(cached, now_ts, last_error=err_msg)
 
-            updated_ts = self._cache.set_cache(cache_key, self.provider_name, data)
-            self._cache.record_success(self.provider_name)
+            updated_ts = await self._cache.aset_cache(cache_key, self.provider_name, data)
+            await self._cache.arecord_success(self.provider_name)
             return data, self._build_status("fresh", updated_ts, 0)
         finally:
             self._in_flight.pop(flight_key, None)
 
-    def _fallback_from_cache(
+    async def _fallback_from_cache(
         self,
         cached: tuple[Any, float] | None,
         now_ts: float,
         last_error: str | None = None,
     ) -> tuple[Any | None, SourceStatus]:
-        state = self._cache.get_provider_state(self.provider_name)
+        state = await self._cache.aget_provider_state(self.provider_name)
         err = last_error or state["last_error"]
         if cached is not None:
             payload, updated_ts = cached

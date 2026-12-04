@@ -16,12 +16,14 @@ import asyncio
 import contextlib
 import logging
 import os
+import threading
 import time
 import zlib
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import IO
 
 import httpx
 import numpy as np
@@ -55,6 +57,7 @@ class RadarStore:
         self.keep_seconds = keep_seconds
         self._memory: OrderedDict[int, RadarFrame] = OrderedDict()
         self._memory_frames = memory_frames
+        self._lock = threading.Lock()
 
     def _path(self, epoch: int) -> Path:
         return self.directory / f"{epoch}.rz"
@@ -79,14 +82,20 @@ class RadarStore:
     def save(self, frame: RadarFrame) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
         target = self._path(frame.epoch)
-        tmp = target.with_suffix(".tmp")
-        tmp.write_bytes(zlib.compress(frame.classes.tobytes(), 1))
-        os.replace(tmp, target)
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_bytes(zlib.compress(frame.classes.tobytes(), 1))
+            os.replace(tmp, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
 
     def load(self, epoch: int) -> RadarFrame | None:
-        if epoch in self._memory:
-            self._memory.move_to_end(epoch)
-            return self._memory[epoch]
+        with self._lock:
+            if epoch in self._memory:
+                self._memory.move_to_end(epoch)
+                return self._memory[epoch]
         path = self._path(epoch)
         try:
             raw = zlib.decompress(path.read_bytes())
@@ -99,10 +108,14 @@ class RadarStore:
             classes=np.frombuffer(raw, dtype=np.uint8).reshape(self.area.rows, self.area.cols),
             area=self.area,
         )
-        self._memory[epoch] = frame
-        while len(self._memory) > self._memory_frames:
-            self._memory.popitem(last=False)
-        return frame
+        with self._lock:
+            if epoch in self._memory:
+                self._memory.move_to_end(epoch)
+                return self._memory[epoch]
+            self._memory[epoch] = frame
+            while len(self._memory) > self._memory_frames:
+                self._memory.popitem(last=False)
+            return frame
 
     def purge(self, now: float) -> int:
         """Supprime les images plus vieilles que la durée gardée ; rend leur nombre. Les `.tmp` oubliés partent aussi."""
@@ -112,7 +125,8 @@ class RadarStore:
                 with contextlib.suppress(FileNotFoundError):
                     self._path(epoch).unlink()
                     removed += 1
-                self._memory.pop(epoch, None)
+                with self._lock:
+                    self._memory.pop(epoch, None)
         if self.directory.is_dir():
             for stale in self.directory.glob("*.tmp"):
                 with contextlib.suppress(OSError):
@@ -138,6 +152,39 @@ def _exclusive(directory: Path) -> Iterator[bool]:
             yield True
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _acquire_exclusive(directory: Path) -> tuple[bool, IO[str] | None]:
+    """Acquire a non-blocking cross-process file lock synchronously in a worker thread."""
+    if fcntl is None:
+        return True, None
+    directory.mkdir(parents=True, exist_ok=True)
+    handle = open(directory / ".lock", "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return False, None
+    return True, handle
+
+
+def _release_exclusive(handle: IO[str]) -> None:
+    """Unlock and close a cross-process file lock handle."""
+    try:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
+@contextlib.asynccontextmanager
+async def _aexclusive(directory: Path) -> AsyncIterator[bool]:
+    """Async non-blocking cross-process file lock offloaded to a worker thread."""
+    mine, handle = await asyncio.to_thread(_acquire_exclusive, directory)
+    try:
+        yield mine
+    finally:
+        if handle is not None:
+            await asyncio.to_thread(_release_exclusive, handle)
 
 
 def parse_validity(doc: object) -> int:
@@ -179,6 +226,8 @@ class RadarCollector:
         self.last_success_at: float | None = None
         self.last_error: str | None = None
         self._last_try = 0.0
+        # Serialize HDF5 decoding and pixel classification to bound memory usage.
+        self._decode_lock = asyncio.Lock()
         # Appelé avec chaque image écrite par ce processus et la date de son fichier : pré-rendu des tuiles (`app/tile_store.py`).
         self.on_new_frame: Callable[[RadarFrame, int], None] | None = None
 
@@ -200,10 +249,10 @@ class RadarCollector:
     async def refresh(self, now: float | None = None) -> bool:
         """Télécharge l'image si elle est plus récente que la dernière gardée. Vrai si une image a été écrite."""
         now = time.time() if now is None else now
-        if not self.enabled() or not self.due(now):
+        if not self.enabled() or not await asyncio.to_thread(self.due, now):
             return False
         self._last_try = now
-        with _exclusive(self.store.directory) as mine:
+        async with _aexclusive(self.store.directory) as mine:
             if not mine:
                 return False
             try:
@@ -223,18 +272,20 @@ class RadarCollector:
         doc = await self._client.get(self._url, headers=headers, timeout=timeout)
         doc.raise_for_status()
         newest = parse_validity(doc.json())
-        epochs = self.store.epochs()
+        epochs = await asyncio.to_thread(self.store.epochs)
         if epochs and newest <= epochs[-1]:
             return False  # pas encore de nouvelle image : on redemandera dans 45 s
         resp = await self._client.get(
             f"{self._url}/produit", params={"maille": 500}, headers=headers, timeout=60.0
         )
         resp.raise_for_status()
-        end, data = read_hdf5(resp.content, self.area)
-        frame = RadarFrame(end=end, classes=classify(data), area=self.area)
-        self.store.save(frame)
-        self.store.purge(now)
-        stamp = self.store.stamp(frame.epoch)
+        async with self._decode_lock:
+            end, data = await asyncio.to_thread(read_hdf5, resp.content, self.area)
+            classes = await asyncio.to_thread(classify, data)
+        frame = RadarFrame(end=end, classes=classes, area=self.area)
+        await asyncio.to_thread(self.store.save, frame)
+        await asyncio.to_thread(self.store.purge, now)
+        stamp = await asyncio.to_thread(self.store.stamp, frame.epoch)
         if self.on_new_frame is not None and stamp is not None:
             try:
                 self.on_new_frame(frame, stamp)
@@ -242,7 +293,7 @@ class RadarCollector:
                 log.exception("radar %s : pré-rendu des tuiles non lancé", self.area.slug)
         if self.nowcast is not None:
             try:
-                self.nowcast.add(frame.epoch, data, now)
+                await asyncio.to_thread(self.nowcast.add, frame.epoch, data, now)
                 self.nowcast_error = None
             except Exception as exc:  # la pluie prolongée ne doit jamais coûter l'image radar
                 self.nowcast_error = f"{type(exc).__name__}: {exc}"[:300]

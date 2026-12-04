@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -179,6 +180,7 @@ class AromeOmStore:
         self.directory = Path(directory)
         self.keep_runs = keep_runs
         self._memory: dict[int, AromeOmRun] = {}
+        self._lock = threading.Lock()
 
     def work_dir(self, epoch: int) -> Path:
         return self.directory / f"{epoch}.part"
@@ -217,24 +219,27 @@ class AromeOmStore:
     def latest_runs(self, count: int = 2) -> list[AromeOmRun]:
         """Les `count` runs complets les plus récents, du plus récent au plus ancien."""
         epochs = self.epochs()
-        runs = []
-        for epoch in reversed(epochs):
-            if epoch not in self._memory:
-                loaded = self.load(epoch)
-                if loaded is None:
-                    continue
-                self._memory[epoch] = loaded
-            runs.append(self._memory[epoch])
-            if len(runs) == count:
-                break
-        for stale in set(self._memory) - set(epochs):
-            del self._memory[stale]
-        return runs
+        with self._lock:
+            runs = []
+            for epoch in reversed(epochs):
+                if epoch not in self._memory:
+                    loaded = self.load(epoch)
+                    if loaded is None:
+                        continue
+                    self._memory[epoch] = loaded
+                runs.append(self._memory[epoch])
+                if len(runs) == count:
+                    break
+            for stale in set(self._memory) - set(epochs):
+                del self._memory[stale]
+            return runs
 
     def purge(self) -> int:
         removed = 0
         for epoch in self.epochs()[: -self.keep_runs]:
             shutil.rmtree(self.directory / str(epoch), ignore_errors=True)
+            with self._lock:
+                self._memory.pop(epoch, None)
             removed += 1
         if self.directory.is_dir():
             limit = datetime.now(UTC).timestamp() - 6 * 3600

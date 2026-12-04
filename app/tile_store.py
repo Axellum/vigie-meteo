@@ -279,11 +279,17 @@ class Prerenderer:
         if stats is None:
             return
         stats.name = name
-        self.last[kind] = stats
+        with self._lock:
+            self.last[kind] = stats
         log.info(
             "tuiles %s %s : %d tuiles (%d dessinées, %d sans pluie), %.1f s, %d Ko",
             kind, name, stats.tiles, stats.written, stats.empty, stats.seconds, stats.png_bytes // 1024,
         )
+
+    def snapshot_last(self) -> dict[str, PrerenderStats]:
+        """Return a thread-safe snapshot of the latest prerender stats per kind."""
+        with self._lock:
+            return dict(self.last)
 
     def piaf_run(self, run: int, steps: list[tuple[int, Callable[[int, int, int], bytes]]], bounds: Bounds) -> None:
         """Après un nouveau run PIAF : ses échéances (époque, fonction de dessin), puis les runs plus anciens supprimés."""

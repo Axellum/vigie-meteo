@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import io
 import struct
+import threading
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -27,6 +28,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 import numpy as np
+
+# Serialize libhdf5 calls across worker threads (h5py / libhdf5 may not be built thread-safe).
+_H5_LOCK = threading.Lock()
 
 SIZE = 3472  # grille de la métropole (carrée) ; les autres zones ont leur `RadarArea.rows` / `cols`
 PIXEL_M = 500.0
@@ -195,6 +199,7 @@ class RadarFrame:
     classes: np.ndarray  # uint8, (area.rows, area.cols)
     area: RadarArea = METROPOLE
     _pools: dict[int, np.ndarray] = field(default_factory=dict, repr=False)
+    _pools_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 
     @property
     def epoch(self) -> int:
@@ -206,15 +211,16 @@ class RadarFrame:
             return self.classes
         if factor not in (2, 4, 8):
             raise ValueError("facteur de réduction inconnu")
-        if factor not in self._pools:
-            rows, cols = self.classes.shape
-            padded_rows, padded_cols = -(-rows // factor) * factor, -(-cols // factor) * factor
-            image = self.classes
-            if (padded_rows, padded_cols) != (rows, cols):  # une grille qui n'est pas un multiple du facteur : bord complété de zéros
-                image = np.zeros((padded_rows, padded_cols), dtype=np.uint8)
-                image[:rows, :cols] = self.classes
-            self._pools[factor] = image.reshape(padded_rows // factor, factor, padded_cols // factor, factor).max(axis=(1, 3))
-        return self._pools[factor]
+        with self._pools_lock:
+            if factor not in self._pools:
+                rows, cols = self.classes.shape
+                padded_rows, padded_cols = -(-rows // factor) * factor, -(-cols // factor) * factor
+                image = self.classes
+                if (padded_rows, padded_cols) != (rows, cols):  # une grille qui n'est pas un multiple du facteur : bord complété de zéros
+                    image = np.zeros((padded_rows, padded_cols), dtype=np.uint8)
+                    image[:rows, :cols] = self.classes
+                self._pools[factor] = image.reshape(padded_rows // factor, factor, padded_cols // factor, factor).max(axis=(1, 3))
+            return self._pools[factor]
 
 
 def _text(value: object) -> str:
@@ -233,29 +239,30 @@ def read_hdf5(content: bytes, area: RadarArea = METROPOLE) -> tuple[datetime, np
     pluie prolongée des îles, `app/radar_nowcast.py`). `ValueError` si le fichier n'est pas celui qu'on sait lire."""
     import h5py  # import tardif : la bibliothèque est lourde et seul ce chemin s'en sert
 
-    try:
-        f = h5py.File(io.BytesIO(content), "r")
-    except OSError as exc:
-        raise ValueError(f"fichier HDF5 illisible : {exc}") from exc
-    with f:
+    with _H5_LOCK:
         try:
-            where = f["where"].attrs
-            proj = _text(where["projdef"])
-            if any(token not in proj for token in area.expected_proj):
-                raise ValueError(f"projection inattendue : {proj[:120]}")
-            if int(where["xsize"]) != area.cols or int(where["ysize"]) != area.rows or float(where["xscale"]) != PIXEL_M:
-                raise ValueError("grille inattendue (taille ou pas)")
-            what = f["dataset1/data1/what"].attrs
-            quantity = _text(what["quantity"])
-            if quantity != "ACRR" or float(what["gain"]) != 0.01 or float(what["offset"]) != 0.0:
-                raise ValueError("grandeur inattendue (ACRR, 0,01 mm attendus)")
-            if int(what["nodata"]) != NODATA or int(what["undetect"]) != UNDETECT:
-                raise ValueError("codes nodata/undetect inattendus")
-            when = f["dataset1/what"].attrs
-            end = datetime.strptime(_text(when["enddate"]) + _text(when["endtime"]), "%Y%m%d%H%M%S").replace(tzinfo=UTC)
-            data = f["dataset1/data1/data"][:]
-        except KeyError as exc:
-            raise ValueError(f"champ absent du fichier : {exc}") from exc
+            f = h5py.File(io.BytesIO(content), "r")
+        except OSError as exc:
+            raise ValueError(f"fichier HDF5 illisible : {exc}") from exc
+        with f:
+            try:
+                where = f["where"].attrs
+                proj = _text(where["projdef"])
+                if any(token not in proj for token in area.expected_proj):
+                    raise ValueError(f"projection inattendue : {proj[:120]}")
+                if int(where["xsize"]) != area.cols or int(where["ysize"]) != area.rows or float(where["xscale"]) != PIXEL_M:
+                    raise ValueError("grille inattendue (taille ou pas)")
+                what = f["dataset1/data1/what"].attrs
+                quantity = _text(what["quantity"])
+                if quantity != "ACRR" or float(what["gain"]) != 0.01 or float(what["offset"]) != 0.0:
+                    raise ValueError("grandeur inattendue (ACRR, 0,01 mm attendus)")
+                if int(what["nodata"]) != NODATA or int(what["undetect"]) != UNDETECT:
+                    raise ValueError("codes nodata/undetect inattendus")
+                when = f["dataset1/what"].attrs
+                end = datetime.strptime(_text(when["enddate"]) + _text(when["endtime"]), "%Y%m%d%H%M%S").replace(tzinfo=UTC)
+                data = f["dataset1/data1/data"][:]
+            except KeyError as exc:
+                raise ValueError(f"champ absent du fichier : {exc}") from exc
     if data.shape != (area.rows, area.cols) or data.dtype != np.uint16:
         raise ValueError("image inattendue")
     return end, data

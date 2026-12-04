@@ -26,7 +26,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 
-from app.collectors.radar import RadarStore, _exclusive
+from app.collectors.radar import RadarStore, _aexclusive
 from app.config import Settings
 from app.radar_grid import RadarArea, RadarFrame
 from app.radar_world import (
@@ -78,6 +78,8 @@ class WorldRadarCollector:
         self.last_success_at: float | None = None
         self.last_error: str | None = None
         self._last_try = 0.0
+        # Serialize heavy OPERA HDF5 / GeoMet PNG decoding to cap peak memory usage.
+        self._decode_lock = asyncio.Lock()
         self.on_new_frame: Callable[[RadarFrame, int], None] | None = None
 
     def enabled(self) -> bool:
@@ -96,10 +98,10 @@ class WorldRadarCollector:
     async def refresh(self, now: float | None = None) -> bool:
         """Lit l'image publiée si elle est plus récente que la dernière gardée. Vrai si une image a été écrite."""
         now = time.time() if now is None else now
-        if not self.enabled() or not self.due(now):
+        if not self.enabled() or not await asyncio.to_thread(self.due, now):
             return False
         self._last_try = now
-        with _exclusive(self.store.directory) as mine:
+        async with _aexclusive(self.store.directory) as mine:
             if not mine:
                 return False
             try:
@@ -125,14 +127,15 @@ class WorldRadarCollector:
     async def _fetch_new(self, now: float) -> bool:
         published = await self._latest(now)
         self.last_error = None  # la source a répondu
-        epochs = self.store.epochs()
+        epochs = await asyncio.to_thread(self.store.epochs)
         if published is None or (epochs and published.epoch <= epochs[-1]):
             return False  # pas encore de nouvelle image : on redemandera dans 45 s
         content = await self._download(published.url)
-        frame = self._decode(content, published)
-        self.store.save(frame)
-        self.store.purge(now)
-        stamp = self.store.stamp(frame.epoch)
+        async with self._decode_lock:
+            frame = await asyncio.to_thread(self._decode, content, published)
+        await asyncio.to_thread(self.store.save, frame)
+        await asyncio.to_thread(self.store.purge, now)
+        stamp = await asyncio.to_thread(self.store.stamp, frame.epoch)
         if self.on_new_frame is not None and stamp is not None:
             try:
                 self.on_new_frame(frame, stamp)

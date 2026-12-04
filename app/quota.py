@@ -147,6 +147,7 @@ class SharedQuota:
             except sqlite3.OperationalError:  # l'autre processus l'a ajoutée entre-temps
                 if not self._has_api_column():
                     raise
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_grants_ts ON grants (ts)")
 
     def _has_api_column(self) -> bool:
         return "api" in {row[1] for row in self._conn.execute("PRAGMA table_info(grants)")}
@@ -154,6 +155,10 @@ class SharedQuota:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    async def aclose(self) -> None:
+        """Close the SQLite quota connection on a worker thread."""
+        await asyncio.to_thread(self.close)
 
     def try_acquire(self, bulk: bool = False, api: str = "") -> float:
         """Prend une place si elle est libre (rend 0.0), sinon rend le nombre de secondes à attendre avant de réessayer.
@@ -253,9 +258,9 @@ class SharedQuota:
         )
 
     async def acquire(self, bulk: bool = False, api: str = "") -> None:
-        """Attend sa place. La lecture du compteur est courte (un fichier local) : elle se fait sans quitter la boucle."""
+        """Wait for a quota slot without blocking the asyncio event loop."""
         while True:
-            wait = self.try_acquire(bulk, api)
+            wait = await asyncio.to_thread(self.try_acquire, bulk, api)
             if wait <= 0.0:
                 return
             await self._sleep(wait + random.uniform(0.0, self._jitter))
@@ -279,8 +284,14 @@ class SharedQuota:
                 except httpx.HTTPError:
                     body = ""
                 outage = bool(OUTAGE_CODES.intersection(refusal_codes(body)))
-                seconds, strikes = self.refused(api, float(raw) if raw.isdigit() else None, bulk=bulk, outage=outage)
-                total, mine = self.recent(api)
+                seconds, strikes = await asyncio.to_thread(
+                    self.refused,
+                    api,
+                    float(raw) if raw.isdigit() else None,
+                    bulk=bulk,
+                    outage=outage,
+                )
+                total, mine = await asyncio.to_thread(self.recent, api)
                 log.warning(
                     "Météo-France : 429 de %s (%d de suite), plus aucune requête vers cette API pendant %.0f s ; "
                     "%d requêtes parties en %.0f s, dont %d vers elle ; en-têtes de limite : %s ; %s (%s)",
@@ -295,6 +306,6 @@ class SharedQuota:
                     response.request.url.path,
                 )
             elif response.status_code < 400:
-                self.answered(api)
+                await asyncio.to_thread(self.answered, api)
 
         return {"request": [before], "response": [after]}

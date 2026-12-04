@@ -185,15 +185,15 @@ class StationDailyCollector:
         now = now or datetime.now(UTC)
         last = last_available_day(now)
         key = f"dpclim:{station}"
-        cached = self._cache.get_cache(key)
+        cached = await self._cache.aget_cache(key)
         if cached is not None and cached[0].get("last") == last.isoformat():
             return self._slice(cached[0], days), last, datetime.fromtimestamp(cached[1], tz=UTC)
         lock = self._locks.setdefault(station, asyncio.Lock())
         async with lock:
-            cached = self._cache.get_cache(key)  # une autre requête vient peut-être de le remplir
+            cached = await self._cache.aget_cache(key)  # une autre requête vient peut-être de le remplir
             if cached is not None and cached[0].get("last") == last.isoformat():
                 return self._slice(cached[0], days), last, datetime.fromtimestamp(cached[1], tz=UTC)
-            if self._cache.is_circuit_open(PROVIDER):
+            if await self._cache.ais_circuit_open(PROVIDER):
                 return self._stale(cached, days, last, UpstreamError("circuit ouvert"))
             try:
                 text = await self._download(station, last - timedelta(days=WINDOW_DAYS - 1), last)
@@ -206,13 +206,13 @@ class StationDailyCollector:
             except (httpx.HTTPError, UpstreamError) as exc:
                 message = redact_secret(str(exc) or type(exc).__name__, self._settings)
                 self.last_error = message
-                self._cache.record_failure(
+                await self._cache.arecord_failure(
                     PROVIDER, message, self._settings.circuit_fail_threshold, self._settings.circuit_cooldown_seconds
                 )
                 return self._stale(cached, days, last, exc)
             payload = {"last": last.isoformat(), "days": [d.model_dump(mode="json") for d in rows]}
-            stamp = self._cache.set_cache(key, PROVIDER, payload)
-            self._cache.record_success(PROVIDER)
+            stamp = await self._cache.aset_cache(key, PROVIDER, payload)
+            await self._cache.arecord_success(PROVIDER)
             self.last_error = None
             return self._slice(payload, days), last, datetime.fromtimestamp(stamp, tz=UTC)
 

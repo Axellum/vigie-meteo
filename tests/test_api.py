@@ -459,3 +459,54 @@ def test_piaf_unreadable_value_falls_back_to_arome(tmp_path: Path) -> None:
         assert body["source_model"] == "meteofrance_arome_france_hd_15min"
         health = client.get("/v1/health").json()
         assert "PIAF" in (health["sources"]["meteofrance-nowcast"]["last_error"] or "")
+
+
+def test_http_exception_redacts_secrets_in_both_title_and_detail(tmp_path: Path) -> None:
+    api_secret = "super-api-secret-xyz"
+    mf_secret = "super-mf-secret-abc"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_sample_open_meteo_payload())
+
+    with _make_client(tmp_path, handler, api_key=api_secret, mf_key=mf_secret) as client:
+        from app.models import SourceStatus
+
+        async def _failing_proxy(_params: dict[str, str]) -> tuple[None, SourceStatus]:
+            return None, SourceStatus(
+                status="unavailable",
+                provider="open-meteo",
+                last_error=f"upstream failed with {api_secret} and {mf_secret}",
+            )
+
+        client.app.state.om_collector.proxy_raw_forecast = _failing_proxy  # type: ignore[method-assign]
+        resp = client.get(
+            "/v1/forecast",
+            params={"latitude": 48.85, "longitude": 2.35},
+            headers={"X-API-Key": api_secret},
+        )
+        assert resp.status_code == 503
+        problem = resp.json()
+        assert "***REDACTED***" in problem["title"]
+        assert "***REDACTED***" in problem["detail"]
+        assert api_secret not in resp.text
+        assert mf_secret not in resp.text
+
+
+def test_validation_error_redacts_secrets_in_detail(tmp_path: Path) -> None:
+    api_secret = "val-api-secret-123"
+    mf_secret = "val-mf-secret-456"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_sample_open_meteo_payload())
+
+    with _make_client(tmp_path, handler, api_key=api_secret, mf_key=mf_secret) as client:
+        for secret in (api_secret, mf_secret):
+            resp = client.get(
+                "/v1/weather",
+                params={"lat": secret, "lon": 2.35},
+                headers={"X-API-Key": api_secret},
+            )
+            assert resp.status_code == 422
+            problem = resp.json()
+            assert "***REDACTED***" in problem["detail"]
+            assert secret not in resp.text

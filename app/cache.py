@@ -5,6 +5,7 @@ renvoie une erreur 429/502 ou expire, l'API continue de servir la dernière donn
 valide connue en l'indiquant explicitement (`status: "stale"`).
 """
 
+import asyncio
 import json
 import sqlite3
 import threading
@@ -75,6 +76,14 @@ class CacheStore:
                     last_error TEXT
                 )
                 """
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_cache_entries_updated_at_provider "
+                "ON cache_entries (updated_at_ts, provider)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ready_responses_expires_at "
+                "ON ready_responses (expires_at_ts)"
             )
             self._conn.commit()
 
@@ -243,3 +252,57 @@ class CacheStore:
             "last_success_at": datetime.fromtimestamp(last_success_ts, tz=UTC) if last_success_ts else None,
             "last_error": row["last_error"],
         }
+
+    # Async wrappers offloading SQLite I/O and JSON serialization off the asyncio event loop.
+
+    async def aclose(self) -> None:
+        """Close the SQLite connection on a worker thread."""
+        await asyncio.to_thread(self.close)
+
+    async def aping(self) -> bool:
+        """Check SQLite readiness on a worker thread."""
+        return await asyncio.to_thread(self.ping)
+
+    async def aget_cache(self, cache_key: str) -> tuple[Any, float] | None:
+        """Read and deserialize a cached entry on a worker thread."""
+        return await asyncio.to_thread(self.get_cache, cache_key)
+
+    async def aset_cache(self, cache_key: str, provider: str, payload: Any) -> float:
+        """Serialize and store a cached entry on a worker thread."""
+        return await asyncio.to_thread(self.set_cache, cache_key, provider, payload)
+
+    async def aget_ready(self, cache_key: str, now_ts: float | None = None) -> tuple[bytes, float] | None:
+        """Read a pre-rendered response payload on a worker thread."""
+        return await asyncio.to_thread(self.get_ready, cache_key, now_ts)
+
+    async def aset_ready(self, cache_key: str, body: bytes, expires_at_ts: float) -> None:
+        """Store a pre-rendered response payload on a worker thread."""
+        await asyncio.to_thread(self.set_ready, cache_key, body, expires_at_ts)
+
+    async def apurge_older_than(self, max_age_seconds: float, keep_providers: tuple[str, ...] = ()) -> int:
+        """Purge expired cache entries on a worker thread."""
+        return await asyncio.to_thread(self.purge_older_than, max_age_seconds, keep_providers)
+
+    async def ais_circuit_open(self, provider: str) -> bool:
+        """Check provider circuit breaker state on a worker thread."""
+        return await asyncio.to_thread(self.is_circuit_open, provider)
+
+    async def arecord_success(self, provider: str) -> None:
+        """Reset provider failure counter on a worker thread."""
+        await asyncio.to_thread(self.record_success, provider)
+
+    async def arecord_failure(
+        self,
+        provider: str,
+        error_msg: str,
+        fail_threshold: int,
+        cooldown_seconds: int,
+    ) -> None:
+        """Record a provider failure on a worker thread."""
+        await asyncio.to_thread(
+            self.record_failure, provider, error_msg, fail_threshold, cooldown_seconds
+        )
+
+    async def aget_provider_state(self, provider: str) -> dict[str, Any]:
+        """Fetch provider circuit breaker summary on a worker thread."""
+        return await asyncio.to_thread(self.get_provider_state, provider)

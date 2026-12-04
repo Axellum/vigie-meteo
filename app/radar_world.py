@@ -31,7 +31,7 @@ from typing import Any
 
 import numpy as np
 
-from app.radar_grid import THRESHOLDS_MM_H, RadarArea, RadarFrame
+from app.radar_grid import _H5_LOCK, THRESHOLDS_MM_H, RadarArea, RadarFrame
 
 # ------------------------------------------------------------------------------------------------ OPERA (Europe)
 
@@ -143,35 +143,36 @@ def decode_opera(content: bytes) -> RadarFrame:
     """L'image d'un composite OPERA `DBZH` (réflectivité maximale, 1 km). `ValueError` si le fichier n'est pas celui qu'on sait lire."""
     import h5py  # import tardif, comme dans `radar_grid`
 
-    try:
-        f = h5py.File(io.BytesIO(content), "r")
-    except OSError as exc:
-        raise ValueError(f"fichier HDF5 illisible : {exc}") from exc
-    with f:
+    with _H5_LOCK:
         try:
-            where = f["where"].attrs
-            proj = _text(where["projdef"])
-            if not _is_opera_projection(proj):
-                raise ValueError(f"projection inattendue : {proj[:120]}")
-            if int(where["xsize"]) != OPERA_COLS or int(where["ysize"]) != OPERA_ROWS or float(where["xscale"]) != OPERA_PIXEL_M:
-                raise ValueError("grille inattendue (taille ou pas)")
-            if _text(f["what"].attrs["object"]) != "COMP":
-                raise ValueError("pas un composite")
-            what = f["dataset1/data1/what"].attrs
-            if _text(what["quantity"]) != "DBZH" or float(what["gain"]) != 1.0 or float(what["offset"]) != 0.0:
-                raise ValueError("grandeur inattendue (DBZH, gain 1 attendus)")
-            if float(what["nodata"]) != OPERA_NODATA or float(what["undetect"]) != OPERA_UNDETECT:
-                raise ValueError("codes nodata/undetect inattendus")
-            when = f["dataset1/what"].attrs
-            end = datetime.strptime(_text(when["enddate"]) + _text(when["endtime"]), "%Y%m%d%H%M%S").replace(tzinfo=UTC)
-            data = f["dataset1/data1/data"]
-            if data.shape != (OPERA_ROWS, OPERA_COLS):
-                raise ValueError("image inattendue")
-            classes = np.empty((OPERA_ROWS, OPERA_COLS), dtype=np.uint8)
-            for start in range(0, OPERA_ROWS, OPERA_BAND_ROWS):
-                classes[start : start + OPERA_BAND_ROWS] = classify_dbzh(data[start : start + OPERA_BAND_ROWS])
-        except KeyError as exc:
-            raise ValueError(f"champ absent du fichier : {exc}") from exc
+            f = h5py.File(io.BytesIO(content), "r")
+        except OSError as exc:
+            raise ValueError(f"fichier HDF5 illisible : {exc}") from exc
+        with f:
+            try:
+                where = f["where"].attrs
+                proj = _text(where["projdef"])
+                if not _is_opera_projection(proj):
+                    raise ValueError(f"projection inattendue : {proj[:120]}")
+                if int(where["xsize"]) != OPERA_COLS or int(where["ysize"]) != OPERA_ROWS or float(where["xscale"]) != OPERA_PIXEL_M:
+                    raise ValueError("grille inattendue (taille ou pas)")
+                if _text(f["what"].attrs["object"]) != "COMP":
+                    raise ValueError("pas un composite")
+                what = f["dataset1/data1/what"].attrs
+                if _text(what["quantity"]) != "DBZH" or float(what["gain"]) != 1.0 or float(what["offset"]) != 0.0:
+                    raise ValueError("grandeur inattendue (DBZH, gain 1 attendus)")
+                if float(what["nodata"]) != OPERA_NODATA or float(what["undetect"]) != OPERA_UNDETECT:
+                    raise ValueError("codes nodata/undetect inattendus")
+                when = f["dataset1/what"].attrs
+                end = datetime.strptime(_text(when["enddate"]) + _text(when["endtime"]), "%Y%m%d%H%M%S").replace(tzinfo=UTC)
+                data = f["dataset1/data1/data"]
+                if data.shape != (OPERA_ROWS, OPERA_COLS):
+                    raise ValueError("image inattendue")
+                classes = np.empty((OPERA_ROWS, OPERA_COLS), dtype=np.uint8)
+                for start in range(0, OPERA_ROWS, OPERA_BAND_ROWS):
+                    classes[start : start + OPERA_BAND_ROWS] = classify_dbzh(data[start : start + OPERA_BAND_ROWS])
+            except KeyError as exc:
+                raise ValueError(f"champ absent du fichier : {exc}") from exc
     return RadarFrame(end=end, classes=classes, area=EUROPE)
 
 
