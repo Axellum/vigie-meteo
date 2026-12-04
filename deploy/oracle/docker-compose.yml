@@ -54,9 +54,10 @@ services:
       # 1 034 m sur le serveur monde et l'API publique) et la température n'était pas corrigée de la différence.
       - ${OM_WORLD_DATA:-/mnt/om-monde/data}/copernicus_dem90:/app/data/copernicus_dem90:ro
     command: ["serve", "--env", "production", "--hostname", "0.0.0.0", "--port", "8080"]
-    # Sur Oracle, la chaîne DOCKER-USER bloque l'interface publique et autorise WireGuard (wg0)
+    # Ports default strictly to 127.0.0.1; set METEO_BIND_IP in .env (e.g. to a private WireGuard/bridge IP)
+    # only if required by remote WireGuard or Podman consumers (with public interfaces blocked by DOCKER-USER).
     ports:
-      - "8080:8080"
+      - "${METEO_BIND_IP:-127.0.0.1}:8080:8080"
     # La limite compte le cache disque. om_prechauffer.sh (toutes les 15 min) y garde la météo lue par Vigie (AROME HD, ses
     # quarts d'heure, ARPEGE : ~5 Go) : 40 points neufs en 8 ms de médiane au lieu de 293 ms (24/11/2026). 12 Go laissent
     # de la place au reste (mer, passé).
@@ -153,10 +154,10 @@ services:
     volumes:
       - ${OM_WORLD_DATA:-/mnt/om-monde/data}:/app/data:ro
     command: ["serve", "--env", "production", "--hostname", "0.0.0.0", "--port", "8080"]
-    # Lu par Vigie (prévisions hors de France et qualité de l'air), par WireGuard seulement : DOCKER-USER bloque
-    # l'interface publique.
+    # Ports default strictly to 127.0.0.1; set METEO_BIND_IP in .env (e.g. to a private WireGuard/bridge IP)
+    # only if required by remote WireGuard or Podman consumers (outside-France forecasts & air quality for Vigie).
     ports:
-      - "8081:8080"
+      - "${METEO_BIND_IP:-127.0.0.1}:8081:8080"
     # La limite compte aussi le cache disque : à 5 Go, 11 à 56 req/s (lecture du disque) ; à 14 Go, 840 req/s
     # (mesuré le 22/11/2026 sur 2 000 points au hasard). 4,5 Go de cache suffisent pour 2 000 points.
     deploy:
@@ -183,9 +184,12 @@ services:
       MALLOC_ARENA_MAX: "2"
     volumes:
       - meteo_api_data:/data
-    # Sur Oracle, la chaîne DOCKER-USER bloque l'interface publique et autorise WireGuard (wg0)
+    # Ports default strictly to 127.0.0.1; set METEO_BIND_IP in .env (e.g. to a private WireGuard/bridge IP)
+    # only if required by remote WireGuard or Podman consumers.
+    # Note: METEO_API_KEY (loaded from ../../.env) is opt-in and must remain unset if unauthenticated callers
+    # like vigie-api connect without X-API-Key.
     ports:
-      - "8000:8000"
+      - "${METEO_BIND_IP:-127.0.0.1}:8000:8000"
     # PIAF : 125 Mo de carte par processus (2), pic mesuré 178 Mo pendant un chargement (17/11/2026). 724 Mo utilisés le
     # 24/11/2026 : 2 Go laissent de la marge. Les tuiles sont sur disque (`tiles/` dans le volume, une vingtaine de Mo), plus en mémoire.
     # Variables sans valeur ici (défaut du code, ou fixées par l'environnement du déploiement) : METEO_PIAF_STEPS (défaut du code 12, 18 en service),

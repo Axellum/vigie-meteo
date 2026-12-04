@@ -22,7 +22,7 @@ fi
 echo "=== 3. Préparation du fichier .env ==="
 if [ ! -f "../../.env" ]; then
     cp ../../.env.example ../../.env
-    echo "Fichier .env créé. Pensez à y renseigner METEOFRANCE_API_KEY et METEO_API_KEY !"
+    echo "Created .env. Set METEOFRANCE_API_KEY. METEO_API_KEY is optional/opt-in: leave empty for local or private vigie-api usage (vigie-api does not send X-API-Key), or set a strong key if exposing meteo-api publicly via Caddy."
 fi
 
 echo "=== Terminé. Lancez : cd deploy/oracle && docker compose up -d --build ==="

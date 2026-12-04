@@ -215,9 +215,10 @@ Le défaut du code (12) n'est pas changé : le service tourne avec `METEO_PIAF_S
    git clone <votre-repo> meteo_france_api
    cd meteo_france_api/deploy/oracle
    chmod +x setup.sh && ./setup.sh
-   # Renseigner .env (METEOFRANCE_API_KEY, METEO_API_KEY) et Caddyfile (nom de domaine)
+   # Configure .env (METEOFRANCE_API_KEY; METEO_API_KEY is optional/opt-in) and Caddyfile (domain name)
    docker compose up -d --build
    ```
+   > **Security & Port Binding**: Published ports in `deploy/oracle/docker-compose.yml` (`8080`, `8081`, `8000`) default to `127.0.0.1` (`METEO_BIND_IP` may be set in `.env` to a private WireGuard/bridge IP only if required by remote WireGuard/Podman consumers). `METEO_API_KEY` is **optional/opt-in**: leave it empty for local or private `vigie-api` usage (since `vigie-api` does not send `X-API-Key`), and set a strong key if exposing `meteo-api` publicly via Caddy or untrusted networks.
 
 ### Relief et AROME 2,5 km du serveur France (30/11/2026)
 

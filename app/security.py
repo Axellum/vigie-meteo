@@ -1,7 +1,12 @@
-"""Authentification optionnelle par clé API (`METEO_API_KEY`).
+"""Optional API key authentication (`METEO_API_KEY`).
 
-Supporte `X-API-Key: <clé>` et `Authorization: Bearer <clé>`.
-Les routes de supervision (`/v1/health`, `/docs`, `/openapi.json`, `/redoc`) restent publiques.
+Authentication is opt-in: if `METEO_API_KEY` is unset, empty, or whitespace-only,
+all routes remain open so private/local callers (such as `vigie-api`) can connect
+without credentials. When `METEO_API_KEY` is configured, protected routes accept
+`X-API-Key: <key>` or `Authorization: Bearer <key>`, while `PUBLIC_PATHS`
+(`/v1/health`, `/docs`, `/redoc`, `/openapi.json`) and `OPTIONS` preflight
+requests stay exempt. Missing or invalid credentials return an RFC 9457 `401`
+response with `redact_secret` applied to `instance`.
 """
 
 import hmac
@@ -17,7 +22,7 @@ PUBLIC_PATHS = {"/v1/health", "/docs", "/redoc", "/openapi.json"}
 
 
 class ApiKeyMiddleware(BaseHTTPMiddleware):
-    """Vérifie la clé API si `METEO_API_KEY` est définie dans l'environnement."""
+    """Validate API keys on protected routes when `METEO_API_KEY` is non-empty."""
 
     def __init__(self, app, settings: Settings) -> None:
         super().__init__(app)

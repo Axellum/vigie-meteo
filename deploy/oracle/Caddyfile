@@ -1,5 +1,7 @@
 # Remplacer meteo.votre-domaine.fr par votre nom de domaine pointant vers l'IP publique Oracle
 # (ou utiliser ":80" pour tester en HTTP local sans nom de domaine).
+# SECURITY: If exposing meteo-api publicly via Caddy, set a strong METEO_API_KEY in .env
+# (leave METEO_API_KEY empty only for local or private vigie-api usage without X-API-Key).
 meteo.votre-domaine.fr {
     encode zstd gzip
 
