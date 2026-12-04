@@ -32,16 +32,19 @@ import logging
 import os
 import re
 import shutil
+import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, TypeVar
 
 import httpx
 import numpy as np
 
 from app.collectors.grib2 import LatLonGrid, decode_latlon_simple
+from app.collectors.radar import _aexclusive
 from app.config import Settings, redact_secret
 from app.ensemble_grid import GridGeometry, ProbabilityRun, crop_to_box, pool_mean, to_percent
 
@@ -51,6 +54,18 @@ except ImportError:  # Windows : pas de verrou, un seul processus en développem
     fcntl = None  # type: ignore[assignment]
 
 log = logging.getLogger(__name__)
+_T = TypeVar("_T")
+
+
+async def _to_thread_complete(func: Callable[..., _T], *args: Any) -> _T:
+    """Run `func` in a worker thread and wait for completion even if cancelled, avoiding orphan writes."""
+    task = asyncio.ensure_future(asyncio.to_thread(func, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with contextlib.suppress(BaseException):
+            await task
+        raise
 
 AROME_SOURCE_MODEL = "meteofrance-pe-arome"
 AROME_ATTRIBUTION = "Source : Météo-France, prévision d'ensemble PE-AROME"
@@ -131,6 +146,7 @@ class ProbabilityStore:
         self.directory = Path(directory)
         self.keep_runs = keep_runs
         self._memory: ProbabilityRun | None = None
+        self._lock = threading.Lock()
 
     def _path(self, epoch: int) -> Path:
         return self.directory / f"{epoch}.npz"
@@ -142,10 +158,15 @@ class ProbabilityStore:
         """Une carte déjà lue du run `epoch` (ou sa géométrie), écrite d'un coup : un redémarrage la retrouve."""
         folder = self._partial_dir(epoch)
         folder.mkdir(parents=True, exist_ok=True)
-        tmp = folder / f"{name}.tmp"
-        with open(tmp, "wb") as handle:
-            np.save(handle, array, allow_pickle=False)
-        os.replace(tmp, folder / f"{name}.npy")
+        tmp = folder / f"{name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp, "wb") as handle:
+                np.save(handle, array, allow_pickle=False)
+            os.replace(tmp, folder / f"{name}.npy")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
 
     def load_pieces(self, epoch: int) -> dict[str, np.ndarray]:
         """Les cartes déjà lues du run `epoch` ; un fichier illisible est jeté (la carte sera redemandée)."""
@@ -177,14 +198,19 @@ class ProbabilityStore:
         self.directory.mkdir(parents=True, exist_ok=True)
         epoch = int(run.run.timestamp())
         target = self._path(epoch)
-        tmp = target.with_suffix(".tmp")
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         arrays: dict[str, np.ndarray] = {"geometry": geometry_to_array(run.geometry)}
         for key, layer in run.layers.items():
             arrays[f"L_{key}"] = layer
             arrays[f"H_{key}"] = np.array(run.hours[key], dtype=np.int32)
-        with open(tmp, "wb") as handle:
-            np.savez_compressed(handle, **arrays)
-        os.replace(tmp, target)
+        try:
+            with open(tmp, "wb") as handle:
+                np.savez_compressed(handle, **arrays)
+            os.replace(tmp, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
 
     def load(self, epoch: int) -> ProbabilityRun | None:
         try:
@@ -200,18 +226,19 @@ class ProbabilityStore:
 
     def latest(self) -> ProbabilityRun | None:
         """Le run le plus récent du disque ; le même objet tant qu'aucun plus récent n'est écrit."""
-        epochs = self.epochs()
-        if not epochs:
+        with self._lock:
+            epochs = self.epochs()
+            if not epochs:
+                return None
+            newest = int(self._memory.run.timestamp()) if self._memory is not None else None
+            if newest == epochs[-1]:
+                return self._memory
+            for epoch in reversed(epochs):  # un fichier illisible : le précédent
+                run = self.load(epoch)
+                if run is not None:
+                    self._memory = run
+                    return run
             return None
-        newest = int(self._memory.run.timestamp()) if self._memory is not None else None
-        if newest == epochs[-1]:
-            return self._memory
-        for epoch in reversed(epochs):  # un fichier illisible : le précédent
-            run = self.load(epoch)
-            if run is not None:
-                self._memory = run
-                return run
-        return None
 
     def purge(self) -> int:
         removed = 0
@@ -354,10 +381,10 @@ class _EnsembleCollector:
     async def refresh(self, now: float | None = None) -> bool:
         """Télécharge le dernier run publié s'il est plus récent que le dernier gardé. Vrai si un run a été écrit."""
         now = time.time() if now is None else now
-        if not self.enabled() or not self.due(now):
+        if not self.enabled() or not await asyncio.to_thread(self.due, now):
             return False
         self._last_try = now
-        with _exclusive(self.store.directory) as mine:
+        async with _aexclusive(self.store.directory) as mine:
             if not mine:
                 return False
             try:
@@ -372,7 +399,7 @@ class _EnsembleCollector:
                 return False
 
     async def _fetch_new(self, now: float) -> bool:
-        epochs = self.store.epochs()
+        epochs = await asyncio.to_thread(self.store.epochs)
         latest = epochs[-1] if epochs else 0
         for run in run_candidates(datetime.fromtimestamp(now, tz=UTC), self._delay_minutes, self.offset_hours):
             if int(run.timestamp()) <= latest:
@@ -380,9 +407,9 @@ class _EnsembleCollector:
             if not await self._run_listed(run):
                 continue
             loaded = await self._download(run)
-            self.store.save(loaded)
-            self.store.drop_pieces(int(run.timestamp()))
-            self.store.purge()
+            await asyncio.to_thread(self.store.save, loaded)
+            await asyncio.to_thread(self.store.drop_pieces, int(run.timestamp()))
+            await asyncio.to_thread(self.store.purge)
             self.last_success_at = now
             self.last_error = None
             return True
@@ -398,6 +425,11 @@ class _EnsembleCollector:
         """Des cartes qui ne collent pas entre elles : on oublie tout le run en cours, le prochain essai repart de zéro."""
         self._partial_run = None
         self.store.drop_pieces(epoch)
+
+    async def _aforget(self, epoch: int) -> None:
+        """Async helper clearing in-progress partial pieces off the event loop."""
+        self._partial_run = None
+        await asyncio.to_thread(self.store.drop_pieces, epoch)
 
     async def run_forever(self) -> None:
         """Tâche de fond : une vérification par minute, un téléchargement seulement quand un run est dû."""
@@ -442,10 +474,12 @@ class PeAromeCollector(_EnsembleCollector):
         epoch = int(run.timestamp())
         if self._partial_run != run:
             self._partial_run, self._partial, self._geometry = run, {}, None
-            self._resume(run)
+            await asyncio.to_thread(self._resume, run)
         sem = asyncio.Semaphore(self._settings.pearome_concurrency)
+        forget_partial = False
 
         async def one(product: Product, hour: int) -> None:
+            nonlocal forget_partial
             if (product.key, hour) in self._partial:
                 return
             async with sem:
@@ -453,12 +487,18 @@ class PeAromeCollector(_EnsembleCollector):
             geometry = GridGeometry.of(grid, AROME_POOL)
             if self._geometry is None:
                 self._geometry = geometry
-                self.store.save_piece(epoch, "geometry", geometry_to_array(geometry))
+                await _to_thread_complete(self.store.save_piece, epoch, "geometry", geometry_to_array(geometry))
             elif geometry != self._geometry:
-                self._forget(epoch)
+                # Defer partial cleanup until TaskGroup exits so in-flight _to_thread_complete writes cannot recreate files.
+                forget_partial = True
                 raise ValueError(f"cartes PE-AROME de géométries différentes dans le run {run_stamp(run)}")
-            values = to_percent(pool_mean(grid.values, AROME_POOL))
-            self.store.save_piece(epoch, f"{product.key}_{hour}", values)
+
+            def _reduce_and_save() -> np.ndarray:
+                values = to_percent(pool_mean(grid.values, AROME_POOL))
+                self.store.save_piece(epoch, f"{product.key}_{hour}", values)
+                return values
+
+            values = await _to_thread_complete(_reduce_and_save)
             self._partial[(product.key, hour)] = values
 
         try:
@@ -467,10 +507,19 @@ class PeAromeCollector(_EnsembleCollector):
                     for hour in product.hours:
                         group.create_task(one(product, hour))
         except ExceptionGroup as errors:
+            if forget_partial:
+                await self._aforget(epoch)
+                self._partial, self._geometry = {}, None
             raise errors.exceptions[0] from None
-        assert self._geometry is not None
-        layers = {p.key: np.stack([self._partial[(p.key, h)] for h in p.hours]) for p in AROME_PRODUCTS}
-        result = ProbabilityRun(run, self._geometry, {p.key: p.hours for p in AROME_PRODUCTS}, layers)
+        geometry = self._geometry
+        assert geometry is not None
+        partial = self._partial
+
+        def _stack_layers() -> dict[str, np.ndarray]:
+            return {p.key: np.stack([partial[(p.key, h)] for h in p.hours]) for p in AROME_PRODUCTS}
+
+        layers = await asyncio.to_thread(_stack_layers)
+        result = ProbabilityRun(run, geometry, {p.key: p.hours for p in AROME_PRODUCTS}, layers)
         self._partial_run, self._partial, self._geometry = None, {}, None
         return result
 
@@ -522,11 +571,13 @@ class PeArpegeCollector(_EnsembleCollector):
         epoch = int(run.timestamp())
         if self._partial_run != run:
             self._partial_run, self._counts, self._done, self._geometry = run, {}, set(), None
-            self._resume(run)
+            await asyncio.to_thread(self._resume, run)
         sem = asyncio.Semaphore(self._settings.pearp_concurrency)
         thresholds = tuple(ARPEGE_THRESHOLDS_MM.values())
+        forget_partial = False
 
         async def one(member: int, hour: int) -> None:
+            nonlocal forget_partial
             if (hour, member) in self._done:
                 return
             async with sem:
@@ -534,16 +585,22 @@ class PeArpegeCollector(_EnsembleCollector):
                 # « Lat and long parameters are not allowed » deux fois sur trois (mesuré le 18/11, jusqu'à 7 de suite), sans jamais
                 # le faire sans emprise (20 sur 20).
                 full = await self._grid(self._member_url(member), ARPEGE_COVERAGE.format(run=run_stamp(run)), hour * 3600, bbox=False)
-            grid = crop_to_box(full, 41.0, -6.0, 51.5, 10.5)
+            grid = await asyncio.to_thread(crop_to_box, full, 41.0, -6.0, 51.5, 10.5)
             geometry = GridGeometry.of(grid, 1)
             if self._geometry is None:
                 self._geometry = geometry
-                self.store.save_piece(epoch, "geometry", geometry_to_array(geometry))
+                await _to_thread_complete(self.store.save_piece, epoch, "geometry", geometry_to_array(geometry))
             elif geometry != self._geometry:
-                self._forget(epoch)
+                # Defer partial cleanup until TaskGroup exits so in-flight _to_thread_complete writes cannot recreate files.
+                forget_partial = True
                 raise ValueError(f"cartes PE-ARPEGE de géométries différentes dans le run {run_stamp(run)}")
-            above = np.stack([grid.values >= threshold for threshold in thresholds]).astype(np.uint8)
-            self.store.save_piece(epoch, f"h{hour}_m{member:03d}", above)
+
+            def _compute_and_save() -> np.ndarray:
+                above = np.stack([grid.values >= threshold for threshold in thresholds]).astype(np.uint8)
+                self.store.save_piece(epoch, f"h{hour}_m{member:03d}", above)
+                return above
+
+            above = await _to_thread_complete(_compute_and_save)
             self._add(hour, member, above)
 
         try:
@@ -552,12 +609,21 @@ class PeArpegeCollector(_EnsembleCollector):
                     for member in range(MEMBERS):
                         group.create_task(one(member, hour))
         except ExceptionGroup as errors:
+            if forget_partial:
+                await self._aforget(epoch)
+                self._counts, self._done, self._geometry = {}, set(), None
             raise errors.exceptions[0] from None
-        assert self._geometry is not None
-        layers = {
-            key: np.stack([to_percent(100.0 * self._counts[h][t] / MEMBERS) for h in ARPEGE_HOURS])
-            for t, key in enumerate(ARPEGE_THRESHOLDS_MM)
-        }
-        result = ProbabilityRun(run, self._geometry, {key: ARPEGE_HOURS for key in layers}, layers)
+        geometry = self._geometry
+        assert geometry is not None
+        counts = self._counts
+
+        def _stack_layers() -> dict[str, np.ndarray]:
+            return {
+                key: np.stack([to_percent(100.0 * counts[h][t] / MEMBERS) for h in ARPEGE_HOURS])
+                for t, key in enumerate(ARPEGE_THRESHOLDS_MM)
+            }
+
+        layers = await asyncio.to_thread(_stack_layers)
+        result = ProbabilityRun(run, geometry, {key: ARPEGE_HOURS for key in layers}, layers)
         self._partial_run, self._counts, self._done, self._geometry = None, {}, set(), None
         return result

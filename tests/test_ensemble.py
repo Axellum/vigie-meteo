@@ -6,6 +6,7 @@ Les cartes de test ont la géométrie réelle des WCS (relevée le 18/11/2026) :
 
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -276,6 +277,41 @@ async def test_pe_arome_without_a_key_does_nothing(tmp_path: Path) -> None:
     assert wcs.requests == []
 
 
+async def test_pe_arome_geometry_mismatch_leaves_no_partial_files_after_slow_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Geometry mismatch must wait for in-flight _to_thread_complete saves before removing partial/<epoch>/."""
+    collector = arome_collector(tmp_path, FakeAromeWcs())
+    epoch = int(datetime(2026, 11, 18, 9, tzinfo=UTC).timestamp())
+    orig_save_piece = collector.store.save_piece
+
+    def slow_save_piece(ep: int, name: str, array: np.ndarray) -> None:
+        time.sleep(0.03)
+        orig_save_piece(ep, name, array)
+
+    monkeypatch.setattr(collector.store, "save_piece", slow_save_piece)
+
+    async def fake_run_listed(_run: datetime) -> bool:
+        return True
+
+    call_count = 0
+    grid_a = LatLonGrid(np.zeros((4, 4), dtype=np.float32), 41.0, -6.0, 0.025, 0.025)
+    grid_b = LatLonGrid(np.zeros((6, 6), dtype=np.float32), 41.0, -6.0, 0.025, 0.025)
+
+    async def fake_grid(*_args: object, **_kwargs: object) -> LatLonGrid:
+        nonlocal call_count
+        call_count += 1
+        return grid_b if call_count == 3 else grid_a
+
+    monkeypatch.setattr(collector, "_run_listed", fake_run_listed)
+    monkeypatch.setattr(collector, "_grid", fake_grid)
+
+    assert await collector.refresh(NOW) is False
+    assert collector.last_error is not None and "géométries différentes" in collector.last_error
+    assert collector.store.load_pieces(epoch) == {}
+    assert not (tmp_path / "pearome" / "partial" / str(epoch)).exists()
+
+
 # ------------------------------------------------------------------------------------------------ PE-ARPEGE (35 membres)
 
 
@@ -392,6 +428,41 @@ async def test_pe_arpege_an_unlisted_run_is_not_downloaded(tmp_path: Path) -> No
     collector = arpege_collector(tmp_path, wcs)
     assert await collector.refresh(NOW_PEARP) is False
     assert all(r.url.path.endswith("/DescribeCoverage") for r in wcs.requests)
+
+
+async def test_pe_arpege_geometry_mismatch_leaves_no_partial_files_after_slow_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Geometry mismatch in PE-ARPEGE must leave zero leftover files in partial/<epoch>/."""
+    collector = arpege_collector(tmp_path, FakePearpWcs())
+    epoch = int(datetime(2026, 11, 18, 6, tzinfo=UTC).timestamp())
+    orig_save_piece = collector.store.save_piece
+
+    def slow_save_piece(ep: int, name: str, array: np.ndarray) -> None:
+        time.sleep(0.03)
+        orig_save_piece(ep, name, array)
+
+    monkeypatch.setattr(collector.store, "save_piece", slow_save_piece)
+
+    async def fake_run_listed(_run: datetime) -> bool:
+        return True
+
+    call_count = 0
+    grid_a = LatLonGrid(np.zeros((106, 166), dtype=np.float32), 41.0, 354.0, 0.1, 0.1)
+    grid_b = LatLonGrid(np.zeros((54, 84), dtype=np.float32), 41.0, 354.0, 0.2, 0.2)
+
+    async def fake_grid(*_args: object, **_kwargs: object) -> LatLonGrid:
+        nonlocal call_count
+        call_count += 1
+        return grid_b if call_count == 3 else grid_a
+
+    monkeypatch.setattr(collector, "_run_listed", fake_run_listed)
+    monkeypatch.setattr(collector, "_grid", fake_grid)
+
+    assert await collector.refresh(NOW_PEARP) is False
+    assert collector.last_error is not None and "géométries différentes" in collector.last_error
+    assert collector.store.load_pieces(epoch) == {}
+    assert not (tmp_path / "pearp" / "partial" / str(epoch)).exists()
 
 
 # ------------------------------------------------------------------------------------------------ la route

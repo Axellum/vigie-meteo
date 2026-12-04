@@ -2,8 +2,10 @@
 
 import asyncio
 import contextlib
+import json
 import logging
 import sqlite3
+import threading
 import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -110,9 +112,7 @@ async def purge_cache_forever(cache: CacheStore, cfg: Settings) -> None:
     """
     while True:
         try:
-            removed = await asyncio.to_thread(
-                cache.purge_older_than, cfg.max_stale_seconds, (DPCLIM_PROVIDER, FORESTS_PROVIDER)
-            )
+            removed = await cache.apurge_older_than(cfg.max_stale_seconds, (DPCLIM_PROVIDER, FORESTS_PROVIDER))
             if removed:
                 log.info("cache SQLite : %d entrées trop vieilles supprimées", removed)
         except sqlite3.Error as exc:  # une base occupée ou illisible : on réessaie au prochain tour
@@ -310,11 +310,11 @@ def create_app(
                 with contextlib.suppress(asyncio.CancelledError):
                     await radar_task
             prerenderer.close()
-            cache.close()
+            await cache.aclose()
             if own_client:
                 await client.aclose()
             if quota is not None:
-                quota.close()
+                await quota.aclose()
 
     app = FastAPI(
         title="Météo-France Unified API",
@@ -330,12 +330,18 @@ def create_app(
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
+        raw_detail = (
+            json.dumps(exc.detail, ensure_ascii=False, default=str)
+            if isinstance(exc.detail, (dict, list))
+            else str(exc.detail)
+        )
+        safe_detail = redact_secret(raw_detail, cfg)
         problem = ProblemDetail(
             type=f"https://httpstatuses.com/{exc.status_code}",
-            title=str(exc.detail),
+            title=safe_detail,
             status=exc.status_code,
-            detail=redact_secret(str(exc.detail), cfg),
-            instance=str(request.url.path),
+            detail=safe_detail,
+            instance=redact_secret(str(request.url.path), cfg),
         )
         return JSONResponse(
             status_code=exc.status_code,
@@ -346,12 +352,13 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+        raw_detail = json.dumps(exc.errors(), ensure_ascii=False, default=str)
         problem = ProblemDetail(
             type="https://httpstatuses.com/422",
             title="Unprocessable Entity",
             status=422,
-            detail=str(exc.errors()),
-            instance=str(request.url.path),
+            detail=redact_secret(raw_detail, cfg),
+            instance=redact_secret(str(request.url.path), cfg),
         )
         return JSONResponse(
             status_code=422,
@@ -363,11 +370,11 @@ def create_app(
     async def health(request: Request) -> HealthResponse:
         """Vérifie l'état de la base SQLite et des circuits breakers de chaque source."""
         cache: CacheStore = request.app.state.cache
-        db_ok = cache.ping()
+        db_ok = await cache.aping()
 
         sources: dict[str, SourceStatus] = {}
         for provider in ("open-meteo", "meteofrance-nowcast"):
-            st = cache.get_provider_state(provider)
+            st = await cache.aget_provider_state(provider)
             if provider.startswith("meteofrance") and cfg.meteofrance_api_key is None:
                 status_val = "not_configured"
             elif st["circuit_open"]:
@@ -383,7 +390,7 @@ def create_app(
             )
 
         for slug, radar in request.app.state.radars.items():
-            epochs = radar.store.epochs()
+            epochs = await run_in_threadpool(radar.store.epochs)
             newest = epochs[-1] if epochs else None
             if not radar.enabled():
                 radar_status = "not_configured"
@@ -402,8 +409,7 @@ def create_app(
             nowcast = radar.nowcast
             if nowcast is not None:
                 now_s = datetime.now(UTC).timestamp()
-                latest = nowcast.latest(now_s)
-                kept = nowcast.epochs()
+                latest, kept = await run_in_threadpool(lambda nc=nowcast, ts=now_s: (nc.latest(ts), nc.epochs()))
                 sources[f"vigie-radar-nowcast-{slug}"] = SourceStatus(
                     status="fresh" if latest is not None else ("stale" if kept else "unavailable"),
                     provider=f"vigie-radar-nowcast-{slug}",
@@ -445,7 +451,7 @@ def create_app(
             last_error=aromeom.last_error,
         )
 
-        dpclim_state = cache.get_provider_state("meteofrance-dpclim")
+        dpclim_state = await cache.aget_provider_state("meteofrance-dpclim")
         dpclim_collector: StationDailyCollector = request.app.state.dpclim
         if not dpclim_collector.enabled():
             dpclim_status = "not_configured"
@@ -462,7 +468,7 @@ def create_app(
         )
 
         forests_collector: ForestsCollector = request.app.state.forests
-        forests_status, forests_checked = forests_collector.health()
+        forests_status, forests_checked = await forests_collector.ahealth()
         sources["meteofrance-forests"] = SourceStatus(
             status=forests_status,
             provider="meteofrance-forests",
@@ -508,7 +514,7 @@ def create_app(
                     seconds=round(stats.seconds, 2),
                     png_kb=stats.png_bytes // 1024,
                 )
-                for kind, stats in sorted(request.app.state.prerenderer.last.items())
+                for kind, stats in sorted(request.app.state.prerenderer.snapshot_last().items())
             },
         )
 
@@ -528,7 +534,7 @@ def create_app(
         cache: CacheStore = request.app.state.cache
         key = f"ready:weather:{lat!r}:{lon!r}:{days}"
         now = time.time()
-        ready = cache.get_ready(key, now)
+        ready = await cache.aget_ready(key, now)
         if ready is not None:
             return ready_json(*ready, now)
         service: WeatherAggregatorService = request.app.state.weather_service
@@ -541,8 +547,8 @@ def create_app(
             now = time.time()
             expires = ready_until(now, max_age)
             if expires > now:
-                body = render_ready(result)
-                cache.set_ready(key, body, expires)
+                body = await run_in_threadpool(render_ready, result)
+                await cache.aset_ready(key, body, expires)
                 return ready_json(body, expires, now)
         return result
 
@@ -557,7 +563,7 @@ def create_app(
         cache: CacheStore = request.app.state.cache
         key = f"ready:compact:{lat!r}:{lon!r}"
         now = time.time()
-        ready = cache.get_ready(key, now)
+        ready = await cache.aget_ready(key, now)
         if ready is not None:
             return ready_json(*ready, now)
         service: WeatherAggregatorService = request.app.state.weather_service
@@ -566,8 +572,8 @@ def create_app(
         if not result.stale and result.temp_c is not None:
             now = time.time()
             expires = ready_until(now, 180)
-            body = render_ready(result)
-            cache.set_ready(key, body, expires)
+            body = await run_in_threadpool(render_ready, result)
+            await cache.aset_ready(key, body, expires)
             return ready_json(body, expires, now)
         return result
 
@@ -697,22 +703,26 @@ def create_app(
         return ShortTermResponse(source_model=AROMEPI_SOURCE_MODEL, attribution=AROMEPI_ATTRIBUTION, run=run.run, steps=steps)
 
     rain_grids: dict[tuple[int, int], bytes] = {}  # (run, échéance) -> réponse prête : une échéance d'un run ne change plus
+    rain_grids_lock = threading.Lock()
 
     def rain_grid_body(run: AromePiRun, step: int) -> bytes | None:
         key = (int(run.run.timestamp()), step)
-        body = rain_grids.get(key)
+        with rain_grids_lock:
+            body = rain_grids.get(key)
         if body is None:
             payload = rain_grid(run, step)
             if payload is None:
                 return None
             model = ShortTermRainGridResponse(source_model=AROMEPI_SOURCE_MODEL, attribution=AROMEPI_ATTRIBUTION, **payload)
             body = model.model_dump_json().encode()
-            if len(rain_grids) >= 3 * STEPS:
-                rain_grids.clear()
-            rain_grids[key] = body
+            with rain_grids_lock:
+                if len(rain_grids) >= 3 * STEPS:
+                    rain_grids.clear()
+                rain_grids[key] = body
         return body
 
     older_run: list[AromePiRun] = []  # le dernier run plus ancien chargé (21 Mo) : pas relu pour chacune de ses échéances
+    older_run_lock = threading.Lock()
 
     def held_run(store: AromePiStore, epoch: int | None) -> tuple[AromePiRun | None, list[int]]:
         """Le run demandé (le plus récent sans `run`) et les runs gardés."""
@@ -722,12 +732,13 @@ def create_app(
             return latest, epochs
         if epoch not in epochs:
             return None, epochs
-        if older_run and int(older_run[0].run.timestamp()) == epoch:
-            return older_run[0], epochs
-        loaded = store.load(epoch)
-        if loaded is not None:
-            older_run[:] = [loaded]
-        return loaded, epochs
+        with older_run_lock:
+            if older_run and int(older_run[0].run.timestamp()) == epoch:
+                return older_run[0], epochs
+            loaded = store.load(epoch)
+            if loaded is not None:
+                older_run[:] = [loaded]
+            return loaded, epochs
 
     @app.get(
         "/v1/shortterm/grid",
@@ -833,7 +844,7 @@ def create_app(
         collector: ForestsCollector = request.app.state.forests
         if not collector.enabled():
             raise HTTPException(status_code=503, detail="Météo des forêts non configurée.")
-        latest = collector.latest()
+        latest = await collector.alatest()
         if latest is None:
             raise HTTPException(status_code=503, detail="Météo des forêts pas encore lue.")
         payload, checked = latest
@@ -900,9 +911,9 @@ def create_app(
             raise HTTPException(status_code=404, detail="Zone radar inconnue : " + ", ".join(request.app.state.radars) + ".")
         return radar
 
-    def frames_of(request: Request, response: Response, slug: str) -> RadarFramesResponse:
+    async def frames_of(request: Request, response: Response, slug: str) -> RadarFramesResponse:
         radar = radar_of(request, slug)
-        epochs = radar.store.epochs()
+        epochs = await run_in_threadpool(radar.store.epochs)
         if not epochs:
             raise HTTPException(status_code=503, detail="Aucune image radar pour l'instant.")
         area = radar.area
@@ -929,7 +940,7 @@ def create_app(
         radar = radar_of(request, slug)
         if not (0 <= z <= MAX_ZOOM) or not (0 <= x < 2**z) or not (0 <= y < 2**z):
             raise HTTPException(status_code=404, detail="Tuile hors de la carte.")
-        stamp = radar.store.stamp(epoch)
+        stamp = await run_in_threadpool(radar.store.stamp, epoch)
         if stamp is None:
             raise HTTPException(status_code=404, detail="Image radar inconnue ou déjà purgée.")
         tiles: TileStore = request.app.state.tiles
@@ -946,7 +957,7 @@ def create_app(
     @app.get("/v1/radar/frames", response_model=RadarFramesResponse, tags=["Radar"])
     async def get_radar_frames(request: Request, response: Response) -> RadarFramesResponse:
         """Les images de la mosaïque radar de la métropole (lame d'eau) gardées, toutes les 5 minutes (comme `/v1/radar/france/frames`)."""
-        return frames_of(request, response, METROPOLE.slug)
+        return await frames_of(request, response, METROPOLE.slug)
 
     @app.get("/v1/radar/tiles/{epoch}/{z}/{x}/{y}.png", tags=["Radar"], response_class=Response)
     async def get_radar_tile(request: Request, epoch: int, z: int, x: int, y: int) -> Response:
@@ -957,7 +968,7 @@ def create_app(
     async def get_radar_area_frames(request: Request, response: Response, area: str) -> RadarFramesResponse:
         """Les images d'une mosaïque radar gardées : Météo-France (`france`, `antilles`, `reunion`, `new-caledonia`, toutes les 5 min),
         le composite européen OPERA (`europe`, 5 min) et la mosaïque nord-américaine d'ECCC (`north-america`, 6 min)."""
-        return frames_of(request, response, area)
+        return await frames_of(request, response, area)
 
     @app.get("/v1/radar/{area}/nowcast", response_model=RadarNowcastResponse, tags=["Radar"])
     async def get_radar_area_nowcast(

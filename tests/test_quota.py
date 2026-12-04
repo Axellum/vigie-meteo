@@ -343,16 +343,39 @@ class VirtualTime:
 
     async def run(self, *coroutines) -> None:  # type: ignore[no-untyped-def]
         tasks = [asyncio.ensure_future(c) for c in coroutines]
-        while not all(t.done() for t in tasks):
-            for _ in range(30):  # laisser chaque tâche avancer jusqu'à son prochain sommeil
-                await asyncio.sleep(0)
-            if all(t.done() for t in tasks):
-                break
-            when, _, future = heapq.heappop(self._wakeups)
-            self.now = max(self.now, when)
-            future.set_result(None)
-        for t in tasks:
-            t.result()
+        in_flight = 0
+        idle = asyncio.Event()
+        idle.set()
+        orig_to_thread = asyncio.to_thread
+
+        async def tracked_to_thread(func, /, *args, **kwargs):  # type: ignore[no-untyped-def]
+            nonlocal in_flight
+            in_flight += 1
+            idle.clear()
+            try:
+                return await orig_to_thread(func, *args, **kwargs)
+            finally:
+                in_flight -= 1
+                if in_flight == 0:
+                    idle.set()
+
+        asyncio.to_thread = tracked_to_thread  # type: ignore[assignment]
+        try:
+            while not all(t.done() for t in tasks):
+                for _ in range(30):  # let each task advance to its next sleep or thread call
+                    await asyncio.sleep(0)
+                if in_flight > 0:
+                    await idle.wait()
+                    continue
+                if all(t.done() for t in tasks):
+                    break
+                when, _, future = heapq.heappop(self._wakeups)
+                self.now = max(self.now, when)
+                future.set_result(None)
+            for t in tasks:
+                t.result()
+        finally:
+            asyncio.to_thread = orig_to_thread
 
 
 async def simulate_startup(tmp_path: Path, limit: int) -> tuple[list[float], list[float]]:
@@ -436,3 +459,35 @@ def test_three_real_processes_share_one_limit_on_a_sliding_window(tmp_path: Path
     assert len(stamps) == 42  # chacun a fini : personne n'est resté bloqué
     assert max_in_any_window(stamps, window) <= limit
     assert max(stamps) - min(stamps) >= (42 / limit - 1) * window * 0.9  # et le débit n'a pas dépassé le plafond non plus
+
+
+def test_grants_ts_index_exists_and_guides_window_queries(tmp_path: Path) -> None:
+    clock = Clock()
+    quota = quota_on(tmp_path, clock)
+    try:
+        with quota._lock:
+            indexes = {row[1] for row in quota._conn.execute("PRAGMA index_list(grants)").fetchall()}
+            assert "idx_grants_ts" in indexes
+
+            delete_plan = [
+                row[3]
+                for row in quota._conn.execute("EXPLAIN QUERY PLAN DELETE FROM grants WHERE ts <= ?", (clock.now,))
+            ]
+            assert any("USING INDEX idx_grants_ts" in detail for detail in delete_plan), delete_plan
+
+            order_plan = [
+                row[3] for row in quota._conn.execute("EXPLAIN QUERY PLAN SELECT ts FROM grants ORDER BY ts")
+            ]
+            assert any("idx_grants_ts" in detail for detail in order_plan), order_plan
+            assert not any("TEMP B-TREE" in detail for detail in order_plan), order_plan
+
+            recent_plan = [
+                row[3]
+                for row in quota._conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT count(*), coalesce(sum(api = ?), 0) FROM grants WHERE ts > ?",
+                    ("piaf", clock.now - 60.0),
+                )
+            ]
+            assert any("USING INDEX idx_grants_ts" in detail for detail in recent_plan), recent_plan
+    finally:
+        quota.close()

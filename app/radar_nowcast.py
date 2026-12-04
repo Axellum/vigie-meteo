@@ -24,6 +24,7 @@ import contextlib
 import json
 import math
 import os
+import threading
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -235,6 +236,8 @@ class NowcastStore:
             r, c = pixel(area, *island.centre)
             self.centres_1km[island.name] = (int((r - r0) / 2), int((c - c0) / 2))
         self._cache: tuple[int, int, np.ndarray] | None = None  # (époque, date du fichier, fenêtre) de la dernière lue
+        self._lock = threading.Lock()
+        self._io_lock = threading.Lock()
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -261,8 +264,9 @@ class NowcastStore:
         path = self._mm(epoch)
         try:
             stamp = path.stat().st_mtime_ns
-            if self._cache is not None and self._cache[:2] == (epoch, stamp):
-                return self._cache[2]
+            with self._lock:
+                if self._cache is not None and self._cache[:2] == (epoch, stamp):
+                    return self._cache[2]
             raw = zlib.decompress(path.read_bytes())
         except (OSError, zlib.error):
             return None
@@ -270,7 +274,8 @@ class NowcastStore:
         if len(raw) != h * w * 2:
             return None
         window = np.frombuffer(raw, dtype=np.uint16).reshape(h, w)
-        self._cache = (epoch, stamp, window)
+        with self._lock:
+            self._cache = (epoch, stamp, window)
         return window
 
     def motion(self, epoch: int) -> dict | None:
@@ -281,35 +286,44 @@ class NowcastStore:
 
     @staticmethod
     def _write(target: Path, payload: bytes) -> None:
-        tmp = target.with_name(target.name + ".tmp")
-        tmp.write_bytes(payload)
-        os.replace(tmp, target)
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_bytes(payload)
+            os.replace(tmp, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
 
     def add(self, epoch: int, data: np.ndarray, now: float) -> dict:
         """Une nouvelle image entière de la zone : garde sa fenêtre en mm, mesure le mouvement, purge ; rend le mouvement."""
         r0, r1, c0, c1 = self.window
         window = np.ascontiguousarray(data[r0:r1, c0:c1], dtype=np.uint16)
-        self.directory.mkdir(parents=True, exist_ok=True)
-        self._write(self._mm(epoch), zlib.compress(window.tobytes(), 1))
-        fields = {epoch: field_1km(window)}
-        for e, _ in pairs(epoch, set(self.epochs())):
-            old = self.load(e)
-            if old is not None:
-                fields[e] = field_1km(old)
-        before = [e for e in self.epochs() if e < epoch]
-        previous = self.motion(before[-1]) if before else None
-        moved = measure(epoch, fields, self.centres_1km, previous)
-        self._write(self._motion(epoch), json.dumps(moved).encode("utf-8"))
-        self.purge(now)
-        return moved
+        with self._io_lock:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            self._write(self._mm(epoch), zlib.compress(window.tobytes(), 1))
+            fields = {epoch: field_1km(window)}
+            for e, _ in pairs(epoch, set(self.epochs())):
+                old = self.load(e)
+                if old is not None:
+                    fields[e] = field_1km(old)
+            before = [e for e in self.epochs() if e < epoch]
+            previous = self.motion(before[-1]) if before else None
+            moved = measure(epoch, fields, self.centres_1km, previous)
+            self._write(self._motion(epoch), json.dumps(moved).encode("utf-8"))
+            self._purge_unlocked(now)
+            return moved
 
-    def purge(self, now: float) -> int:
+    def _purge_unlocked(self, now: float) -> int:
         removed = 0
         for epoch in self.epochs():
             if epoch < now - KEEP_S:
                 for path in (self._mm(epoch), self._motion(epoch)):
                     with contextlib.suppress(FileNotFoundError):
                         path.unlink()
+                with self._lock:
+                    if self._cache is not None and self._cache[0] == epoch:
+                        self._cache = None
                 removed += 1
         if self.directory.is_dir():
             for stale in self.directory.glob("*.tmp"):
@@ -317,6 +331,10 @@ class NowcastStore:
                     if stale.stat().st_mtime < now - 3600:
                         stale.unlink()
         return removed
+
+    def purge(self, now: float) -> int:
+        with self._io_lock:
+            return self._purge_unlocked(now)
 
     def latest(self, now: float) -> int | None:
         """La dernière image qui a sa fenêtre et son mouvement, si elle a moins de `FRESH_WITHIN_S`."""

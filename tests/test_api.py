@@ -8,7 +8,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import Settings
+from app.config import Settings, redact_secret
 from app.main import create_app
 from tests.piaf_grib import piaf_filled
 
@@ -459,3 +459,250 @@ def test_piaf_unreadable_value_falls_back_to_arome(tmp_path: Path) -> None:
         assert body["source_model"] == "meteofrance_arome_france_hd_15min"
         health = client.get("/v1/health").json()
         assert "PIAF" in (health["sources"]["meteofrance-nowcast"]["last_error"] or "")
+
+
+def test_http_exception_redacts_secrets_in_both_title_and_detail(tmp_path: Path) -> None:
+    api_secret = "super-api-secret-xyz"
+    mf_secret = "super-mf-secret-abc"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_sample_open_meteo_payload())
+
+    with _make_client(tmp_path, handler, api_key=api_secret, mf_key=mf_secret) as client:
+        from app.models import SourceStatus
+
+        async def _failing_proxy(_params: dict[str, str]) -> tuple[None, SourceStatus]:
+            return None, SourceStatus(
+                status="unavailable",
+                provider="open-meteo",
+                last_error=f"upstream failed with {api_secret} and {mf_secret}",
+            )
+
+        client.app.state.om_collector.proxy_raw_forecast = _failing_proxy  # type: ignore[method-assign]
+        resp = client.get(
+            "/v1/forecast",
+            params={"latitude": 48.85, "longitude": 2.35},
+            headers={"X-API-Key": api_secret},
+        )
+        assert resp.status_code == 503
+        problem = resp.json()
+        assert "***REDACTED***" in problem["title"]
+        assert "***REDACTED***" in problem["detail"]
+        assert api_secret not in resp.text
+        assert mf_secret not in resp.text
+
+
+def test_validation_error_redacts_secrets_in_detail(tmp_path: Path) -> None:
+    api_secret = "val-api-secret-123"
+    mf_secret = "val-mf-secret-456"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_sample_open_meteo_payload())
+
+    with _make_client(tmp_path, handler, api_key=api_secret, mf_key=mf_secret) as client:
+        for secret in (api_secret, mf_secret):
+            resp = client.get(
+                "/v1/weather",
+                params={"lat": secret, "lon": 2.35},
+                headers={"X-API-Key": api_secret},
+            )
+            assert resp.status_code == 422
+            problem = resp.json()
+            assert "***REDACTED***" in problem["detail"]
+            assert secret not in resp.text
+
+
+def test_redact_secret_handles_whitespace_overlap_escaping_and_url_encoding() -> None:
+    """redact_secret must handle .env padding, overlapping keys, URL encoding, and escaped strings."""
+    settings = Settings(
+        METEO_API_KEY="secret\n",
+        METEOFRANCE_API_KEY="  prefix-secret-suffix  ",
+    )
+    msg = (
+        "overlap=prefix-secret-suffix raw=secret\n"
+        "stripped=secret padded=prefix-secret-suffix "
+        "url=prefix-secret-suffix%20%20"
+    )
+    cleaned = redact_secret(msg, settings)
+    assert "secret" not in cleaned
+    assert "prefix" not in cleaned
+    assert "suffix" not in cleaned
+    assert cleaned.count("***REDACTED***") == 5
+
+    special = Settings(
+        METEO_API_KEY=r"key$1.*+?[](^)\|end",
+        METEOFRANCE_API_KEY="ab+cd/ef=12",
+    )
+    encoded_msg = (
+        r"raw=key$1.*+?[](^)\|end "
+        r"escaped=key$1.*+?[](^)\\|end "
+        "url=ab%2Bcd%2Fef%3D12"
+    )
+    cleaned_special = redact_secret(encoded_msg, special)
+    assert "key$1" not in cleaned_special
+    assert "ab%2Bcd" not in cleaned_special
+    assert cleaned_special.count("***REDACTED***") == 3
+
+
+def test_http_exception_dict_detail_and_validation_error_redact_escaped_secrets(tmp_path: Path) -> None:
+    """400 dict detail and 422 RequestValidationError must redact secrets containing backslashes and quotes."""
+    api_secret = r"sec\ret'123"
+    mf_secret = 'key$1.*+?[](^)\\|"end'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_sample_open_meteo_payload())
+
+    transport = httpx.MockTransport(handler)
+    settings = Settings(
+        METEO_DB_PATH=str(tmp_path / "test_cache.db"),
+        METEO_API_KEY=api_secret,
+        METEOFRANCE_API_KEY=mf_secret,
+        OPEN_METEO_BASE_URL="http://open-meteo.local:8080",
+        OPEN_METEO_FALLBACK_URL=None,
+    )
+    app = create_app(settings=settings, http_client=httpx.AsyncClient(transport=transport))
+
+    from fastapi import HTTPException
+
+    @app.get("/_test_dict_400")
+    async def _raise_dict_400() -> None:
+        raise HTTPException(status_code=400, detail={"k1": api_secret, "nested": [mf_secret]})
+
+    with TestClient(app) as client:
+        r400 = client.get("/_test_dict_400", headers={"X-API-Key": api_secret})
+        assert r400.status_code == 400
+        p400 = r400.json()
+        assert "***REDACTED***" in p400["title"]
+        assert "***REDACTED***" in p400["detail"]
+        for needle in (api_secret, mf_secret, r"sec\\ret", r'\\|"end'):
+            assert needle not in r400.text
+
+        for secret in (api_secret, mf_secret):
+            r422 = client.get(
+                "/v1/weather",
+                params={"lat": secret, "lon": 2.35},
+                headers={"X-API-Key": api_secret},
+            )
+            assert r422.status_code == 422
+            p422 = r422.json()
+            assert "***REDACTED***" in p422["detail"]
+            assert secret not in r422.text
+            assert secret.replace("\\", "\\\\") not in r422.text
+
+
+def test_redact_secret_covers_partial_url_quote_plus_and_lowercase_hex() -> None:
+    """redact_secret must mask httpx quote_plus (+), path-safe, pchar-safe, and lowercase %xx variants."""
+    space_settings = Settings(
+        METEO_API_KEY="sec/ret with spaces",
+        METEOFRANCE_API_KEY="my-token with spaces",
+    )
+    httpx_url = str(
+        httpx.Request(
+            "GET",
+            "https://api.meteofrance.fr/test",
+            params={"apikey": "my-token with spaces"},
+        ).url
+    )
+    cleaned_url = redact_secret(f"HTTPStatusError for url '{httpx_url}'", space_settings)
+    assert "my-token+with+spaces" not in cleaned_url
+    assert "my-token" not in cleaned_url
+    assert cleaned_url.endswith("?apikey=***REDACTED***'")
+
+    cleaned_path = redact_secret("GET /path/sec/ret%20with%20spaces/tail", space_settings)
+    assert cleaned_path == "GET /path/***REDACTED***/tail"
+
+    hex_settings = Settings(
+        METEO_API_KEY=r"MySec\ret'123",
+        METEOFRANCE_API_KEY=r"tok:en'123\456",
+    )
+    msg = (
+        "lower_full=MySec%5cret%27123 "
+        "lower_partial=MySec%5cret'123 "
+        "pchar_upper=tok:en'123%5C456 "
+        "pchar_lower=tok:en'123%5c456 "
+        "wrong_case=mysec%5cret%27123"
+    )
+    cleaned_hex = redact_secret(msg, hex_settings)
+    assert cleaned_hex == (
+        "lower_full=***REDACTED*** "
+        "lower_partial=***REDACTED*** "
+        "pchar_upper=***REDACTED*** "
+        "pchar_lower=***REDACTED*** "
+        "wrong_case=mysec%5cret%27123"
+    )
+
+    mixed_settings = Settings(
+        METEO_API_KEY="foo%abbar",
+        METEOFRANCE_API_KEY=r"a\b:c",
+    )
+    mixed_msg = (
+        "raw=foo%abbar "
+        "wrong_lit=foo%ABbar "
+        "enc=foo%25abbar "
+        "wrong_enc=foo%25ABbar "
+        "mixed_1=a%5cb%3Ac "
+        "mixed_2=a%5Cb%3ac"
+    )
+    assert redact_secret(mixed_msg, mixed_settings) == (
+        "raw=***REDACTED*** "
+        "wrong_lit=foo%ABbar "
+        "enc=***REDACTED*** "
+        "wrong_enc=foo%25ABbar "
+        "mixed_1=***REDACTED*** "
+        "mixed_2=***REDACTED***"
+    )
+
+    starlette_settings = Settings(METEOFRANCE_API_KEY="a#b?c%d")
+    starlette_msg = "upper=a%23b%3Fc%d lower=a%23b%3fc%d wrong_pct=a%23b%3Fc%D"
+    assert redact_secret(starlette_msg, starlette_settings) == (
+        "upper=***REDACTED*** lower=***REDACTED*** wrong_pct=a%23b%3Fc%D"
+    )
+
+
+def test_partial_url_encoded_secret_redacted_in_404_and_401_instance(tmp_path: Path) -> None:
+    """404 and 401 ProblemDetail.instance must redact partial ASGI-normalized URL secrets."""
+    api_secret = r"tok:en'123\456"
+    mf_secret = r"sec\ret'123"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_sample_open_meteo_payload())
+
+    with _make_client(tmp_path, handler, api_key=api_secret, mf_key=mf_secret) as client:
+        for encoded_path in (
+            "/v1/radar/sec%5Cret%27123/frames",
+            "/v1/radar/tok:en%27123%5C456/frames",
+        ):
+            r401 = client.get(encoded_path)
+            assert r401.status_code == 401
+            p401 = r401.json()
+            assert p401["instance"] == "/v1/radar/***REDACTED***/frames"
+            assert "123" not in r401.text
+
+            r404 = client.get(encoded_path, headers={"X-API-Key": api_secret})
+            assert r404.status_code == 404
+            p404 = r404.json()
+            assert p404["instance"] == "/v1/radar/***REDACTED***/frames"
+            assert "123" not in r404.text
+
+    starlette_cases = [
+        (r"key$1.*+?[](^)\|end", "/v1/radar/key%241.%2A%2B%3F%5B%5D%28%5E%29%5C%7Cend/frames", "key$1"),
+        (r"a[b]c\d", "/v1/radar/a%5Bb%5Dc%5Cd/frames", "a[b]c"),
+        ("my secret\\123", "/v1/radar/my%20secret%5C123/frames", "my secret"),
+        ("a#b?c%d", "/v1/radar/a%23b%3Fc%25d/frames", "a%23b"),
+    ]
+    for idx, (secret, encoded_path, leak_marker) in enumerate(starlette_cases):
+        case_dir = tmp_path / f"starlette_{idx}"
+        case_dir.mkdir()
+        with _make_client(case_dir, handler, api_key=secret, mf_key=secret) as client:
+            r401 = client.get(encoded_path)
+            assert r401.status_code == 401
+            assert r401.json()["instance"] == "/v1/radar/***REDACTED***/frames"
+            assert leak_marker not in r401.text
+            assert secret not in r401.text
+
+            r404 = client.get(encoded_path, headers={"X-API-Key": secret})
+            assert r404.status_code == 404
+            assert r404.json()["instance"] == "/v1/radar/***REDACTED***/frames"
+            assert leak_marker not in r404.text
+            assert secret not in r404.text
+

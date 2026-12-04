@@ -91,6 +91,10 @@ class ForestsCollector:
         """Le dernier contrôle : `({"state": "available"|"out_of_season", "reference_time": ..., "departments": [...]}, instant)`."""
         return self._cache.get_cache(KEY)
 
+    async def alatest(self) -> tuple[dict[str, Any], float] | None:
+        """Async version of `latest()` offloading SQLite I/O off the event loop."""
+        return await self._cache.aget_cache(KEY)
+
     async def check(self) -> None:
         """Interroge le portail une fois et range le résultat (404 = hors saison)."""
         headers = {
@@ -119,19 +123,19 @@ class ForestsCollector:
         except (httpx.HTTPError, ValueError) as exc:
             message = redact_secret(str(exc) or type(exc).__name__, self._settings)
             self.last_error = message
-            self._cache.record_failure(
+            await self._cache.arecord_failure(
                 PROVIDER, message, self._settings.circuit_fail_threshold, self._settings.circuit_cooldown_seconds
             )
             log.warning("Météo des forêts: %s", message)
             return
-        self._cache.set_cache(KEY, PROVIDER, payload)
-        self._cache.record_success(PROVIDER)
+        await self._cache.aset_cache(KEY, PROVIDER, payload)
+        await self._cache.arecord_success(PROVIDER)
         self.last_error = None
 
     async def run_forever(self) -> None:
         while True:
             await self.check()
-            latest = self.latest()
+            latest = await self.alatest()
             in_season = latest is not None and latest[0].get("state") == "available"
             minutes = (
                 self._settings.forests_poll_minutes if in_season else self._settings.forests_off_season_poll_minutes
@@ -145,6 +149,16 @@ class ForestsCollector:
         if not self.enabled():
             return "not_configured", None
         latest = self.latest()
+        if latest is None:
+            return "unavailable", None
+        age = (now if now is not None else time.time()) - latest[1]
+        return ("fresh" if age <= STALE_AFTER_S else "stale"), latest[1]
+
+    async def ahealth(self, now: float | None = None) -> tuple[str, float | None]:
+        """Async version of `health()` offloading SQLite I/O off the event loop."""
+        if not self.enabled():
+            return "not_configured", None
+        latest = await self.alatest()
         if latest is None:
             return "unavailable", None
         age = (now if now is not None else time.time()) - latest[1]

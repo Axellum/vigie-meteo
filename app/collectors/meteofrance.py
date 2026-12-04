@@ -153,6 +153,8 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
         super().__init__(client, cache, settings)
         self._run: PiafRun | None = None
         self._lock = asyncio.Lock()
+        # Serialize GRIB2 decoding across steps to cap peak memory within the container budget.
+        self._decode_lock = asyncio.Lock()
         self._refresh: asyncio.Task[None] | None = None
         # Le run rangé sur disque : les deux processus de la passerelle n'en téléchargent qu'un (voir `app/piaf_store.py`).
         self._store = self._open_store(settings)
@@ -218,7 +220,7 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
         )
 
         headers = self._auth_headers()
-        if headers is None or self._cache.is_circuit_open(self.provider_name):
+        if headers is None or await self._cache.ais_circuit_open(self.provider_name):
             return fallback
 
         try:
@@ -228,7 +230,7 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
                 loaded = await self._current_run(headers, ref_now)
         except (httpx.HTTPError, ValueError) as exc:
             err_msg = redact_secret(str(exc), self._settings)
-            self._cache.record_failure(
+            await self._cache.arecord_failure(
                 self.provider_name,
                 err_msg,
                 self._settings.circuit_fail_threshold,
@@ -240,7 +242,7 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
         if not loaded.steps:
             return fallback
         if loaded is not current:
-            self._cache.record_success(self.provider_name)
+            await self._cache.arecord_success(self.provider_name)
         return loaded
 
     async def get_rain_nowcast(
@@ -259,15 +261,15 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
         s_lon = snap_coord(lon, step=0.01)
         cache_key = f"mf:piaf:{s_lat}:{s_lon}"
         now_ts = time.time()
-        cached = self._cache.get_cache(cache_key)
+        cached = await self._cache.aget_cache(cache_key)
         if cached is not None:
             payload, updated_ts = cached
             age = max(0, int(now_ts - updated_ts))
             if age < self._settings.piaf_ttl_seconds:
                 return self._block(payload, self._build_status("fresh", updated_ts, age))
 
-        if self._cache.is_circuit_open(self.provider_name):
-            payload, status = self._fallback_from_cache(cached, now_ts)
+        if await self._cache.ais_circuit_open(self.provider_name):
+            payload, status = await self._fallback_from_cache(cached, now_ts)
             return self._block(payload, status)
 
         try:
@@ -278,18 +280,18 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             return RainNowcastBlock(status="unavailable", slices=[]), status
         except (httpx.HTTPError, ValueError) as exc:
             err_msg = redact_secret(str(exc), self._settings)
-            self._cache.record_failure(
+            await self._cache.arecord_failure(
                 self.provider_name,
                 err_msg,
                 self._settings.circuit_fail_threshold,
                 self._settings.circuit_cooldown_seconds,
             )
-            payload, status = self._fallback_from_cache(cached, now_ts, last_error=err_msg)
+            payload, status = await self._fallback_from_cache(cached, now_ts, last_error=err_msg)
             return self._block(payload, status)
 
         payload = [s.model_dump(mode="json") for s in slices]
-        updated_ts = self._cache.set_cache(cache_key, self.provider_name, payload)
-        self._cache.record_success(self.provider_name)
+        updated_ts = await self._cache.aset_cache(cache_key, self.provider_name, payload)
+        await self._cache.arecord_success(self.provider_name)
         return self._block(payload, self._build_status("fresh", updated_ts, 0))
 
     def _block(self, payload: Any, status: SourceStatus) -> tuple[RainNowcastBlock, SourceStatus]:
@@ -367,7 +369,7 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
                         checked = await asyncio.to_thread(self._store.save, run.run, run.steps)
                         await asyncio.to_thread(self._store.purge)
                     else:
-                        checked = self._store.touch(epoch_of(run.run))  # toujours le plus récent publié : l'autre processus le saura
+                        checked = await asyncio.to_thread(self._store.touch, epoch_of(run.run))  # still latest published
                     if checked is not None:
                         run.loaded_at = checked  # notre propre écriture n'est pas une vérification de l'autre processus
                 except OSError as exc:  # disque plein ou illisible : ce processus sert son run, l'autre téléchargera le sien
@@ -410,7 +412,8 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             async with sem:
                 resp = await self._get_step(run, seconds, headers)
                 resp.raise_for_status()
-                return decode_latlon_simple(resp.content)
+                async with self._decode_lock:
+                    return await asyncio.to_thread(decode_latlon_simple, resp.content)
 
         seconds = [PIAF_STEP_SECONDS * i for i in range(2, self._settings.piaf_steps + 1)]
         rest = await asyncio.gather(*(step(s) for s in seconds))
@@ -430,7 +433,9 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             if resp.status_code in (400, 404):
                 continue  # run pas encore publié (ou déjà retiré) : essayer le précédent
             resp.raise_for_status()
-            return candidate, decode_latlon_simple(resp.content)
+            async with self._decode_lock:
+                grid = await asyncio.to_thread(decode_latlon_simple, resp.content)
+            return candidate, grid
         raise ValueError("aucun run PIAF publié parmi les candidats")
 
     async def _get_step(self, run: datetime, step_seconds: int, headers: dict[str, str]) -> httpx.Response:
