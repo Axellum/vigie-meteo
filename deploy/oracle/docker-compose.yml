@@ -10,13 +10,16 @@ volumes:
   open_meteo_data:
   meteo_api_data:
 
+# Image Open-Meteo épinglée par digest (reproductibilité ; pas de :latest).
+# Digest relevé en production sur Oracle (Open-Meteo 1.8.0, 2026-12-05).
+# Pour tester une nouvelle image ou revenir à un digest précédent, surcharger OPEN_METEO_IMAGE dans .env.
 x-om-env: &om-env
   LOG_LEVEL: info
   CACHE_SIZE: 4GB
 
 services:
   open-meteo-sync:
-    image: ghcr.io/open-meteo/open-meteo:latest
+    image: ${OPEN_METEO_IMAGE:-ghcr.io/open-meteo/open-meteo@sha256:bf94e8b39761b59a91bd04bb926b3834cad00eaf71f1aa64b2fd17fbe987846a}
     container_name: open-meteo-sync
     restart: unless-stopped
     environment:
@@ -38,10 +41,11 @@ services:
     deploy:
       resources:
         limits:
-          memory: 2G
+          cpus: "1.0"
+          memory: 1536M
 
   open-meteo:
-    image: ghcr.io/open-meteo/open-meteo:latest
+    image: ${OPEN_METEO_IMAGE:-ghcr.io/open-meteo/open-meteo@sha256:bf94e8b39761b59a91bd04bb926b3834cad00eaf71f1aa64b2fd17fbe987846a}
     container_name: open-meteo-api
     restart: unless-stopped
     user: "0"
@@ -59,12 +63,12 @@ services:
     ports:
       - "${METEO_BIND_IP:-127.0.0.1}:8080:8080"
     # La limite compte le cache disque. om_prechauffer.sh (toutes les 15 min) y garde la météo lue par Vigie (AROME HD, ses
-    # quarts d'heure, ARPEGE : ~5 Go) : 40 points neufs en 8 ms de médiane au lieu de 293 ms (24/11/2026). 12 Go laissent
-    # de la place au reste (mer, passé).
+    # quarts d'heure, AROME 2,5 km, ARPEGE : ~3,9 Go mesurés le 05/12/2026) : 40 points neufs en 8 ms de médiane au lieu de
+    # 293 ms (24/11/2026). 6 Go laissent > 2 Go de marge tout en gardant la somme des limites de la pile <= 22 Go sur 24 Go.
     deploy:
       resources:
         limits:
-          memory: 12G
+          memory: 6G
 
   # --- Open-Meteo pour le monde entier (profil « monde ») ---------------------------------------------------------
   # Données sur un disque à part, monté sur OM_WORLD_DATA (200 Go depuis le 24/11/2026, ~80 Go utilisés) : jamais sur
@@ -73,7 +77,7 @@ services:
   # ICON Europe et D2, et les régionaux HRRR, HRDPS, JMA, DMI, KNMI, MeteoSwiss (0,99 °C d'écart moyen, comme le jeu
   # complet ; 0,97 °C pour l'API publique). ICON monde, UKMO monde et ARPEGE monde n'apportaient rien (35 Go de moins).
   open-meteo-world-sync:
-    image: ghcr.io/open-meteo/open-meteo:latest
+    image: ${OPEN_METEO_IMAGE:-ghcr.io/open-meteo/open-meteo@sha256:bf94e8b39761b59a91bd04bb926b3834cad00eaf71f1aa64b2fd17fbe987846a}
     container_name: open-meteo-world-sync
     profiles: ["monde"]
     restart: unless-stopped
@@ -111,7 +115,8 @@ services:
     deploy:
       resources:
         limits:
-          memory: 4G
+          cpus: "1.0"
+          memory: 1536M
 
   # ECMWF IFS 9 km et GFS 0,11° à part (deux téléchargements à la fois, voir plus haut). Le rayonnement direct d'ECMWF
   # (2,6 Go) et le diffus de GFS 0,11° (1,8 Go), retirés le 24/11/2026 (l'essai ne demandait pas l'ensoleillement), sont
@@ -124,7 +129,7 @@ services:
   # Irlande, Scandinavie, Finlande, pays baltes : 76 points sur 276 d'une grille de 3° en Europe), Vigie n'avait ni maximum
   # ni minimum du jour (vu à Londres et Oslo). Aucun autre modèle de ces deux synchros ne les a dans le bucket.
   open-meteo-world-sync-lourds:
-    image: ghcr.io/open-meteo/open-meteo:latest
+    image: ${OPEN_METEO_IMAGE:-ghcr.io/open-meteo/open-meteo@sha256:bf94e8b39761b59a91bd04bb926b3834cad00eaf71f1aa64b2fd17fbe987846a}
     container_name: open-meteo-world-sync-lourds
     profiles: ["monde"]
     restart: unless-stopped
@@ -140,10 +145,11 @@ services:
     deploy:
       resources:
         limits:
-          memory: 4G
+          cpus: "1.0"
+          memory: 1536M
 
   open-meteo-world:
-    image: ghcr.io/open-meteo/open-meteo:latest
+    image: ${OPEN_METEO_IMAGE:-ghcr.io/open-meteo/open-meteo@sha256:bf94e8b39761b59a91bd04bb926b3834cad00eaf71f1aa64b2fd17fbe987846a}
     container_name: open-meteo-world
     profiles: ["monde"]
     restart: unless-stopped
@@ -160,10 +166,12 @@ services:
       - "${METEO_BIND_IP:-127.0.0.1}:8081:8080"
     # La limite compte aussi le cache disque : à 5 Go, 11 à 56 req/s (lecture du disque) ; à 14 Go, 840 req/s
     # (mesuré le 22/11/2026 sur 2 000 points au hasard). 4,5 Go de cache suffisent pour 2 000 points.
+    # 9 Go couvrent le processus (~1,8 Go) + le préchauffage ciblé ECMWF plafonné à 5,5 Go (om_prechauffer.sh) tout en
+    # gardant le cumul des limites de la pile à 21 Go (<= 22 Go sur les 24 Go d'Oracle).
     deploy:
       resources:
         limits:
-          memory: 12G
+          memory: 9G
 
   meteo-api:
     build:
@@ -191,10 +199,11 @@ services:
     ports:
       - "${METEO_BIND_IP:-127.0.0.1}:8000:8000"
     # PIAF : 125 Mo de carte par processus (2), pic mesuré 178 Mo pendant un chargement (17/11/2026). 724 Mo utilisés le
-    # 24/11/2026 : 2 Go laissent de la marge. Les tuiles sont sur disque (`tiles/` dans le volume, une vingtaine de Mo), plus en mémoire.
+    # 24/11/2026 : 1,5 Go laissent > 2x la consommation réelle tout en gardant la pile <= 22 Go. Les tuiles sont sur disque
+    # (`tiles/` dans le volume, une vingtaine de Mo), plus en mémoire.
     # Variables sans valeur ici (défaut du code, ou fixées par l'environnement du déploiement) : METEO_PIAF_STEPS (défaut du code 12, 18 en service),
     # METEOFRANCE_QUOTA_PER_MINUTE (45), METEO_PROXY_FORECAST_TTL_SECONDS (90) : voir « Réglages de la passerelle » du README.
     deploy:
       resources:
         limits:
-          memory: 2G
+          memory: 1536M

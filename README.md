@@ -356,22 +356,21 @@ sudo om_menage_morceaux.sh --a-blanc /var/lib/docker/volumes/oracle_open_meteo_d
 journalctl -u om-menage-morceaux.service                                               # ce qui a été retiré
 ```
 
-## Préchauffage d'Open-Meteo France
+## Préchauffage d'Open-Meteo (France et ECMWF monde)
 
-La synchro écrit les fichiers dans son propre conteneur (limite de 2 Go) : leur cache s'en va vite, et le premier point
+La synchro écrit les fichiers dans son propre conteneur (limite 1,5 Go) : leur cache s'en va vite, et le premier point
 demandé ensuite lit le disque (~50 Mo/s). Le 24/11/2026, 11 % des données de la France seulement étaient en mémoire, et
 40 points neufs répondaient en 293 ms de médiane (722 ms au 9e décile).
 
-`om_prechauffer.sh` lit, dans le conteneur de l'API (le cache est compté dans sa limite de 12 Go), les morceaux réécrits
-depuis 48 heures des modèles que Vigie lit pour la météo : AROME HD, ses quarts d'heure, AROME 2,5 km (depuis le
-30/11/2026) et ARPEGE, ~6 Go. Premier
-passage : 55 s ; ensuite moins d'une seconde. Après : 40 points neufs en 8 ms de médiane (9 ms au 9e décile). La mer
-(MFWAM) répondait déjà en 2,5 ms à froid et n'est pas préchauffée. `posix_fadvise(WILLNEED)` ne chargeait qu'un tiers
-des fichiers : ils sont vraiment lus.
+`om_prechauffer.sh` lit, à priorité basse (`nice -n 10`, `ionice -c 2 -n 7`), directement dans chaque conteneur API :
+- **France (`open-meteo-api`, cgroup 6 Go)** : morceaux réécrits depuis 48 heures d'AROME HD, ses quarts d'heure, AROME 2,5 km et ARPEGE (~3,9 Go mesurés le 05/12/2026). Premier passage : 55 s ; ensuite moins d'une seconde. Après : 40 points neufs en 8 ms de médiane (9 ms au 9e décile). La mer (MFWAM) répondait déjà en 2,5 ms à froid et n'est pas préchauffée.
+- **Monde (`open-meteo-world`, cgroup 9 Go, si le profil `monde` tourne)** : variables cœur d'`ecmwf_ifs` (`temperature_2m`, `temperature_2m_max`, `temperature_2m_min`, `precipitation`, `showers`, `snowfall_water_equivalent`, `pressure_msl`, ~5,1 Go mesurés sur 24,9 Go au total), triées par récence et plafonnées à `OM_PRECHAUFFE_ECMWF_MAX_GO` (5,5 Go par défaut) pour préserver la marge mémoire du cgroup.
+
+La somme des limites mémoire des 6 conteneurs de `deploy/oracle/docker-compose.yml` est plafonnée à **21 Go** (≤ 22 Go sur les 24 Go d'Oracle), les synchros sont plafonnées à `1.0` CPU chacune, et l'image Open-Meteo est épinglée par digest (`OPEN_METEO_IMAGE`). `posix_fadvise(WILLNEED)` ne chargeait qu'un tiers des fichiers : ils sont vraiment lus.
 
 ```bash
 sudo install -m 0755 om_prechauffer.sh /usr/local/sbin/
 sudo install -m 0644 om-prechauffer.service om-prechauffer.timer /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now om-prechauffer.timer   # toutes les 15 minutes
-journalctl -u om-prechauffer.service                                               # « N morceaux, X Go lus en Y s »
+journalctl -u om-prechauffer.service                                               # « open-meteo-api : N morceaux... »
 ```
