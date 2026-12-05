@@ -1,10 +1,13 @@
-# Préchauffage d'Open-Meteo France dans le cache de l'API. Installé dans /etc/systemd/system, lancé par
-# om-prechauffer.timer. Voir om_prechauffer.sh.
+# Préchauffage d'Open-Meteo (France et variables cœur ECMWF monde) dans le cache des conteneurs API.
+# Installé dans /etc/systemd/system, lancé par om-prechauffer.timer. Voir om_prechauffer.sh.
 [Unit]
-Description=Préchauffage d'Open-Meteo France
+Description=Préchauffage d'Open-Meteo (France et ECMWF monde)
 After=docker.service
 Requires=docker.service
 
 [Service]
 Type=oneshot
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
 ExecStart=/usr/local/sbin/om_prechauffer.sh

@@ -1,8 +1,9 @@
-fastapi>=0.115.0
-uvicorn[standard]>=0.30.0
-httpx>=0.27.0
-pydantic>=2.8.0
-pydantic-settings>=2.4.0
-numpy>=2.0
-h5py>=3.11
-imagecodecs>=2025.3.30
+# Pinned production versions (aligned with Oracle container; pyproject.toml keeps >= bounds).
+fastapi==0.165.1
+uvicorn[standard]==0.55.0
+httpx==0.29.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
+numpy==2.5.5
+h5py==3.16.0
+imagecodecs==2026.11.11
