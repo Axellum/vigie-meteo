@@ -32,6 +32,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.metrics import record_cache_request, record_prerender
 from app.piaf_store import _try_lock, _unlock
 from app.radar_grid import MIN_ZOOM, PALETTE, THRESHOLDS_MM_H, TRANSPARENT_TILE
 
@@ -115,8 +116,8 @@ class TileStore:
     # ------------------------------------------------------------------------------------------- lecture, écriture
 
     @staticmethod
-    def read(path: Path | None) -> bytes | None:
-        """La tuile gardée (un fichier vide = transparente), ou None si elle n'est pas sur disque."""
+    def _read_raw(path: Path | None) -> bytes | None:
+        """Read a cached tile from disk without recording cache metrics."""
         if path is None:
             return None
         try:
@@ -124,6 +125,14 @@ class TileStore:
         except OSError:
             return None
         return data or TRANSPARENT_TILE
+
+    @classmethod
+    def read(cls, path: Path | None) -> bytes | None:
+        """La tuile gardée (un fichier vide = transparente), ou None si elle n'est pas sur disque."""
+        data = cls._read_raw(path)
+        if path is not None:
+            record_cache_request("tile_store", "hit" if data is not None else "miss")
+        return data
 
     @staticmethod
     def write(path: Path, png: bytes) -> None:
@@ -140,9 +149,12 @@ class TileStore:
 
     def fetch(self, path: Path | None, render: Callable[[], bytes | None]) -> bytes | None:
         """La tuile du disque, sinon dessinée (`render`) puis gardée. None si `render` ne peut pas la dessiner."""
-        cached = self.read(path)
+        cached = self._read_raw(path)
         if cached is not None:
+            record_cache_request("tile_store", "hit")
             return cached
+        if path is not None:
+            record_cache_request("tile_store", "miss")
         png = render()
         if png is not None and path is not None:
             self.write(path, png)
@@ -281,6 +293,7 @@ class Prerenderer:
         stats.name = name
         with self._lock:
             self.last[kind] = stats
+        record_prerender(kind, stats.seconds, stats.tiles, stats.written, stats.empty)
         log.info(
             "tuiles %s %s : %d tuiles (%d dessinées, %d sans pluie), %.1f s, %d Ko",
             kind, name, stats.tiles, stats.written, stats.empty, stats.seconds, stats.png_bytes // 1024,
