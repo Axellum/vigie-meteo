@@ -59,6 +59,7 @@ from app.collectors.open_meteo import OpenMeteoCollector
 from app.collectors.radar import FRESH_WITHIN_S, RadarCollector, RadarStore
 from app.collectors.radar_world import WORLD_COLLECTORS
 from app.config import Settings, get_settings, redact_secret
+from app.metrics import CONTENT_TYPE_LATEST, MetricsMiddleware, record_cache_request, render_metrics
 from app.models import (
     CompactWeatherResponse,
     EnsembleBlock,
@@ -211,6 +212,7 @@ def create_app(
         service = WeatherAggregatorService(om_collector, now_collector)
 
         app_instance.state.settings = cfg
+        app_instance.state.quota = quota
         if cfg.db_path == ":memory:":
             tiles = TileStore(None)
         else:
@@ -327,6 +329,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.add_middleware(ApiKeyMiddleware, settings=cfg)
+    app.add_middleware(MetricsMiddleware)
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
@@ -365,6 +368,12 @@ def create_app(
             content=problem.model_dump(),
             media_type="application/problem+json",
         )
+
+    @app.get("/metrics", include_in_schema=False)
+    async def metrics(request: Request) -> Response:
+        """Expose zero-PII Prometheus metrics."""
+        payload = await run_in_threadpool(render_metrics, request.app)
+        return Response(content=payload, media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/v1/health", response_model=HealthResponse, tags=["Supervision"])
     async def health(request: Request) -> HealthResponse:
@@ -536,7 +545,9 @@ def create_app(
         now = time.time()
         ready = await cache.aget_ready(key, now)
         if ready is not None:
+            record_cache_request("sqlite_ready", "hit")
             return ready_json(*ready, now)
+        record_cache_request("sqlite_ready", "miss")
         service: WeatherAggregatorService = request.app.state.weather_service
         result = await service.get_unified_weather(lat=lat, lon=lon, days=days)
         if result.sources["forecast"].status == "unavailable":
@@ -565,7 +576,9 @@ def create_app(
         now = time.time()
         ready = await cache.aget_ready(key, now)
         if ready is not None:
+            record_cache_request("sqlite_ready", "hit")
             return ready_json(*ready, now)
+        record_cache_request("sqlite_ready", "miss")
         service: WeatherAggregatorService = request.app.state.weather_service
         result = await service.get_compact_weather(lat=lat, lon=lon)
         response.headers["Cache-Control"] = "public, max-age=180"
@@ -638,8 +651,9 @@ def create_app(
         if run is not None and tiles.enabled:
             # La tuile du run demandé déjà sur disque (pré-rendue, ou dessinée par l'un des deux processus) : servie sans attendre
             # le run en mémoire, même juste après un redémarrage.
-            kept = await run_in_threadpool(tiles.read, tiles.piaf_tile(run, epoch, z, x, y))
+            kept = await run_in_threadpool(tiles._read_raw, tiles.piaf_tile(run, epoch, z, x, y))
             if kept is not None:
+                record_cache_request("tile_store", "hit")
                 return Response(
                     content=kept,
                     media_type="image/png",

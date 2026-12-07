@@ -10,6 +10,7 @@ import httpx
 
 from app.cache import CacheStore
 from app.config import Settings, redact_secret
+from app.metrics import record_cache_request
 from app.models import FreshnessStatus, SourceStatus
 
 log = logging.getLogger(__name__)
@@ -61,6 +62,7 @@ class ResilientCollector:
             payload, updated_ts = cached
             age = max(0, int(now_ts - updated_ts))
             if age < ttl_seconds:
+                record_cache_request("sqlite_cache", "fresh_hit")
                 return payload, self._build_status("fresh", updated_ts, age)
 
         if await self._cache.ais_circuit_open(self.provider_name):
@@ -113,6 +115,7 @@ class ResilientCollector:
 
             updated_ts = await self._cache.aset_cache(cache_key, self.provider_name, data)
             await self._cache.arecord_success(self.provider_name)
+            record_cache_request("sqlite_cache", "miss")
             return data, self._build_status("fresh", updated_ts, 0)
         finally:
             self._in_flight.pop(flight_key, None)
@@ -129,6 +132,7 @@ class ResilientCollector:
             payload, updated_ts = cached
             age = max(0, int(now_ts - updated_ts))
             if age <= self._settings.max_stale_seconds:
+                record_cache_request("sqlite_cache", "stale_hit")
                 return payload, self._build_status(
                     "stale",
                     updated_ts,
@@ -136,6 +140,7 @@ class ResilientCollector:
                     circuit_open=state["circuit_open"],
                     last_error=err,
                 )
+        record_cache_request("sqlite_cache", "miss")
         return None, SourceStatus(
             status="unavailable",
             provider=self.provider_name,

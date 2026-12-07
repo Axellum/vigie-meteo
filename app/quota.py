@@ -53,6 +53,8 @@ from typing import Any
 
 import httpx
 
+from app.metrics import record_quota_429, record_quota_grant, record_quota_wait
+
 log = logging.getLogger(__name__)
 
 HOST_SUFFIX = "meteofrance.fr"
@@ -135,6 +137,7 @@ class SharedQuota:
         self._clock = clock
         self._sleep = sleep
         self._lock = threading.Lock()
+        self._db_path = path
         self.last_grant_ts: float | None = None
         self._conn = sqlite3.connect(path, timeout=10.0, isolation_level=None, check_same_thread=False)
         try:
@@ -207,6 +210,8 @@ class SharedQuota:
             except BaseException:
                 self._conn.execute("ROLLBACK")
                 raise
+        if wait <= 0.0:
+            record_quota_grant(api, bulk)
         return wait
 
     def block(self, seconds: float, api: str = "") -> float:
@@ -270,6 +275,41 @@ class SharedQuota:
             ).fetchone()
         return int(total), int(mine)
 
+    def snapshot_stats(self) -> dict[str, Any]:
+        """Return a read-only snapshot of sliding-window usage and per-API blocks."""
+        now = self._clock()
+        cutoff = now - self.window
+        by_api: dict[str, int] = {}
+        blocked: dict[str, bool] = {}
+        total = 0
+        with self._lock:
+            try:
+                rows = self._conn.execute(
+                    "SELECT api, count(*) FROM grants WHERE ts > ? GROUP BY api",
+                    (cutoff,),
+                ).fetchall()
+                for api_name, count in rows:
+                    label = str(api_name) or "unknown"
+                    cnt = int(count)
+                    by_api[label] = by_api.get(label, 0) + cnt
+                    total += cnt
+                state_rows = self._conn.execute(
+                    "SELECT key, value FROM state WHERE key LIKE 'blocked_until:%'",
+                ).fetchall()
+                for key, until in state_rows:
+                    api_name = str(key).removeprefix("blocked_until:") or "unknown"
+                    blocked[api_name] = float(until) > now
+            except sqlite3.Error:
+                pass
+        return {
+            "limit": self.limit,
+            "reserve": max(0, self.limit - self.bulk_limit),
+            "window": self.window,
+            "total": total,
+            "by_api": by_api,
+            "blocked": blocked,
+        }
+
     def _block_until(self, api: str, until: float) -> None:
         self._conn.execute(
             "INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = max(value, excluded.value)",
@@ -278,9 +318,11 @@ class SharedQuota:
 
     async def acquire(self, bulk: bool = False, api: str = "") -> None:
         """Wait for a quota slot without blocking the asyncio event loop."""
+        started = self._clock()
         while True:
             wait = await asyncio.to_thread(self.try_acquire, bulk, api)
             if wait <= 0.0:
+                record_quota_wait(api, max(0.0, self._clock() - started))
                 return
             await self._sleep(wait + random.uniform(0.0, self._jitter))
 
@@ -303,6 +345,7 @@ class SharedQuota:
                 except httpx.HTTPError:
                     body = ""
                 outage = bool(OUTAGE_CODES.intersection(refusal_codes(body)))
+                record_quota_429(api, "backend_868500" if outage else "api_key")
                 seconds, strikes = await asyncio.to_thread(
                     self.refused,
                     api,

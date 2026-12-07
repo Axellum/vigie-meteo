@@ -4,7 +4,7 @@ Authentication is opt-in: if `METEO_API_KEY` is unset, empty, or whitespace-only
 all routes remain open so private/local callers (such as `vigie-api`) can connect
 without credentials. When `METEO_API_KEY` is configured, protected routes accept
 `X-API-Key: <key>` or `Authorization: Bearer <key>`, while `PUBLIC_PATHS`
-(`/v1/health`, `/docs`, `/redoc`, `/openapi.json`) and `OPTIONS` preflight
+(`/v1/health`, `/metrics`, `/docs`, `/redoc`, `/openapi.json`) and `OPTIONS` preflight
 requests stay exempt. Missing or invalid credentials return an RFC 9457 `401`
 response with `redact_secret` applied to `instance`.
 """
@@ -18,7 +18,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from app.config import Settings, redact_secret
 from app.models import ProblemDetail
 
-PUBLIC_PATHS = {"/v1/health", "/docs", "/redoc", "/openapi.json"}
+PUBLIC_PATHS = {"/v1/health", "/metrics", "/docs", "/redoc", "/openapi.json"}
 
 
 class ApiKeyMiddleware(BaseHTTPMiddleware):

@@ -7,3 +7,4 @@ pydantic-settings==2.16.4
 numpy==2.5.5
 h5py==3.16.0
 imagecodecs==2026.11.11
+prometheus-client==0.26.0

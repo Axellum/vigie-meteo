@@ -4,7 +4,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     MALLOC_ARENA_MAX=2 \
-    MALLOC_TRIM_THRESHOLD_=131072
+    MALLOC_TRIM_THRESHOLD_=131072 \
+    PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus_multiproc
 
 WORKDIR /app
 
@@ -17,9 +18,10 @@ RUN pip install -r requirements.txt
 
 COPY app/ ./app/
 
-# Utilisateur non-root et répertoire persistant pour SQLite WAL
+# Non-root user, persistent SQLite WAL directory, and Prometheus multiprocess directory
 RUN useradd --create-home --shell /bin/bash appuser \
-    && mkdir -p /data && chown -R appuser:appuser /app /data
+    && mkdir -p /data /tmp/prometheus_multiproc \
+    && chown -R appuser:appuser /app /data /tmp/prometheus_multiproc
 
 USER appuser
 
@@ -27,6 +29,8 @@ EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8000/v1/health || exit 1
+
+ENTRYPOINT ["/bin/sh", "-c", "rm -rf /tmp/prometheus_multiproc/* && exec \"$@\"", "--"]
 
 # --timeout-keep-alive 75 : uvicorn ferme sinon une connexion inactive après 5 s, comme le client httpx de Vigie API la garde 5 s ;
 # à ~94 ms d'aller-retour, une requête partie entre 4,9 et 5 s de repos tombait sur la fermeture (« Server disconnected without
