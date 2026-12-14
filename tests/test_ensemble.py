@@ -524,8 +524,31 @@ def test_route_with_a_single_ensemble_outside_the_map_and_without_a_run(tmp_path
     with api_client(tmp_path / "b", None) as client:
         assert client.get("/v1/probabilities", params={"lat": PARIS[0], "lon": PARIS[1]}).status_code == 503
     old = recent_arome_run(hours_ago=40)
-    with api_client(tmp_path / "c", make_run(old)) as client:  # run de plus de 14 h : plus servi
+    with api_client(tmp_path / "c", make_run(old)) as client:  # run de plus de 36 h : plus servi du tout
         assert client.get("/v1/probabilities", params={"lat": PARIS[0], "lon": PARIS[1]}).status_code == 503
+
+
+def test_route_serves_the_last_run_marked_stale_when_no_fresh_one_came(tmp_path: Path) -> None:
+    point = {"lat": PARIS[0], "lon": PARIS[1]}
+    with api_client(tmp_path / "fresh", make_run(recent_arome_run())) as client:
+        assert client.get("/v1/probabilities", params=point).json()["arome"]["stale"] is False
+    # Run de PE-AROME de plus de 14 h (frais) et de moins de 36 h (servi) : servi, daté, sans fenêtre passée ; PE-ARPEGE de moins de 20 h : frais.
+    late = recent_arome_run(hours_ago=20)
+    arpege_time = run_candidates(datetime.now(UTC), 180, 0, 1)[0]
+    with api_client(tmp_path / "late", make_run(late), make_arpege_run(arpege_time)) as client:
+        resp = client.get("/v1/probabilities", params=point)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["arome"]["stale"] is True and body["arpege"]["stale"] is False
+        assert datetime.fromisoformat(body["arome"]["run"].replace("Z", "+00:00")) == late
+        times = [datetime.fromisoformat(w["time"].replace("Z", "+00:00")) for w in body["arome"]["windows"]]
+        assert times and times[0] >= datetime.now(UTC) - timedelta(seconds=1)
+        # La santé dit toujours que le run n'est plus frais : servir un run daté ne cache pas le retard.
+        assert client.get("/v1/health").json()["sources"]["meteofrance-pearome"]["status"] == "stale"
+    # Le seul run servi est trop vieux (PE-ARPEGE a 48 h de service, PE-AROME 36 h) : PE-ARPEGE seul, PE-AROME absent.
+    with api_client(tmp_path / "arpege", make_run(recent_arome_run(hours_ago=40)), make_arpege_run(run_candidates(datetime.now(UTC), 25 * 60, 0, 1)[0])) as client:
+        body = client.get("/v1/probabilities", params=point).json()
+        assert body["arome"] is None and body["arpege"]["stale"] is True
 
 
 def test_health_says_whether_each_ensemble_is_fresh(tmp_path: Path) -> None:

@@ -110,6 +110,9 @@ class Settings(BaseSettings):
     pearome_concurrency: int = Field(default=2, ge=1, le=6, alias="METEO_PEAROME_CONCURRENCY")
     pearome_keep_runs: int = Field(default=3, ge=1, le=12, alias="METEO_PEAROME_KEEP_RUNS")
     pearome_max_age_minutes: int = Field(default=840, ge=60, le=2880, alias="METEO_PEAROME_MAX_AGE_MINUTES")
+    # Au-delà de `pearome_max_age_minutes` le run n'est plus « frais » (`/v1/health` : `stale`) mais la route `/v1/probabilities` le sert encore, marqué
+    # `stale`, jusqu'à cet âge : mieux vaut un run daté, dont les fenêtres déjà passées sont retirées, qu'un 503 qui ouvre le circuit des clients.
+    pearome_serve_max_age_minutes: int = Field(default=2160, ge=60, le=4320, alias="METEO_PEAROME_SERVE_MAX_AGE_MINUTES")
     pearp_enabled: bool = Field(default=True, alias="METEO_PEARP_ENABLED")
     meteofrance_pearp_url: str = Field(
         default="https://public-api.meteofrance.fr/public/pearpege/1.0/wcs/MF-NWP-GLOBAL-PEARP{member}-01-EUROPE-WCS",
@@ -121,6 +124,7 @@ class Settings(BaseSettings):
     pearp_concurrency: int = Field(default=2, ge=1, le=6, alias="METEO_PEARP_CONCURRENCY")
     pearp_keep_runs: int = Field(default=2, ge=1, le=12, alias="METEO_PEARP_KEEP_RUNS")
     pearp_max_age_minutes: int = Field(default=1200, ge=60, le=2880, alias="METEO_PEARP_MAX_AGE_MINUTES")
+    pearp_serve_max_age_minutes: int = Field(default=2880, ge=60, le=5760, alias="METEO_PEARP_SERVE_MAX_AGE_MINUTES")  # voir `pearome_serve_max_age_minutes`
 
     # AROME-OM (PaquetAROME-OM, les cinq modèles d'outre-mer à 0,025°) : température, humidité, vent, rafales, pression, nébulosité et pluie,
     # 49 échéances horaires, 4 runs par jour publiés 6 h 20 à 8 h après leur heure (délai de 8 h 30 : tous les territoires sont alors complets) (relevé le 18/11/2026). Un fichier par échéance et par territoire.

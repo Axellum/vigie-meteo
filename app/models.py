@@ -277,13 +277,18 @@ class EnsembleBlock(BaseModel):
     run: datetime = Field(..., description="Heure du run (UTC).")
     members: int = Field(..., description="Nombre de membres de l'ensemble (35).")
     windows: list[ProbabilityWindow] = Field(..., description="Les fenêtres qui ne sont pas encore entièrement passées, de la plus proche à la plus lointaine.")
+    stale: bool = Field(
+        False,
+        description="Vrai quand le run est plus vieux que l'âge de fraîcheur de son ensemble (le dernier run reçu, servi faute d'un plus récent) : "
+        "l'heure du run (`run`) dit son âge. Faux pour un run frais.",
+    )
 
 
 class ProbabilitiesResponse(BaseModel):
     """Les probabilités des prévisions d'ensemble PE-AROME (3 h, jusqu'à +51 h) et PE-ARPEGE (24 h, jusqu'à +96 h) d'un point (`GET /v1/probabilities`)."""
 
-    arome: EnsembleBlock | None = Field(None, description="Absent sans run récent de PE-AROME.")
-    arpege: EnsembleBlock | None = Field(None, description="Absent sans run récent de PE-ARPEGE.")
+    arome: EnsembleBlock | None = Field(None, description="Absent sans run de PE-AROME assez récent pour être servi (voir `stale` du bloc).")
+    arpege: EnsembleBlock | None = Field(None, description="Absent sans run de PE-ARPEGE assez récent pour être servi (voir `stale` du bloc).")
 
 
 class Attribution(BaseModel):
