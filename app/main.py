@@ -884,18 +884,20 @@ def create_app(
     ) -> ProbabilitiesResponse:
         """Probabilités des prévisions d'ensemble de Météo-France autour d'un point : PE-AROME (tranches de 3 h, jusqu'à +51 h : pluie, neige, rafales,
         grêle, orage) et PE-ARPEGE (24 h, jusqu'à +96 h : pluie). Les cartes du dernier run sont lues en mémoire : le coût ne dépend pas du nombre
-        de points. 404 hors de la métropole et de la Corse, 503 sans run récent des deux ensembles."""
+        de points. Un run plus vieux que son âge de fraîcheur mais plus jeune que son âge de service est servi, marqué `stale` (ses fenêtres déjà passées
+        sont retirées) : quand Météo-France refuse les téléchargements, le dernier run reçu vaut mieux qu'une erreur. 404 hors de la métropole et de la
+        Corse, 503 sans run assez récent pour être servi."""
         now = datetime.now(UTC)
         blocks: dict[str, EnsembleBlock | None] = {}
         have_run = False
-        for state_name, model, credit, window_hours, max_age in (
-            ("pearome", AROME_SOURCE_MODEL, AROME_ATTRIBUTION, 3, cfg.pearome_max_age_minutes),
-            ("pearp", ARPEGE_SOURCE_MODEL, ARPEGE_ATTRIBUTION, 24, cfg.pearp_max_age_minutes),
+        for state_name, model, credit, window_hours, max_age, serve_max_age in (
+            ("pearome", AROME_SOURCE_MODEL, AROME_ATTRIBUTION, 3, cfg.pearome_max_age_minutes, cfg.pearome_serve_max_age_minutes),
+            ("pearp", ARPEGE_SOURCE_MODEL, ARPEGE_ATTRIBUTION, 24, cfg.pearp_max_age_minutes, cfg.pearp_serve_max_age_minutes),
         ):
             collector = getattr(request.app.state, state_name)
             run = await run_in_threadpool(collector.store.latest)
             blocks[state_name] = None
-            if run is None or now - run.run > timedelta(minutes=max_age):
+            if run is None or now - run.run > timedelta(minutes=max(max_age, serve_max_age)):
                 continue
             have_run = True
             values = run.point(lat, lon)
@@ -911,11 +913,18 @@ def create_app(
                 if run.run + timedelta(hours=hour) >= now
             ]
             if windows:
-                blocks[state_name] = EnsembleBlock(source_model=model, attribution=credit, run=run.run, members=MEMBERS, windows=windows)
+                blocks[state_name] = EnsembleBlock(
+                    source_model=model,
+                    attribution=credit,
+                    run=run.run,
+                    members=MEMBERS,
+                    windows=windows,
+                    stale=now - run.run > timedelta(minutes=max_age),
+                )
         if blocks["pearome"] is None and blocks["pearp"] is None:
             if have_run:
                 raise HTTPException(status_code=404, detail="Point hors de la zone des prévisions d'ensemble (métropole et Corse).")
-            raise HTTPException(status_code=503, detail="Aucun run récent des prévisions d'ensemble.")
+            raise HTTPException(status_code=503, detail="Aucun run des prévisions d'ensemble assez récent pour être servi.")
         response.headers["Cache-Control"] = "public, max-age=600"
         return ProbabilitiesResponse(arome=blocks["pearome"], arpege=blocks["pearp"])
 
