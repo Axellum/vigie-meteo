@@ -22,6 +22,7 @@ from app.config import Settings
 from app.main import create_app
 from app.radar_grid import (
     AREAS,
+    METROPOLE,
     PIXEL_M,
     SIZE,
     TILE,
@@ -32,6 +33,7 @@ from app.radar_grid import (
     decode_hdf5,
     pool_factor,
     project,
+    projection_matches,
     tile_png,
 )
 from tests.radar_h5 import PROJDEF, PROJDEFS, make_h5
@@ -105,6 +107,36 @@ def test_classify_thresholds_nodata_and_dry() -> None:
     # une unité = 0,01 mm en 5 min = 0,12 mm/h
     raw = np.array([[0, 1, 4, 5, 9, 17, 34, 5334, 65534, 65535]], dtype=np.uint16)
     assert classify(raw).tolist() == [[0, 1, 1, 2, 3, 4, 5, 9, 0, 0]]
+
+
+# `where/projdef` des quatre mosaïques lus dans les fichiers du 14/12/2026 : Météo-France y a écrit les fausses origines en simple
+# précision, à quelques décimètres de celles des fichiers du 18/11 et du 21/11. Ils ont été refusés pendant presque quatre jours.
+PROJDEFS_2026_12_14 = {
+    "france": b"+proj=stere +lat_0=90 +lon_0=0 +lat_ts=45 +ellps=WGS84 +x_0=619652.06 +y_0=5262818.50 +datum=WGS84 +units=m",
+    "antilles": b"+proj=merc +lat_0=0 +lon_0=0 +lat_ts=15.501 +ellps=WGS84 +datum=WGS84 +units=m +x_0=7081535.00 +y_0=-1135674.50",
+    "reunion": b"+proj=merc +lat_0=0 +lon_0=0 +lat_ts=-20.387 +ellps=WGS84 +datum=WGS84 +units=m +x_0=-5323837.50 +y_0=2681326.25",
+    "new-caledonia": b"+proj=merc +lat_0=0 +lon_0=0 +lat_ts=-17 +ellps=WGS84 +datum=WGS84 +units=m +x_0=-17005788.00 +y_0=3001128.50",
+}
+
+
+@pytest.mark.parametrize("slug", list(PROJDEFS_2026_12_14))
+def test_decode_reads_the_files_of_14_12_with_single_precision_false_origins(slug: str) -> None:
+    area = AREAS[slug] if slug != "france" else METROPOLE
+    data = np.zeros((area.rows, area.cols), dtype=np.uint16)
+    data[10, 20] = 1000
+    frame = decode_hdf5(make_h5(data, projdef=PROJDEFS_2026_12_14[slug], area=area), area)
+    assert frame.classes[10, 20] == 9
+
+
+def test_projection_tolerance_is_for_the_false_origins_only() -> None:
+    expected = METROPOLE.expected_proj
+    assert projection_matches(PROJDEF.decode(), expected)
+    assert projection_matches(PROJDEFS_2026_12_14["france"].decode(), expected)
+    # An origin 50 m off, an angle off, another name or a missing parameter are still refused.
+    assert not projection_matches(PROJDEF.decode().replace("x_0=619652.07", "x_0=619702.07"), expected)
+    assert not projection_matches(PROJDEF.decode().replace("lat_ts=45", "lat_ts=45.5"), expected)
+    assert not projection_matches(PROJDEF.decode().replace("+proj=stere", "+proj=merc"), expected)
+    assert not projection_matches(PROJDEF.decode().replace("+ellps=WGS84", ""), expected)
 
 
 def test_decode_reads_time_classes_and_refuses_what_it_does_not_know() -> None:
