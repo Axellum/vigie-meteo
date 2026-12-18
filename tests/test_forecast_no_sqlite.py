@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,7 @@ import httpx
 import pytest
 
 from app.cache import CacheStore
+from app.collectors.open_meteo import OpenMeteoCollector
 from app.config import Settings
 from tests.test_api import _make_client, _sample_open_meteo_payload
 
@@ -196,3 +198,24 @@ def test_the_breaker_is_written_rarely_when_all_goes_well(tmp_path: Path, monkey
             assert client.get("/v1/forecast", params=PARAMS).status_code == 200
         assert recorded == ["open-meteo"]  # the first answer only
         assert client.get("/v1/health").json()["sources"]["open-meteo"]["status"] == "fresh"
+
+
+async def test_simultaneous_identical_calls_make_one_upstream_call_without_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[httpx.Request] = []
+
+    async def slow_handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        await asyncio.sleep(0.1)  # long enough for all the callers to be waiting for the same answer
+        return httpx.Response(200, json=_sample_open_meteo_payload())
+
+    spy = CacheSpy(monkeypatch)
+    settings = Settings(_env_file=None, METEO_DB_PATH=str(tmp_path / "flight.db"), OPEN_METEO_BASE_URL="http://open-meteo.local:8080")
+    cache = CacheStore(settings.db_path)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(slow_handler)) as client:
+        collector = OpenMeteoCollector(client, cache, settings)
+        results = await asyncio.gather(*(collector.proxy_raw_forecast(dict(PARAMS)) for _ in range(6)))
+        another = await collector.proxy_raw_forecast(dict(PARAMS))  # once they are done, the next call asks again
+    cache.close()
+    assert len(calls) == 2  # six simultaneous callers, one request; then one more for the later call
+    assert all(payload == _sample_open_meteo_payload() and status.status == "fresh" for payload, status in [*results, another])
+    assert (spy.reads, spy.writes) == (0, 0)
