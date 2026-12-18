@@ -1,4 +1,5 @@
-"""Cache de `/v1/forecast` : 90 s au lieu de 15 min, et la réponse périmée reste servie quand Open-Meteo ne répond plus.
+"""Cache SQLite de `/v1/forecast` avec `METEO_PROXY_FORECAST_TTL_SECONDS=90` (l'ancien défaut ; le défaut est maintenant 0, sans cache :
+voir `tests/test_forecast_no_sqlite.py`) : 90 s au lieu de 15 min, et la réponse périmée reste servie quand Open-Meteo ne répond plus.
 
 Aucun réseau : transport simulé ; l'âge d'une entrée se règle dans la base SQLite du cache.
 """
@@ -15,6 +16,11 @@ from tests.test_api import _make_client, _sample_open_meteo_payload
 PARAMS = {"latitude": 47.66, "longitude": -2.76, "models": "meteofrance_seamless", "current": "temperature_2m"}
 
 
+def legacy_client(tmp_path: Path, handler):  # type: ignore[no-untyped-def]
+    """Un client avec le cache SQLite de `/v1/forecast` (90 s), comme avant le passage du défaut à 0."""
+    return _make_client(tmp_path, handler, METEO_PROXY_FORECAST_TTL_SECONDS=90)
+
+
 def age_entries(client, seconds: float) -> None:  # type: ignore[no-untyped-def]
     """Vieillit toutes les entrées du cache de `seconds` secondes."""
     cache = client.app.state.cache
@@ -25,7 +31,7 @@ def age_entries(client, seconds: float) -> None:  # type: ignore[no-untyped-def]
 
 def test_default_durations() -> None:
     cfg = Settings(_env_file=None)
-    assert cfg.proxy_forecast_ttl_seconds == 90  # entre 1 et 2 minutes
+    assert cfg.proxy_forecast_ttl_seconds == 0  # pas de cache SQLite pour `/v1/forecast` (90 : l'ancien comportement)
     assert cfg.forecast_ttl_seconds == 900  # `/v1/weather` et `/v1/marine` gardent leur durée
     assert cfg.max_stale_seconds == 86400  # le secours « périmé » aussi
 
@@ -39,7 +45,7 @@ def test_forecast_is_kept_a_minute_and_a_half_not_fifteen_minutes(tmp_path: Path
         payload["generation"] = len(calls)
         return httpx.Response(200, json=payload)
 
-    with _make_client(tmp_path, handler) as client:
+    with legacy_client(tmp_path, handler) as client:
         first = client.get("/v1/forecast", params=PARAMS)
         assert first.headers["x-cache-status"] == "fresh" and len(calls) == 1
 
@@ -60,7 +66,7 @@ def test_the_stale_answer_is_still_served_when_open_meteo_is_down(tmp_path: Path
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=_sample_open_meteo_payload()) if state["up"] else httpx.Response(503)
 
-    with _make_client(tmp_path, handler) as client:
+    with legacy_client(tmp_path, handler) as client:
         first = client.get("/v1/forecast", params=PARAMS)
         state["up"] = False
         age_entries(client, 200)  # au-delà des 90 s, mais bien en deçà des 24 h de tolérance

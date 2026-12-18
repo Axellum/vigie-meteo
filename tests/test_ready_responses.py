@@ -138,7 +138,7 @@ def test_expired_ready_answers_are_dropped(tmp_path: Path) -> None:
 
 def test_forecast_cache_control_follows_the_time_left_in_the_cache(tmp_path: Path) -> None:
     state = {"up": True}
-    with _make_client(tmp_path, counting_handler([], state)) as client:
+    with _make_client(tmp_path, counting_handler([], state), METEO_PROXY_FORECAST_TTL_SECONDS=90) as client:  # the old default, now 0
         first = client.get("/v1/forecast", params=PARAMS)
         assert first.headers["cache-control"] == "public, max-age=90"  # METEO_PROXY_FORECAST_TTL_SECONDS
         assert json.loads(first.content) == _sample_open_meteo_payload()  # le corps ne change pas

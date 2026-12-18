@@ -200,6 +200,9 @@ class OpenMeteoCollector(ResilientCollector):
         cache_key = "om:raw:" + "&".join(f"{k}={v}" for k, v in sorted_items)
         endpoint = "/v1/forecast" if "models" in query_params else "/v1/meteofrance"
         url = f"{self._settings.open_meteo_base_url.rstrip('/')}{endpoint}"
+        if self._settings.proxy_forecast_ttl_seconds <= 0:
+            # Par défaut : pas de cache SQLite pour cette route (voir `METEO_PROXY_FORECAST_TTL_SECONDS` dans le README).
+            return await self.fetch_without_cache(cache_key, url, params=query_params)
         return await self.fetch_with_cache(
             cache_key=cache_key,
             url=url,

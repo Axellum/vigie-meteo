@@ -17,6 +17,10 @@ log = logging.getLogger(__name__)
 
 FetchResult = tuple[Any | None, SourceStatus]
 
+# Sans cache (`fetch_without_cache`), un disjoncteur sain n'est réécrit dans SQLite qu'au plus une fois par minute et par processus
+# (de quoi garder un `last_success_at` récent pour `/v1/health`), pas à chaque réponse.
+BREAKER_SUCCESS_HEARTBEAT_S = 60.0
+
 
 def snap_coord(value: float, step: float = 0.02) -> float:
     """Aligne une coordonnée sur une grille (~2 km) pour partager le cache entre requêtes proches."""
@@ -40,6 +44,8 @@ class ResilientCollector:
         self._settings = settings
         # Les appels amont en cours, par (clé de cache, adresse) : N requêtes simultanées sur une clé froide = un seul appel.
         self._in_flight: dict[tuple[str, str], asyncio.Task[FetchResult]] = {}
+        # Dernière fois (horloge monotone) que ce processus a inscrit un succès dans le disjoncteur sans passer par le cache.
+        self._success_recorded_at: float | None = None
 
     async def fetch_with_cache(
         self,
@@ -78,6 +84,89 @@ class ResilientCollector:
         # `shield` : si le client qui a lancé l'appel part (annulation), les autres reçoivent quand même la réponse.
         return await asyncio.shield(task)
 
+    async def fetch_without_cache(
+        self,
+        flight_key_name: str,
+        url: str,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[Any | None, SourceStatus]:
+        """Comme `fetch_with_cache`, sans jamais lire ni écrire `cache_entries` : la réponse part de la source à chaque appel.
+
+        Pas de réponse périmée non plus (il n'y a rien à resservir) : une source qui ne répond pas donne `(None, unavailable)`.
+        Le disjoncteur reste celui des deux processus (table `circuit_state`) : il est lu à chaque appel, inscrit à chaque échec,
+        remis à zéro dès qu'un succès suit un échec, puis au plus une fois par minute et par processus (`BREAKER_SUCCESS_HEARTBEAT_S`).
+        `flight_key_name` ne sert qu'à regrouper les appels simultanés identiques en un seul appel amont.
+        """
+        state = await self._cache.aget_provider_state(self.provider_name)
+        if state["circuit_open"]:
+            return None, self._unavailable_status(state, state["last_error"])
+        flight_key = (f"{flight_key_name}#without-cache", url)
+        task = self._in_flight.get(flight_key)
+        if task is None:
+            task = asyncio.create_task(
+                self._call_upstream_without_cache(flight_key, url, params, headers, state["last_error"] is not None)
+            )
+            task.add_done_callback(_consume_exception)
+            self._in_flight[flight_key] = task
+        return await asyncio.shield(task)
+
+    async def _call_upstream_without_cache(
+        self,
+        flight_key: tuple[str, str],
+        url: str,
+        params: dict[str, Any] | None,
+        headers: dict[str, str] | None,
+        breaker_has_failures: bool,
+    ) -> FetchResult:
+        """L'appel amont d'une clé sans cache : la réponse, ou l'échec inscrit dans le disjoncteur."""
+        try:
+            try:
+                data = await self._request_json(url, params, headers)
+            except (httpx.HTTPError, ValueError) as exc:
+                err_msg = redact_secret(str(exc), self._settings)
+                await self._cache.arecord_failure(
+                    self.provider_name,
+                    err_msg,
+                    self._settings.circuit_fail_threshold,
+                    self._settings.circuit_cooldown_seconds,
+                )
+                state = await self._cache.aget_provider_state(self.provider_name)
+                return None, self._unavailable_status(state, err_msg)
+
+            now_mono = time.monotonic()
+            heartbeat_due = self._success_recorded_at is None or now_mono - self._success_recorded_at >= BREAKER_SUCCESS_HEARTBEAT_S
+            if breaker_has_failures or heartbeat_due:
+                await self._cache.arecord_success(self.provider_name)
+                self._success_recorded_at = now_mono
+            return data, self._build_status("fresh", time.time(), 0)
+        finally:
+            self._in_flight.pop(flight_key, None)
+
+    async def _request_json(self, url: str, params: dict[str, Any] | None, headers: dict[str, str] | None) -> Any:
+        """Un GET JSON vers la source ; lève `httpx.HTTPError` ou `ValueError` en cas d'échec."""
+        req_headers = {"User-Agent": self._settings.user_agent}
+        if headers:
+            req_headers.update(headers)
+        response = await self._client.get(
+            url,
+            params=params,
+            headers=req_headers,
+            timeout=self._settings.http_timeout_seconds,
+        )
+        response.raise_for_status()
+        return await asyncio.to_thread(response.json)
+
+    def _unavailable_status(self, state: dict[str, Any], last_error: str | None) -> SourceStatus:
+        return SourceStatus(
+            status="unavailable",
+            provider=self.provider_name,
+            updated_at=state["last_success_at"],
+            age_seconds=None,
+            circuit_open=state["circuit_open"],
+            last_error=last_error or state["last_error"],
+        )
+
     async def _call_upstream(
         self,
         flight_key: tuple[str, str],
@@ -90,19 +179,8 @@ class ResilientCollector:
     ) -> FetchResult:
         """L'appel amont d'une clé (partagé par toutes les requêtes simultanées), rangé en cache ou, en panne, le cache périmé."""
         try:
-            req_headers = {"User-Agent": self._settings.user_agent}
-            if headers:
-                req_headers.update(headers)
-
             try:
-                response = await self._client.get(
-                    url,
-                    params=params,
-                    headers=req_headers,
-                    timeout=self._settings.http_timeout_seconds,
-                )
-                response.raise_for_status()
-                data = await asyncio.to_thread(response.json)
+                data = await self._request_json(url, params, headers)
             except (httpx.HTTPError, ValueError) as exc:
                 err_msg = redact_secret(str(exc), self._settings)
                 await self._cache.arecord_failure(

@@ -59,7 +59,14 @@ from app.collectors.open_meteo import OpenMeteoCollector
 from app.collectors.radar import FRESH_WITHIN_S, RadarCollector, RadarStore
 from app.collectors.radar_world import WORLD_COLLECTORS
 from app.config import Settings, get_settings, redact_secret
-from app.metrics import CONTENT_TYPE_LATEST, MetricsMiddleware, record_cache_request, render_metrics
+from app.metrics import (
+    CONTENT_TYPE_LATEST,
+    MetricsMiddleware,
+    record_cache_request,
+    render_metrics,
+    start_event_loop_lag_monitor,
+    stop_event_loop_lag_monitor,
+)
 from app.models import (
     CompactWeatherResponse,
     EnsembleBlock,
@@ -341,6 +348,9 @@ def create_app(
                 else:
                     await run_in_threadpool(prerender_latest_radar, prerenderer, radar)
 
+        # Each uvicorn worker measures the lag of its own event loop (`meteo_api_asyncio_event_loop_lag_*`).
+        lag_task = start_event_loop_lag_monitor()
+        app_instance.state.event_loop_lag_task = lag_task
         try:
             yield
         finally:
@@ -357,6 +367,7 @@ def create_app(
                 radar_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await radar_task
+            await stop_event_loop_lag_monitor(lag_task)
             prerenderer.close()
             await cache.aclose()
             if own_client:
