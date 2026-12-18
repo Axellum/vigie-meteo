@@ -49,7 +49,7 @@ répond en quelques millisecondes. `METEO_PROXY_FORECAST_TTL_SECONDS` vaut donc 
 publique d'Open-Meteo). Les appels simultanés identiques restent regroupés en un seul appel amont. Le disjoncteur reste celui des deux processus (table `circuit_state`) : lu à
 chaque appel, inscrit à chaque échec, remis à zéro dès qu'un succès suit un échec, et sinon réécrit au plus une fois par minute et par processus (de quoi garder un
 `last_success_at` récent pour `/v1/health`), pas à chaque réponse. Pour retrouver l'ancien comportement (cache de 90 s et réponse périmée servie en panne) : `METEO_PROXY_FORECAST_TTL_SECONDS=90`
-dans `deploy/oracle/.env`, puis `docker compose up -d`. `/v1/weather`, `/v1/marine`, la pluie, DPClim, les forêts et la météo de Météo-France gardent leur cache.
+dans le `.env` de la racine du dépôt, celui que le Compose charge par `env_file: ../../.env` (le `deploy/oracle/.env` ne sert qu'à l'interpolation du Compose et n'arrive pas dans le conteneur), puis `docker compose up -d --no-deps meteo-api`. `/v1/weather`, `/v1/marine`, la pluie, DPClim, les forêts et la météo de Météo-France gardent leur cache.
 
 **Réponses prêtes** : `/v1/weather` et `/v1/compact` gardent les octets de leur réponse (table `ready_responses` de la même base, partagée
 par les deux processus) le temps de leur `Cache-Control` (180 s) et jamais au-delà de l'heure ronde suivante : la requête suivante sur
