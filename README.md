@@ -273,8 +273,11 @@ qu'ARPEGE Europe) et AROME 2,5 km au quart d'heure (Vigie et la passerelle n'y d
 
 **Pourquoi.** AROME HD au quart d'heure (`meteofrance_arome_france_hd_15min`) a un run par heure. Ce run change la pluie
 au quart d'heure et les premières heures de `meteofrance_seamless`. À 60 minutes, il arrivait jusqu'à une heure après sa
-mise en ligne : le run de 11 h du 18/12/2026 était sur le bucket à +32,7 min et sur Oracle à +57,4 min.
-@@AVANT_15H@@
+mise en ligne : le run de 11 h du 18/12/2026 était sur le bucket à +32,7 min et sur Oracle à +57,4 min. Écart entre la
+mise en ligne (`last_run_modification_time` de `meta.json`) et l'arrivée sur Oracle (`last_run_availability_time`) le
+même jour : 24,7 min pour le run de 11 h, 28,6 min pour celui de 14 h, 23,2 min pour celui de 15 h (en ligne à
+15 h 36 min 42 s UTC, sur Oracle à 15 h 59 min 55 s). Ce retard va de 0 à 60 min selon l'heure du tour, qui recule à
+chaque tour de la durée de ce tour (28 s de médiane).
 
 **Ce que fait un tour** (Open-Meteo 1.8.0, `Sources/App/Commands/SyncCommand.swift`) :
 
@@ -289,29 +292,33 @@ mise en ligne : le run de 11 h du 18/12/2026 était sur le bucket à +32,7 min e
 - Un tour sans run neuf ne télécharge donc **aucun fichier** : `--past-days 2` ne retélécharge pas deux jours à chaque tour.
 
 **Mesures du 18/12/2026.** Les listings sont refaits depuis Oracle avec les mêmes requêtes que `sync`. Les runs viennent
-du journal du conteneur sur 48 h.
+du journal du conteneur sur 48 h (Open-Meteo y écrit « MB » et « GB » pour des Mio et des Gio : convertis ici en Mo et Go).
 
 | Modèle | Requêtes de liste par tour | Listé par tour | Runs en 48 h | Téléchargé par run |
 |---|---:|---:|---:|---:|
-| AROME HD | 13 | 0,87 Mo | 16 | 1,32 Go |
-| AROME HD 15 min | 21 | 4,43 Mo | 46 | 0,39 Go |
-| AROME 2,5 km | 16 | 1,15 Mo | 16 | 0,34 Go |
-| ARPEGE Europe | 16 | 0,78 Mo | 8 | 0,44 Go |
-| Vagues (MFWAM) | 14 | 0,40 Mo | 4 | 5,9 Go |
-| Courants | 4 | 0,08 Mo | 2 | 1,58 Go |
-| SST | 3 | 0,04 Mo | 2 | 0,17 Go |
-| **Total** | **87** | **7,7 Mo** | | **74,9 Go en 48 h** |
+| AROME HD | 13 | 0,87 Mo | 16 | 1,42 Go |
+| AROME HD 15 min | 21 | 4,43 Mo | 46 | 0,41 Go |
+| AROME 2,5 km | 16 | 1,15 Mo | 16 | 0,35 Go |
+| ARPEGE Europe | 16 | 0,78 Mo | 8 | 0,46 Go |
+| Vagues (MFWAM) | 14 | 0,40 Mo | 4 | 6,3 Go |
+| Courants | 4 | 0,08 Mo | 2 | 1,69 Go |
+| SST | 3 | 0,04 Mo | 2 | 0,18 Go |
+| **Total** | **87** | **7,7 Mo** | | **79,7 Go en 48 h** |
 
 - Un tour sans run neuf dure 1,0 s pour la SST et 7,2 s pour ARPEGE, les vagues et les courants (médianes sur 48 h).
   Un tour avec un run dure 28 s (médiane).
-- Le tour à vide de la SST (15 h 38) a reçu 46 Ko et pris 13 ms de CPU, sans rien écrire sur le disque.
-@@TOURS_16H@@
+- Compteurs du conteneur (cgroup et interface réseau, toutes les 5 s) :
+  - tour à vide de la SST (15 h 38 UTC) : 46 Ko reçus pour 35 Ko de listing, 13 ms de CPU, rien d'écrit sur le disque ;
+  - tour d'AROME de 16 h 00 (run de 15 h d'AROME HD 15 min, 311 Mio) : 22 s, 335 Mo reçus, 2,05 s de CPU (12 % d'un
+    cœur au plus sur 5 s), 326 Mo écrits, 1,37 Go de mémoire dont presque tout en cache de fichiers.
 - Sur 48 h (VictoriaMetrics), le conteneur prend 0,2 % d'un cœur en moyenne et 15 % au plus sur une minute, sans être
   bridé. Sa mémoire propre est de 59 Mo (101 Mo au plus) : le reste de sa limite de 1,5 Go est du cache de fichiers. Aucun OOM.
+  Il a reçu 295 Go en 7,5 jours (≈ 39 Go par jour), autant que les runs du journal.
 
-**Coût du passage de 60 à 10 minutes.** Les runs téléchargés ne changent pas (≈ 37 Go par jour). Les listings passent
-de 87 à 522 requêtes par heure, et de 0,19 à 1,1 Go par jour (3 % du trafic). Chaque boucle fait six tours par heure
-au lieu d'un ; un tour à vide dure de 1 à 7 s.
+**Coût du passage de 60 à 10 minutes.** Les runs téléchargés ne changent pas (≈ 40 Go par jour). Les listings passent
+de 87 à 522 requêtes par heure, et de 0,19 à 1,1 Go par jour (≈ 1,4 Go sur le réseau, en-têtes compris, au rapport
+mesuré sur le tour de la SST), soit 3 à 4 % du trafic. Chaque boucle fait six tours par heure au lieu d'un ; un tour à
+vide dure de 1 à 7 s.
 
 **Un conteneur, pas deux.** Isoler AROME HD et son quart d'heure dans un conteneur à 10 min, en laissant le reste à
 60 min, économiserait 265 requêtes et 12 Mo de listings par heure (0,3 Go par jour). Mais ce conteneur de plus, avec sa

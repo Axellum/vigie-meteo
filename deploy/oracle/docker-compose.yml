@@ -37,7 +37,7 @@ services:
     # une heure après sa mise en ligne sur le bucket (run de 11 h le 18/12 : sur S3 à +32,7 min, ici à +57,4 min). Un tour
     # sans run neuf ne télécharge aucun fichier : il liste le bucket (87 requêtes et 7,7 Mo pour les 7 modèles, mesuré le
     # 18/12/2026) et compare taille et date aux fichiers locaux. --past-days 2 choisit seulement les morceaux comparés :
-    # un morceau qui n'a pas changé n'est jamais retéléchargé. À 10 min : ≈ 1,1 Go de listings par jour, pour ≈ 37 Go de
+    # un morceau qui n'a pas changé n'est jamais retéléchargé. À 10 min : ≈ 1,1 Go de listings par jour, pour ≈ 40 Go de
     # runs. Un seul conteneur pour les 7 modèles : ARPEGE, AROME 2,5 km et la mer arrivent aussi plus tôt, pour 0,3 Go de
     # listings par jour de plus qu'un second conteneur réservé à AROME HD, qui aurait porté la somme des limites mémoire
     # de la pile à 22,5 Go (plafond : 22 Go). Détail : « Cadence de la synchro France » dans le README.
