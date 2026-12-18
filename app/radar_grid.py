@@ -228,6 +228,44 @@ def _text(value: object) -> str:
     return value.decode() if isinstance(value, bytes) else str(value)
 
 
+# Écart toléré entre la projection d'un fichier et celle attendue, par paramètre numérique. Le 14/12/2026 Météo-France a écrit
+# les fausses origines en simple précision (`+x_0` de 0,01 m, `+y_0` de 0,16 m ; jusqu'à 0,83 m pour la Nouvelle-Calédonie) pour un
+# pixel de 500 m : la comparaison du texte exact a alors refusé tous les fichiers pendant presque quatre jours. Les fausses
+# origines se comparent donc à 2 m près, les angles à 0,001 degré.
+PROJ_TOLERANCE_M = 2.0
+PROJ_TOLERANCE_DEG = 0.001
+_PROJ_METRIC = ("x_0", "y_0")
+
+
+def _proj_parameters(text: str) -> dict[str, str]:
+    """Les paramètres `+clé=valeur` d'une définition PROJ (un `+clé` seul vaut une chaîne vide)."""
+    out: dict[str, str] = {}
+    for token in text.split():
+        if token.startswith("+"):
+            key, _, value = token[1:].partition("=")
+            out[key] = value
+    return out
+
+
+def projection_matches(proj: str, expected: tuple[str, ...]) -> bool:
+    """La définition PROJ `proj` du fichier a-t-elle tous les paramètres `expected` : le texte pour un nom, les nombres à une
+    tolérance près (`PROJ_TOLERANCE_M` pour les fausses origines, `PROJ_TOLERANCE_DEG` pour les angles)."""
+    found = _proj_parameters(proj)
+    for token in expected:
+        (key, value), = _proj_parameters(token).items()
+        if key not in found:
+            return False
+        try:
+            wanted, got = float(value), float(found[key])
+        except ValueError:
+            if found[key] != value:
+                return False
+            continue
+        if abs(wanted - got) > (PROJ_TOLERANCE_M if key in _PROJ_METRIC else PROJ_TOLERANCE_DEG):
+            return False
+    return True
+
+
 def decode_hdf5(content: bytes, area: RadarArea = METROPOLE) -> RadarFrame:
     """L'image d'un fichier mosaïque `LAME_D_EAU` à 500 m de cette zone. `ValueError` si le fichier n'est pas celui qu'on sait lire."""
     end, data = read_hdf5(content, area)
@@ -248,7 +286,7 @@ def read_hdf5(content: bytes, area: RadarArea = METROPOLE) -> tuple[datetime, np
             try:
                 where = f["where"].attrs
                 proj = _text(where["projdef"])
-                if any(token not in proj for token in area.expected_proj):
+                if not projection_matches(proj, area.expected_proj):
                     raise ValueError(f"projection inattendue : {proj[:120]}")
                 if int(where["xsize"]) != area.cols or int(where["ysize"]) != area.rows or float(where["xscale"]) != PIXEL_M:
                     raise ValueError("grille inattendue (taille ou pas)")
