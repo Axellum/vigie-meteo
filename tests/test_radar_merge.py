@@ -1,0 +1,293 @@
+"""Mosaïque d'Europe fusionnée : la lame d'eau de Météo-France là où elle voit, OPERA ailleurs (voir `app/radar_merge.py`)."""
+
+from __future__ import annotations
+
+import math
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from app.collectors.radar import RadarStore
+from app.config import Settings
+from app.main import create_app
+from app.radar_grid import METROPOLE, NODATA, TILE, RadarFrame, project, tile_png
+from app.radar_merge import (
+    COVERAGE_FILE,
+    OPERA_SHIFT,
+    FranceCoverage,
+    MergedEurope,
+    load_covered,
+    merged_classes,
+    merged_tile_png,
+    save_covered,
+    shift_opera,
+)
+from app.radar_world import EUROPE, project_opera
+from tests.radar_h5 import make_h5
+from tests.test_radar import EPOCH, doc, make_collector, read_png
+
+END = datetime.fromtimestamp(EPOCH, tz=UTC)
+PARIS = (48.8566, 2.3522)
+ROME = (41.9, 12.5)
+ZOOM = 8
+
+
+def europe_frame(*spots: tuple[tuple[float, float], int], half: int = 12, end: datetime = END) -> RadarFrame:
+    """Une image d'OPERA sèche, avec de la pluie (classe donnée) autour de chaque point."""
+    classes = np.zeros((EUROPE.rows, EUROPE.cols), dtype=np.uint8)
+    for (lat, lon), cls in spots:
+        x, y = project_opera(lat, lon)
+        col, row = int(x // EUROPE.pixel_m), int((EUROPE.top_m - y) // EUROPE.pixel_m)
+        classes[row - half : row + half + 1, col - half : col + half + 1] = cls
+    return RadarFrame(end=end, classes=classes, area=EUROPE)
+
+
+def france_frame(*spots: tuple[tuple[float, float], int], half: int = 24, end: datetime = END) -> RadarFrame:
+    classes = np.zeros((METROPOLE.rows, METROPOLE.cols), dtype=np.uint8)
+    for (lat, lon), cls in spots:
+        x, y = project(lat, lon)
+        col, row = int(x // METROPOLE.pixel_m), int((METROPOLE.top_m - y) // METROPOLE.pixel_m)
+        classes[row - half : row + half + 1, col - half : col + half + 1] = cls
+    return RadarFrame(end=end, classes=classes, area=METROPOLE)
+
+
+def western_coverage() -> np.ndarray:
+    """Un masque de couverture à 500 m : mesuré sur toute la moitié ouest de la grille de la métropole, rien à l'est."""
+    mask = np.zeros((METROPOLE.rows, METROPOLE.cols), dtype=bool)
+    mask[:, : METROPOLE.cols // 2] = True
+    return mask
+
+
+def tile_of(lat: float, lon: float, z: int = ZOOM) -> tuple[int, int, int, int]:
+    n = 2**z
+    fx = (lon + 180.0) / 360.0 * n
+    fy = (1.0 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2.0 * n
+    return int(fx), int(fy), int((fx % 1) * TILE), int((fy % 1) * TILE)
+
+
+def class_at(image: np.ndarray, px: int, py: int) -> int:
+    return int(image[py, px])
+
+
+# ------------------------------------------------------------------------------------------------ recalage
+
+
+def test_opera_is_lowered_by_one_class_and_the_lightest_one_goes_dry() -> None:
+    classes = np.array([0, 1, 2, 5, 9], dtype=np.uint8)
+    assert OPERA_SHIFT == 1
+    assert shift_opera(classes).tolist() == [0, 0, 1, 4, 8]
+
+
+# ------------------------------------------------------------------------------------------------ couverture
+
+
+def test_coverage_weight_is_full_inside_nil_outside_and_never_jumps() -> None:
+    coverage = FranceCoverage.from_mask(western_coverage())
+    middle = coverage.weight.shape[0] // 2
+    row = coverage.weight[middle].astype(float) / 255.0
+    covered = coverage.covered[middle]
+    assert row[300] == 1.0 and row[-300] == 0.0 and covered[300] and not covered[-300]
+    # une descente régulière de 1 à 0 : aucune marche de plus de 20 % d'un kilomètre au suivant
+    assert (np.diff(row[300:]) <= 1e-9).all() and np.abs(np.diff(row)).max() < 0.2
+    # la lame d'eau ne compte plus pleinement à moins de ~25 km du bord de ce qu'elle mesure (elle y sous-estime la pluie)
+    assert np.flatnonzero(covered)[-1] - np.flatnonzero(row == 1.0)[-1] >= 25
+
+
+def test_coverage_is_given_with_the_mask_of_the_file_only_when_every_pixel_is_measured() -> None:
+    mask = np.ones((METROPOLE.rows, METROPOLE.cols), dtype=bool)
+    mask[1000:1002, 1000:1002] = False  # un trou de 1 km
+    coverage = FranceCoverage.from_mask(mask)
+    assert not coverage.covered[500, 500] and coverage.covered[200, 200]
+
+
+def test_coverage_file_round_trip_and_refusal(tmp_path: Path) -> None:
+    mask = np.random.default_rng(1).random((METROPOLE.rows, METROPOLE.cols)) > 0.4
+    path = tmp_path / "radar" / COVERAGE_FILE
+    save_covered(path, mask)
+    assert np.array_equal(load_covered(path), mask)
+    assert not list(path.parent.glob("*.tmp"))
+    save_covered(path, mask[:10, :10])
+    with pytest.raises(ValueError):
+        load_covered(path)
+
+
+# ------------------------------------------------------------------------------------------------ tuiles
+
+
+def merged_pixels(europe: RadarFrame, france: RadarFrame | None, coverage: FranceCoverage | None, lat: float, lon: float) -> int:
+    x, y, px, py = tile_of(lat, lon)
+    image, _ = merged_classes(europe, france, coverage, ZOOM, x, y)
+    return class_at(image, px, py)
+
+
+def test_the_merged_tile_takes_france_where_it_measures_and_opera_lowered_elsewhere() -> None:
+    europe = europe_frame((PARIS, 6), (ROME, 6))
+    france = france_frame((PARIS, 3))
+    coverage = FranceCoverage.from_mask(western_coverage())
+    assert merged_pixels(europe, france, coverage, *PARIS) == 3  # la lame d'eau, pas les 6 d'OPERA
+    assert merged_pixels(europe, france, coverage, *ROME) == 5  # OPERA, une classe plus bas : 6 - 1
+
+
+def test_without_a_known_coverage_the_tile_is_opera_as_before() -> None:
+    europe = europe_frame((PARIS, 6))
+    x, y, _, _ = tile_of(*PARIS)
+    assert merged_tile_png(europe, france_frame((PARIS, 3)), None, ZOOM, x, y) == tile_png(europe, ZOOM, x, y)
+
+
+def test_without_a_france_image_of_that_date_opera_is_lowered_everywhere() -> None:
+    europe = europe_frame((PARIS, 6))
+    coverage = FranceCoverage.from_mask(western_coverage())
+    assert merged_pixels(europe, None, coverage, *PARIS) == 5
+
+
+def test_a_tile_without_rain_or_off_the_grids_is_transparent() -> None:
+    europe = europe_frame((PARIS, 6))
+    coverage = FranceCoverage.from_mask(western_coverage())
+    x, y, _, _ = tile_of(0.0, -150.0)
+    assert merged_tile_png(europe, france_frame(), coverage, ZOOM, x, y) == tile_png(europe, ZOOM, x, y)
+    x, y, px, py = tile_of(*ROME)
+    assert read_png(merged_tile_png(europe_frame((ROME, 6)), None, coverage, ZOOM, x, y))[py, px] == 5
+
+
+def test_the_merged_tile_has_no_seam_where_the_two_radars_meet() -> None:
+    """Ciel partout couvert (OPERA 5, lame d'eau 5) : de part et d'autre du bord de la lame d'eau, la classe ne passe que de 4 à 5
+    par une transition, jamais d'un trait net de plusieurs classes."""
+    europe = RadarFrame(end=END, classes=np.full((EUROPE.rows, EUROPE.cols), 5, dtype=np.uint8), area=EUROPE)
+    france = RadarFrame(end=END, classes=np.full((METROPOLE.rows, METROPOLE.cols), 5, dtype=np.uint8), area=METROPOLE)
+    coverage = FranceCoverage.from_mask(western_coverage())
+    lat = 46.0
+    lons = np.linspace(-4.0, 8.0, 241)
+    cols = np.array([project(lat, lon)[0] // METROPOLE.pixel_m for lon in lons])
+    edge_lon = float(np.interp(METROPOLE.cols // 2, cols, lons))  # le bord est du masque de l'essai
+    for z in (6, 7):
+        x, y, _, _ = tile_of(lat, edge_lon, z)
+        _, _, _, py = tile_of(lat, edge_lon, z)
+        row = [merged_classes(europe, france, coverage, z, x + dx, y)[0][py] for dx in range(-2, 3)]
+        line = np.concatenate(row).astype(int)
+        assert set(np.unique(line)) == {4, 5}  # OPERA abaissé à l'est, la lame d'eau à l'ouest, et rien d'autre entre les deux
+        assert np.abs(np.diff(line)).max() <= 1
+
+
+# ------------------------------------------------------------------------------------------------ la vue servie
+
+
+def stores(tmp_path: Path) -> tuple[SimpleNamespace, SimpleNamespace]:
+    europe = SimpleNamespace(
+        store=RadarStore(tmp_path / "europe", 3600, area=EUROPE),
+        area=EUROPE,
+        source_model="eumetnet-opera-dbzh",
+        attribution="Source : EUMETNET OPERA (CC BY 4.0)",
+        interval_s=300,
+    )
+    france = SimpleNamespace(store=RadarStore(tmp_path / "france", 3600), attribution="Source : Météo-France")
+    return europe, france
+
+
+def test_an_europe_image_is_given_once_its_france_image_is_there(tmp_path: Path) -> None:
+    europe, france = stores(tmp_path)
+    clock = {"now": float(EPOCH + 240)}
+    merged = MergedEurope(europe, france, now=lambda: clock["now"])
+    europe.store.save(europe_frame())
+    assert merged.epochs() == []  # la lame d'eau de cette date n'est pas encore là : l'adresse d'une tuile ne change plus
+    france.store.save(france_frame(end=datetime.fromtimestamp(EPOCH + 2, tz=UTC)))  # 2 s d'écart : la même image
+    assert merged.epochs() == [EPOCH]
+    assert merged.source_model == "eumetnet-opera-dbzh" and "OPERA" in merged.attribution and "Météo-France" in merged.attribution
+    assert merged.area is EUROPE and merged.interval_s == 300 and merged.store is merged
+
+
+def test_without_a_france_image_for_ten_minutes_opera_goes_out_alone(tmp_path: Path) -> None:
+    europe, france = stores(tmp_path)
+    clock = {"now": float(EPOCH + 240)}
+    merged = MergedEurope(europe, france, now=lambda: clock["now"])
+    europe.store.save(europe_frame())
+    france.store.save(france_frame(end=datetime.fromtimestamp(EPOCH - 600, tz=UTC)))  # la lame d'eau d'avant, 10 min plus tôt
+    assert merged.epochs() == []
+    clock["now"] = EPOCH + 700
+    assert merged.epochs() == [EPOCH]
+
+
+def test_the_cache_key_follows_the_images_it_is_made_of(tmp_path: Path) -> None:
+    europe, france = stores(tmp_path)
+    merged = MergedEurope(europe, france, now=lambda: float(EPOCH + 240))
+    europe.store.save(europe_frame())
+    assert merged.stamp(EPOCH + 300) is None  # OPERA n'a pas cette image
+    alone = merged.stamp(EPOCH)
+    assert alone is not None
+    france.store.save(france_frame())
+    with_france = merged.stamp(EPOCH)
+    assert with_france != alone  # la lame d'eau de la date est arrivée
+    path = tmp_path / "france" / COVERAGE_FILE
+    save_covered(path, western_coverage())
+    with_coverage = merged.stamp(EPOCH)
+    assert with_coverage not in (alone, with_france)  # la couverture apparaît : les tuiles sont à refaire
+    save_covered(path, western_coverage())
+    assert merged.stamp(EPOCH) == with_coverage  # une nouvelle couverture, la même : pas toutes les tuiles gardées à refaire
+
+
+def test_the_served_tile_is_the_merged_one(tmp_path: Path) -> None:
+    europe, france = stores(tmp_path)
+    merged = MergedEurope(europe, france, now=lambda: float(EPOCH + 240))
+    europe.store.save(europe_frame((PARIS, 6), (ROME, 6)))
+    france.store.save(france_frame((PARIS, 3)))
+    assert merged.tile(EPOCH + 300, 8, 0, 0) is None
+    x, y, px, py = tile_of(*PARIS)
+    assert read_png(merged.tile(EPOCH, ZOOM, x, y) or b"")[py, px] == 6  # pas encore de couverture : OPERA brut
+    save_covered(tmp_path / "france" / COVERAGE_FILE, western_coverage())
+    assert read_png(merged.tile(EPOCH, ZOOM, x, y) or b"")[py, px] == 3
+    x, y, px, py = tile_of(*ROME)
+    assert read_png(merged.tile(EPOCH, ZOOM, x, y) or b"")[py, px] == 5
+
+
+# ------------------------------------------------------------------------------------------------ le collecteur et les routes
+
+
+async def test_the_france_collector_writes_where_the_mosaic_measures(tmp_path: Path) -> None:
+    data = np.zeros((METROPOLE.rows, METROPOLE.cols), dtype=np.uint16)
+    data[:, 2000:] = NODATA
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/produit"):
+            return httpx.Response(200, content=make_h5(data))
+        return httpx.Response(200, json=doc("2026-11-18T08:25:00Z"))
+
+    collector = make_collector(tmp_path, handler)
+    assert await collector.refresh(now=EPOCH + 150) is True
+    assert np.array_equal(load_covered(tmp_path / "radar" / COVERAGE_FILE), data != NODATA)
+
+
+def api_client(tmp_path: Path, **extra: str) -> TestClient:
+    cfg = Settings(METEO_DB_PATH=str(tmp_path / "api.db"), METEOFRANCE_API_KEY="secret-mf-token-123", **extra)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(500)))
+    return TestClient(create_app(settings=cfg, http_client=client))
+
+
+def test_the_europe_routes_serve_the_merged_mosaic(tmp_path: Path) -> None:
+    with api_client(tmp_path) as client:
+        radars = client.app.state.radars
+        assert isinstance(client.app.state.radar_views["europe"], MergedEurope)
+        radars["europe"].store.save(europe_frame((PARIS, 6)))
+        radars["france"].store.save(france_frame((PARIS, 3)))
+        save_covered(Path(radars["france"].store.directory) / COVERAGE_FILE, western_coverage())
+        body = client.get("/v1/radar/europe/frames").json()
+        assert body["area"] == "europe" and [f["epoch"] for f in body["frames"]] == [EPOCH]
+        assert body["source_model"] == "eumetnet-opera-dbzh" and "Météo-France" in body["attribution"]
+        x, y, px, py = tile_of(*PARIS)
+        r = client.get(f"/v1/radar/europe/tiles/{EPOCH}/{ZOOM}/{x}/{y}.png")
+        assert r.status_code == 200 and "immutable" in r.headers["cache-control"]
+        assert read_png(r.content)[py, px] == 3
+        # les routes de la métropole sont celles d'avant
+        assert [f["epoch"] for f in client.get("/v1/radar/france/frames").json()["frames"]] == [EPOCH]
+        # la santé de l'Europe reste celle d'OPERA
+        assert client.get("/v1/health").json()["sources"]["opera-radar-europe"]["status"] in {"fresh", "stale"}
+
+
+def test_europe_is_opera_alone_when_the_metropole_is_not_read(tmp_path: Path) -> None:
+    with api_client(tmp_path, METEO_RADAR_AREAS="antilles") as client:
+        assert not isinstance(client.app.state.radar_views["europe"], MergedEurope)
+        client.app.state.radars["europe"].store.save(europe_frame((PARIS, 6)))
+        assert [f["epoch"] for f in client.get("/v1/radar/europe/frames").json()["frames"]] == [EPOCH]

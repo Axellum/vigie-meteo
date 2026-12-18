@@ -90,7 +90,8 @@ from app.models import (
 )
 from app.piaf_grid import grid_bounds, piaf_tile_png
 from app.quota import SharedQuota
-from app.radar_grid import AREAS, MAX_ZOOM, METROPOLE, MIN_ZOOM, RadarFrame, legend, tile_png
+from app.radar_grid import AREAS, MAX_ZOOM, METROPOLE, MIN_ZOOM, TRANSPARENT_TILE, RadarFrame, legend, tile_png
+from app.radar_merge import MAX_EPOCH_GAP_S, MergedEurope
 from app.radar_nowcast import ATTRIBUTION as NOWCAST_ATTRIBUTION
 from app.radar_nowcast import ISLANDS as NOWCAST_ISLANDS
 from app.radar_nowcast import MIN_MM_H as NOWCAST_MIN_MM_H
@@ -190,6 +191,30 @@ def prerender_latest_radar(prerenderer: Prerenderer, radar: RadarCollector) -> N
         prerender_radar(prerenderer, radar, frame, stamp)
 
 
+def prerender_merged(prerenderer: Prerenderer, merged: MergedEurope, epoch: int) -> None:
+    """Pré-rendu des tuiles fusionnées d'une image d'Europe, dès qu'elle est servie (OPERA et la lame d'eau de sa date sont là)."""
+    stamp = merged.stamp(epoch)
+    if stamp is None or epoch not in merged.epochs():
+        return
+    prerenderer.radar_frame(
+        merged.area.slug,
+        epoch,
+        stamp,
+        lambda z, x, y: merged.tile(epoch, z, x, y) or TRANSPARENT_TILE,
+        merged.area.bounds,
+        keep=lambda kept, written: merged.stamp(kept) == written,
+    )
+
+
+def prerender_france_frame(prerenderer: Prerenderer, radar: RadarCollector, merged: MergedEurope | None, frame: RadarFrame, stamp: int) -> None:
+    """Une nouvelle image de la métropole : ses tuiles, et celles de l'image d'Europe de la même date (si OPERA l'a déjà)."""
+    prerender_radar(prerenderer, radar, frame, stamp)
+    if merged is not None:
+        for epoch in merged.europe.store.epochs():
+            if abs(epoch - frame.epoch) <= MAX_EPOCH_GAP_S:
+                prerender_merged(prerenderer, merged, epoch)
+
+
 def create_app(
     settings: Settings | None = None,
     http_client: httpx.AsyncClient | None = None,
@@ -251,6 +276,17 @@ def create_app(
             store = RadarStore(radar_dir / slug, keep_seconds=cfg.radar_world_keep_minutes * 60, area=area)
             radars[slug] = WORLD_COLLECTORS[slug](client, store, cfg, area)
         app_instance.state.radars = radars
+        # La zone `europe` servie est la fusion d'OPERA et de la lame d'eau (`app/radar_merge.py`), pas OPERA seul : seulement si la
+        # métropole est lue elle aussi (sinon il n'y aurait rien à fusionner et les images attendraient une lame d'eau qui ne vient pas).
+        merged: MergedEurope | None = None
+        europe = radars.get("europe")
+        france = radars[METROPOLE.slug]
+        if europe is not None and METROPOLE.slug in wanted and france.enabled():
+            merged = MergedEurope(europe, france)
+        views: dict[str, Any] = dict(radars)
+        if merged is not None:
+            views["europe"] = merged
+        app_instance.state.radar_views = views
         app_instance.state.radar = radars[METROPOLE.slug]
         radar_tasks = [
             asyncio.create_task(radar.run_forever())
@@ -290,10 +326,20 @@ def create_app(
             await run_in_threadpool(tiles.drop_other_styles)
             now_collector.on_new_run = partial(prerender_piaf, prerenderer)
             for radar in radars.values():
-                radar.on_new_frame = partial(prerender_radar, prerenderer, radar)
+                if radar is europe and merged is not None:
+                    radar.on_new_frame = lambda frame, _stamp, view=merged: prerender_merged(prerenderer, view, frame.epoch)
+                elif radar is france:
+                    radar.on_new_frame = partial(prerender_france_frame, prerenderer, radar, merged)
+                else:
+                    radar.on_new_frame = partial(prerender_radar, prerenderer, radar)
             # Après un redémarrage : la dernière image de chaque zone, si ses tuiles ne sont pas déjà toutes sur disque.
             for radar in radars.values():
-                await run_in_threadpool(prerender_latest_radar, prerenderer, radar)
+                if radar is europe and merged is not None:
+                    latest = await run_in_threadpool(merged.epochs)
+                    if latest:
+                        await run_in_threadpool(prerender_merged, prerenderer, merged, latest[-1])
+                else:
+                    await run_in_threadpool(prerender_latest_radar, prerenderer, radar)
 
         try:
             yield
@@ -928,10 +974,11 @@ def create_app(
         response.headers["Cache-Control"] = "public, max-age=600"
         return ProbabilitiesResponse(arome=blocks["pearome"], arpege=blocks["pearp"])
 
-    def radar_of(request: Request, slug: str) -> RadarCollector:
-        radar = request.app.state.radars.get(slug)
+    def radar_of(request: Request, slug: str) -> Any:
+        """Ce que sert une zone : son collecteur, ou la fusion d'OPERA et de la lame d'eau pour `europe`."""
+        radar = request.app.state.radar_views.get(slug)
         if radar is None:
-            raise HTTPException(status_code=404, detail="Zone radar inconnue : " + ", ".join(request.app.state.radars) + ".")
+            raise HTTPException(status_code=404, detail="Zone radar inconnue : " + ", ".join(request.app.state.radar_views) + ".")
         return radar
 
     async def frames_of(request: Request, response: Response, slug: str) -> RadarFramesResponse:
@@ -969,6 +1016,8 @@ def create_app(
         tiles: TileStore = request.app.state.tiles
 
         def draw() -> bytes | None:
+            if isinstance(radar, MergedEurope):
+                return radar.tile(epoch, z, x, y)
             frame = radar.store.load(epoch)
             return tile_png(frame, z, x, y) if frame is not None else None
 

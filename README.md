@@ -80,6 +80,12 @@ jusqu'au zoom 7), sans clé, dans `app/radar_world.py` et `app/collectors/radar_
   HDF5 de 2,2 Mo, publié ~4,2 min après sa fin, ~650 Mo par jour) : les dBZ deviennent des classes de pluie par Marshall-Palmer
   (Z = 200 R^1,6, la relation du `RATE` d'OPERA), rien sous 15 dBZ (seuil mesuré contre le `RATE` d'OPERA, voir l'en-tête du module).
   C'est la pluie la plus forte de la colonne : elle dépasse de 0,6 à 1,1 classe la pluie de surface d'OPERA là où les deux pleuvent.
+  **La zone servie est une fusion** (`app/radar_merge.py`, depuis le 18/12/2026) : la lame d'eau de Météo-France là où elle mesure
+  (500 m, son masque de couverture est écrit à chaque image dans `radar/coverage.cov`), OPERA abaissé d'une classe partout ailleurs, et
+  un mélange sur ~10 km au bord, qui commence à ~25 km à l'intérieur de la couverture (la lame d'eau y sous-estime la pluie : mesuré le
+  18/12 sur 4 images, 2 à 8 % de points mouillés contre 12 à 18 % pour OPERA dans cette bande). Une image d'Europe n'est annoncée que
+  quand la lame d'eau de la même date est là (ou après 10 min sans elle), car l'adresse d'une tuile ne change plus. Sans la métropole
+  dans `METEO_RADAR_AREAS`, ou sans clé, c'est OPERA seul. La santé reste `opera-radar-europe`.
 - **`north-america`** : la mosaïque nord-américaine d'**ECCC** (`RADAR_1KM_RRAI` de GeoMet WMS, `METEO_GEOMET_WMS_URL`), radars du
   Canada et des États-Unis, 1 km, toutes les 6 minutes. GeoMet ne sert que des images : une image entière de la grille (Web Mercator
   au zoom 6, 5 477 x 3 394, ~1,7 km au sol à 45° N) est demandée à la date de la dernière, avec le style discret dont chaque couleur
