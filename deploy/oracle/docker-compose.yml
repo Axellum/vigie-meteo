@@ -1,6 +1,6 @@
 # Stack Docker optimisée pour Oracle Cloud (Ampere A1 : 4 OCPU ARM64, 24 Go RAM depuis le 18/11/2026).
 # Démarre :
-# 1. open-meteo-sync : synchronise uniquement AROME HD, AROME 2,5 km et ARPEGE Europe (France), plus la mer
+# 1. open-meteo-sync : synchronise uniquement AROME HD, AROME 2,5 km et ARPEGE Europe (France), plus la mer, toutes les 10 min
 # 2. open-meteo      : moteur API Open-Meteo local (4 Go de cache RAM)
 # 3. meteo-api       : facade FastAPI unifiée sur le port 8000 (accessible via WireGuard 192.168.27.65:8000)
 # 4. et 5., profil « monde » seulement (COMPOSE_PROFILES=monde) : Open-Meteo pour le monde entier sur un disque à part
@@ -33,11 +33,19 @@ services:
     # disque. Pas copiés, alors que meteofrance_seamless les lit aussi : ARPEGE monde (en France, mêmes variables et même
     # horizon qu'ARPEGE Europe, qui la couvre toute) et AROME 2,5 km au quart d'heure (Vigie et la passerelle ne
     # demandent au quart d'heure que la pluie, qu'AROME HD donne déjà).
+    # --repeat-interval 10 (18/12/2026 ; 60 avant) : AROME HD au quart d'heure a un run par heure, et il arrivait jusqu'à
+    # une heure après sa mise en ligne sur le bucket (run de 11 h le 18/12 : sur S3 à +32,7 min, ici à +57,4 min). Un tour
+    # sans run neuf ne télécharge aucun fichier : il liste le bucket (87 requêtes et 7,7 Mo pour les 7 modèles, mesuré le
+    # 18/12/2026) et compare taille et date aux fichiers locaux. --past-days 2 choisit seulement les morceaux comparés :
+    # un morceau qui n'a pas changé n'est jamais retéléchargé. À 10 min : ≈ 1,1 Go de listings par jour, pour ≈ 40 Go de
+    # runs. Un seul conteneur pour les 7 modèles : ARPEGE, AROME 2,5 km et la mer arrivent aussi plus tôt, pour 0,3 Go de
+    # listings par jour de plus qu'un second conteneur réservé à AROME HD, qui aurait porté la somme des limites mémoire
+    # de la pile à 22,5 Go (plafond : 22 Go). Détail : « Cadence de la synchro France » dans le README.
     # --concurrent 1 pour préserver les cœurs et le disque Oracle
     command: >
       sync meteofrance_arome_france_hd,meteofrance_arome_france_hd_15min,meteofrance_arome_france0025,meteofrance_arpege_europe,meteofrance_wave,meteofrance_currents,meteofrance_sea_surface_temperature
       temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,precipitation_probability,wind_speed_10m,wind_gusts_10m,wind_direction_10m,wind_u_component_10m,wind_v_component_10m,cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,surface_pressure,pressure_msl,uv_index,shortwave_radiation,weather_code,snowfall_water_equivalent,cape,wave_height,wave_direction,wave_period,swell_wave_height,swell_wave_direction,swell_wave_period,secondary_swell_wave_height,secondary_swell_wave_direction,secondary_swell_wave_period,wind_wave_height,wind_wave_direction,wind_wave_period,ocean_u_current,ocean_v_current,sea_surface_temperature
-      --past-days 2 --repeat-interval 60 --concurrent 1
+      --past-days 2 --repeat-interval 10 --concurrent 1
     deploy:
       resources:
         limits:

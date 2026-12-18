@@ -267,6 +267,67 @@ Deux écarts avec le `meteofrance_seamless` de l'API publique d'Open-Meteo, corr
 Pas copiés, alors que `meteofrance_seamless` les lit aussi : ARPEGE monde (en France, mêmes variables et même horizon
 qu'ARPEGE Europe) et AROME 2,5 km au quart d'heure (Vigie et la passerelle n'y demandent que la pluie, qu'AROME HD donne).
 
+### Cadence de la synchro France (18/12/2026)
+
+`open-meteo-sync` relève le bucket toutes les 10 minutes (`--repeat-interval 10`), au lieu de 60.
+
+**Pourquoi.** AROME HD au quart d'heure (`meteofrance_arome_france_hd_15min`) a un run par heure. Ce run change la pluie
+au quart d'heure et les premières heures de `meteofrance_seamless`. À 60 minutes, il arrivait jusqu'à une heure après sa
+mise en ligne : le run de 11 h du 18/12/2026 était sur le bucket à +32,7 min et sur Oracle à +57,4 min. Écart entre la
+mise en ligne (`last_run_modification_time` de `meta.json`) et l'arrivée sur Oracle (`last_run_availability_time`) le
+même jour : 24,7 min pour le run de 11 h, 28,6 min pour celui de 14 h, 23,2 min pour celui de 15 h (en ligne à
+15 h 36 min 42 s UTC, sur Oracle à 15 h 59 min 55 s). Ce retard va de 0 à 60 min selon l'heure du tour, qui recule à
+chaque tour de la durée de ce tour (28 s de médiane).
+
+**Ce que fait un tour** (Open-Meteo 1.8.0, `Sources/App/Commands/SyncCommand.swift`) :
+
+- `sync` répartit les modèles en boucles de 3 (`--concurrent-models`, 2 par défaut : 7 modèles / 2 = 3 par boucle).
+  Ici : AROME HD, son quart d'heure et AROME 2,5 km ; ARPEGE Europe, les vagues et les courants ; la SST. Chaque boucle
+  fait son tour, puis dort `--repeat-interval` minutes : deux tours sont séparés de l'intervalle plus la durée du tour.
+- Pour chaque modèle, `sync` liste les dossiers du modèle sur le bucket, puis chaque variable demandée et `static`
+  (pages de 1 000 fichiers).
+- `--past-days 2` ne retient que les morceaux (`chunk_N.om`) qui couvrent les 2 derniers jours ou la prévision. Un
+  morceau n'est téléchargé que s'il manque, si sa taille diffère ou si celui du bucket est plus récent. `meta.json`
+  n'est comparé qu'à sa date, car la copie locale est réécrite avec `last_run_availability_time`.
+- Un tour sans run neuf ne télécharge donc **aucun fichier** : `--past-days 2` ne retélécharge pas deux jours à chaque tour.
+
+**Mesures du 18/12/2026.** Les listings sont refaits depuis Oracle avec les mêmes requêtes que `sync`. Les runs viennent
+du journal du conteneur sur 48 h (Open-Meteo y écrit « MB » et « GB » pour des Mio et des Gio : convertis ici en Mo et Go).
+
+| Modèle | Requêtes de liste par tour | Listé par tour | Runs en 48 h | Téléchargé par run |
+|---|---:|---:|---:|---:|
+| AROME HD | 13 | 0,87 Mo | 16 | 1,42 Go |
+| AROME HD 15 min | 21 | 4,43 Mo | 46 | 0,41 Go |
+| AROME 2,5 km | 16 | 1,15 Mo | 16 | 0,35 Go |
+| ARPEGE Europe | 16 | 0,78 Mo | 8 | 0,46 Go |
+| Vagues (MFWAM) | 14 | 0,40 Mo | 4 | 6,3 Go |
+| Courants | 4 | 0,08 Mo | 2 | 1,69 Go |
+| SST | 3 | 0,04 Mo | 2 | 0,18 Go |
+| **Total** | **87** | **7,7 Mo** | | **79,7 Go en 48 h** |
+
+- Un tour sans run neuf dure 1,0 s pour la SST et 7,2 s pour ARPEGE, les vagues et les courants (médianes sur 48 h).
+  Un tour avec un run dure 28 s (médiane).
+- Compteurs du conteneur (cgroup et interface réseau, toutes les 5 s) :
+  - tour à vide de la SST (15 h 38 UTC) : 46 Ko reçus pour 35 Ko de listing, 13 ms de CPU, rien d'écrit sur le disque ;
+  - tour d'AROME de 16 h 00 (run de 15 h d'AROME HD 15 min, 311 Mio) : 22 s, 335 Mo reçus, 2,05 s de CPU (12 % d'un
+    cœur au plus sur 5 s), 326 Mo écrits, 1,37 Go de mémoire dont presque tout en cache de fichiers.
+- Sur 48 h (VictoriaMetrics), le conteneur prend 0,2 % d'un cœur en moyenne et 15 % au plus sur une minute, sans être
+  bridé. Sa mémoire propre est de 59 Mo (101 Mo au plus) : le reste de sa limite de 1,5 Go est du cache de fichiers. Aucun OOM.
+  Il a reçu 295 Go en 7,5 jours (≈ 39 Go par jour), autant que les runs du journal.
+
+**Coût du passage de 60 à 10 minutes.** Les runs téléchargés ne changent pas (≈ 40 Go par jour). Les listings passent
+de 87 à 522 requêtes par heure, et de 0,19 à 1,1 Go par jour (≈ 1,4 Go sur le réseau, en-têtes compris, au rapport
+mesuré sur le tour de la SST), soit 3 à 4 % du trafic. Chaque boucle fait six tours par heure au lieu d'un ; un tour à
+vide dure de 1 à 7 s.
+
+**Un conteneur, pas deux.** Isoler AROME HD et son quart d'heure dans un conteneur à 10 min, en laissant le reste à
+60 min, économiserait 265 requêtes et 12 Mo de listings par heure (0,3 Go par jour). Mais ce conteneur de plus, avec sa
+limite de 1,5 Go, porterait la somme des limites mémoire de la pile à 22,5 Go, au-delà du plafond de 22 Go
+(`tests/test_deploy_config.py`). Et ARPEGE, AROME 2,5 km et la mer arriveraient toujours jusqu'à une heure en retard.
+
+**Retour arrière** : remettre `--repeat-interval 60`, puis recréer ce seul conteneur
+(`docker compose up -d --no-deps open-meteo-sync` dans `deploy/oracle`).
+
 ## Open-Meteo pour le monde entier (profil « monde »)
 
 En plus de la France, la pile peut servir Open-Meteo pour le monde entier (prévisions, probabilités, qualité de l'air),

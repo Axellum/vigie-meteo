@@ -250,6 +250,20 @@ def test_compose_memory_limits_stay_within_22_gib_and_syncs_cap_cpus() -> None:
         assert float(services[sync_name]["cpus"]) <= 1.0
 
 
+def test_france_sync_polls_the_bucket_every_10_minutes() -> None:
+    """AROME HD 15 min has one run per hour: a 60-minute poll delayed it by up to an hour (18/12/2026).
+
+    An idle round only lists the bucket; --past-days 2 picks the chunks compared, never re-downloads them.
+    """
+    compose = (ROOT / "deploy" / "oracle" / "docker-compose.yml").read_text(encoding="utf-8")
+    block = compose.split("\n  open-meteo-sync:\n", 1)[1].split("\n  open-meteo:\n", 1)[0]
+    words = " ".join(
+        line for line in block.splitlines() if not line.strip().startswith("#")
+    ).split()
+    assert words[words.index("--repeat-interval") + 1] == "10"
+    assert words[words.index("--past-days") + 1] == "2"
+
+
 def test_requirements_txt_pins_exact_versions() -> None:
     """Production requirements.txt must pin exact versions (==) for reproducible Docker builds."""
     req_path = ROOT / "requirements.txt"
