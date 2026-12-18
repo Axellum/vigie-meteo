@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import os
 import time
 from collections.abc import Iterator
@@ -15,6 +17,9 @@ from prometheus_client.multiprocess import MultiProcessCollector
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 APP_REGISTRY = CollectorRegistry()
+
+# The event loop lag is sampled every half second by each worker (`start_event_loop_lag_monitor`, started by the lifespan).
+EVENT_LOOP_LAG_INTERVAL_S = 0.5
 
 HTTP_REQUESTS_TOTAL = Counter(
     "meteo_api_http_requests_total",
@@ -84,6 +89,23 @@ PRERENDER_TILES_TOTAL = Counter(
 )
 
 
+# `uvicorn --workers 2` runs two event loops: the gauge keeps the worst lag of the latest sample of each worker (`max`, without a `pid`
+# label), the histogram adds up the ticks of both. Same names as `vigie_api_asyncio_event_loop_lag_*` in vigie-api, with this prefix.
+EVENT_LOOP_LAG_SECONDS = Gauge(
+    "meteo_api_asyncio_event_loop_lag_seconds",
+    "Latest measured asyncio event loop scheduling lag in seconds (worst of the workers)",
+    multiprocess_mode="max",
+    registry=APP_REGISTRY,
+)
+
+EVENT_LOOP_LAG_HISTOGRAM_SECONDS = Histogram(
+    "meteo_api_asyncio_event_loop_lag_histogram_seconds",
+    "Distribution of asyncio event loop scheduling lag ticks in seconds (all workers)",
+    buckets=(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.2, 0.5, 1.0),
+    registry=APP_REGISTRY,
+)
+
+
 def record_quota_grant(api: str, bulk: bool) -> None:
     """Increment the granted quota counter for a portal API."""
     MF_QUOTA_GRANTS_TOTAL.labels(api=api or "unknown", bulk="true" if bulk else "false").inc()
@@ -115,6 +137,33 @@ def record_prerender(kind: str, seconds: float, tiles: int, written: int, empty:
     PRERENDER_TILES_TOTAL.labels(kind=kind, status="drawn").inc(drawn)
     PRERENDER_TILES_TOTAL.labels(kind=kind, status="empty").inc(empty_count)
     PRERENDER_TILES_TOTAL.labels(kind=kind, status="skipped").inc(skipped)
+
+
+async def _event_loop_lag_loop(interval: float = EVENT_LOOP_LAG_INTERVAL_S) -> None:
+    """Sleep `interval`, then record how late the loop woke this task up (the time the loop spent on something else)."""
+    try:
+        while True:
+            expected = time.monotonic() + interval
+            await asyncio.sleep(interval)
+            lag = max(0.0, time.monotonic() - expected)
+            EVENT_LOOP_LAG_SECONDS.set(lag)
+            EVENT_LOOP_LAG_HISTOGRAM_SECONDS.observe(lag)
+    except asyncio.CancelledError:
+        return
+
+
+def start_event_loop_lag_monitor(interval: float = EVENT_LOOP_LAG_INTERVAL_S) -> asyncio.Task[None]:
+    """Start the sampler of the running event loop (one per worker process: call it from the lifespan of each)."""
+    return asyncio.create_task(_event_loop_lag_loop(interval), name="event-loop-lag-monitor")
+
+
+async def stop_event_loop_lag_monitor(task: asyncio.Task[None] | None) -> None:
+    """Stop a sampler started by `start_event_loop_lag_monitor` and wait until it has ended."""
+    if task is None:
+        return
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
 
 
 def _sqlite_bytes(db_path: str) -> int:
@@ -252,6 +301,8 @@ __all__ = [
     "APP_REGISTRY",
     "CACHE_REQUESTS_TOTAL",
     "CONTENT_TYPE_LATEST",
+    "EVENT_LOOP_LAG_HISTOGRAM_SECONDS",
+    "EVENT_LOOP_LAG_SECONDS",
     "HTTP_REQUESTS_TOTAL",
     "HTTP_REQUEST_DURATION_SECONDS",
     "MF_429_TOTAL",
@@ -268,4 +319,6 @@ __all__ = [
     "record_quota_grant",
     "record_quota_wait",
     "render_metrics",
+    "start_event_loop_lag_monitor",
+    "stop_event_loop_lag_monitor",
 ]
