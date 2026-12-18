@@ -29,7 +29,8 @@ import httpx
 import numpy as np
 
 from app.config import Settings, redact_secret
-from app.radar_grid import METROPOLE, RadarArea, RadarFrame, classify, read_hdf5
+from app.radar_grid import METROPOLE, NODATA, RadarArea, RadarFrame, classify, read_hdf5
+from app.radar_merge import COVERAGE_FILE, save_covered
 from app.radar_nowcast import NowcastStore
 
 try:  # pragma: no cover - dépend du système
@@ -283,6 +284,9 @@ class RadarCollector:
             end, data = await asyncio.to_thread(read_hdf5, resp.content, self.area)
             classes = await asyncio.to_thread(classify, data)
         frame = RadarFrame(end=end, classes=classes, area=self.area)
+        if self.area is METROPOLE:
+            # Où la lame d'eau a une mesure : la fusion avec OPERA (`app/radar_merge.py`) ne la croit que là, avant d'écrire l'image.
+            await asyncio.to_thread(save_covered, self.store.directory / COVERAGE_FILE, data != NODATA)
         await asyncio.to_thread(self.store.save, frame)
         await asyncio.to_thread(self.store.purge, now)
         stamp = await asyncio.to_thread(self.store.stamp, frame.epoch)

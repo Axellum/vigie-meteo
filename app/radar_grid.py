@@ -343,15 +343,18 @@ def pool_factor(zoom: int, ref_lat: float = 46.5, pixel_m: float = PIXEL_M) -> i
     return 8
 
 
-def tile_png(frame: RadarFrame, z: int, x: int, y: int) -> bytes:
-    """La tuile (z, x, y) de la carte Web Mercator (schéma « slippy map ») : PNG de 256 px, transparent où il ne pleut pas."""
-    if not (0 <= z <= MAX_ZOOM) or not (0 <= x < 2**z) or not (0 <= y < 2**z):
-        raise ValueError("tuile hors de la carte")
+def tile_lonlat(z: int, x: int, y: int) -> tuple[np.ndarray, np.ndarray]:
+    """Les longitudes et latitudes (degrés, WGS84) du centre des 256 x 256 pixels de la tuile (z, x, y), lignes du nord au sud."""
     n = 2**z
     steps = (np.arange(TILE) + 0.5) / TILE
     lon = (x + steps) / n * 360.0 - 180.0
     lat = np.degrees(np.arctan(np.sinh(np.pi * (1.0 - 2.0 * (y + steps) / n))))
     lon_grid, lat_grid = np.meshgrid(lon, lat)
+    return lon_grid, lat_grid
+
+
+def sample_classes(frame: RadarFrame, z: int, lon_grid: np.ndarray, lat_grid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Les classes de l'image aux points donnés (l'image réduite au zoom `z`) et où ces points tombent dans la grille de l'image."""
     area = frame.area
     px, py = area.project(lat_grid, lon_grid)
     factor = pool_factor(z, area.ref_lat, area.pixel_m)
@@ -360,10 +363,18 @@ def tile_png(frame: RadarFrame, z: int, x: int, y: int) -> bytes:
     row = np.floor((area.top_m - py) / cell).astype(np.int64)
     pooled = frame.pooled(factor)
     inside = (col >= 0) & (col < pooled.shape[1]) & (row >= 0) & (row < pooled.shape[0])
-    if not inside.any():
-        return TRANSPARENT_TILE
-    image = np.zeros((TILE, TILE), dtype=np.uint8)
-    image[inside] = pooled[row[inside], col[inside]]
-    if not image.any():
+    image = np.zeros(lon_grid.shape, dtype=np.uint8)
+    if inside.any():
+        image[inside] = pooled[row[inside], col[inside]]
+    return image, inside
+
+
+def tile_png(frame: RadarFrame, z: int, x: int, y: int) -> bytes:
+    """La tuile (z, x, y) de la carte Web Mercator (schéma « slippy map ») : PNG de 256 px, transparent où il ne pleut pas."""
+    if not (0 <= z <= MAX_ZOOM) or not (0 <= x < 2**z) or not (0 <= y < 2**z):
+        raise ValueError("tuile hors de la carte")
+    lon_grid, lat_grid = tile_lonlat(z, x, y)
+    image, inside = sample_classes(frame, z, lon_grid, lat_grid)
+    if not inside.any() or not image.any():
         return TRANSPARENT_TILE
     return encode_png(image)
