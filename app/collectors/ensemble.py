@@ -22,6 +22,17 @@ Un run incomplet n'est jamais servi.
 Chaque carte déjà lue d'un run en cours est gardée sur disque (`partial/<run>/`, un `.npy` de 70 Ko par carte réduite) : un
 redémarrage de la passerelle reprend où il en était au lieu de redemander les 119 (ou 140) cartes. Le 25/11/2026, deux
 redémarrages pendant les refus de PE-AROME (des 429 de leur serveur de données pendant des heures) avaient perdu ce qui était lu.
+
+**Refus de leur serveur de données** (429 `868500`, « Synopsis backend error », qui enveloppe `900804 Message throttled out`) :
+relevé du 17 au 19/12/2026 sur Oracle (compteurs du limiteur toutes les 15 s, heures d'écriture des 634 cartes gardées), il compte
+les requêtes d'ensemble par minute pleine. Une requête partie entre la 11e et la 26e seconde d'une minute passe 60 à 82 fois sur
+100, entre la 41e et la 56e 1 à 10 fois sur 100, et aucune carte n'est arrivée après la 38e seconde ; l'accès qu'annonce le refus
+est toujours la minute suivante. Nos requêtes partaient à toute seconde, puis attendaient 30 s à 5 min (`app/quota.py`) : 76 %
+refusées, ~39 requêtes par heure pour les deux produits, et des runs lus à 81-98 cartes sur 119 abandonnés pour le run suivant.
+Donc, après un premier refus, les requêtes ne partent plus que dans les `MINUTE_OPEN_S` premières secondes d'une minute, une à la
+fois, au rythme réglé ; un refus fait réessayer à la minute ouverte suivante (après l'attente du limiteur) ; et un run lu au moins
+à moitié est fini avant d'en commencer un plus récent, tant qu'il est frais (`*_MAX_AGE_MINUTES`). Si une de ses cartes n'est pas
+publiée alors qu'un run plus récent est dû, elle ne viendra plus : ce run est laissé et le plus récent est lu au même essai.
 """
 
 from __future__ import annotations
@@ -47,6 +58,7 @@ from app.collectors.grib2 import LatLonGrid, decode_latlon_simple
 from app.collectors.radar import _aexclusive
 from app.config import Settings, redact_secret
 from app.ensemble_grid import GridGeometry, ProbabilityRun, crop_to_box, pool_mean, to_percent
+from app.quota import MAX_OUTAGE_COOLDOWN_S, OUTAGE_CODES, refusal_codes, refusal_summary
 
 try:  # pragma: no cover - dépend du système
     import fcntl
@@ -79,10 +91,19 @@ MEMBERS = 35  # 000 (contrôle) à 034
 # Le 400 intermittent du WCS d'ensemble (relevé le 18/11/2026) : la même requête repasse la fois suivante.
 FLAKY_400 = re.compile(r"Lat and long parameters are not allowed", re.IGNORECASE)
 FLAKY_RETRIES = 8
+# Après un refus de leur serveur de données (voir en tête) : les requêtes ne partent que dans les 20 premières secondes d'une minute
+# (les refus commencent vers la 25e), et ce jusqu'à 6 h sans refus.
+MINUTE_OPEN_S = 20.0
+ALIGNED_FOR_S = 6 * 3600
+QUOTA_COOLDOWN_S = 30.0  # `SharedQuota.default_cooldown` : l'attente du limiteur après un refus, doublée à chaque refus de suite
 
 
 class RunIncompleteError(LookupError):
     """Une échéance du run n'est pas encore publiée."""
+
+
+class ProductRefusedError(RuntimeError):
+    """Le serveur de données de Météo-France refuse le produit (429 `868500`) : pas d'autre essai avant la prochaine sonde."""
 
 
 def run_stamp(run: datetime) -> str:
@@ -184,6 +205,17 @@ class ProbabilityStore:
 
     def drop_pieces(self, epoch: int) -> None:
         shutil.rmtree(self._partial_dir(epoch), ignore_errors=True)
+
+    def partial_counts(self) -> dict[int, int]:
+        """Les runs commencés (`partial/<run>/`) et le nombre de cartes déjà gardées de chacun, sans les lire."""
+        base = self.directory / "partial"
+        if not base.is_dir():
+            return {}
+        counts: dict[int, int] = {}
+        for folder in base.iterdir():
+            if folder.is_dir() and folder.name.isdigit():
+                counts[int(folder.name)] = sum(1 for entry in folder.glob("*.npy") if entry.stem != "geometry")
+        return counts
 
     def epochs(self) -> list[int]:
         if not self.directory.is_dir():
@@ -287,19 +319,41 @@ class _EnsembleCollector:
     offset_hours = 0
     name = ""
 
-    def __init__(self, client: httpx.AsyncClient, store: ProbabilityStore, settings: Settings, per_minute: int, delay_minutes: int) -> None:
+    maps_per_run = 0
+
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        store: ProbabilityStore,
+        settings: Settings,
+        per_minute: int,
+        delay_minutes: int,
+        fresh_minutes: int,
+    ) -> None:
         self._client = client
         self.store = store
         self._settings = settings
         self._per_minute = per_minute
         self._delay_minutes = delay_minutes
+        self._fresh_s = 60.0 * fresh_minutes  # au-delà, un run commencé n'est plus fini : on passe au plus récent
         self.last_success_at: float | None = None
         self.last_error: str | None = None
-        self._last_try = 0.0
+        self._retry_at = 0.0  # pas d'essai avant cette heure
         self._pace_lock = asyncio.Lock()
         self._next_at = 0.0
         # Un seul décodage à la fois : une carte de PE-AROME décodée prend une dizaine de Mo, et le conteneur est limité à 1 Go.
         self._decode_lock = asyncio.Lock()
+        self._now: Callable[[], float] = time.time  # l'heure des minutes de Météo-France
+        self._listed: set[int] = set()  # les runs déjà vus listés : leur liste n'est pas redemandée
+        self._given_up: set[int] = set()  # les runs commencés qu'on ne finira pas : une carte manque, un run plus récent est dû
+        # Refus de leur serveur de données (429 `868500`).
+        self.refusals = 0  # refus de suite depuis la dernière carte reçue ; une réponse de métadonnées ne les efface pas
+        self._strikes = 0  # les mêmes, comptés comme le limiteur (`app/quota.py`) : une réponse acceptée les efface
+        self._blocked_until = 0.0  # la fin de l'attente que le limiteur impose après le dernier refus
+        self._aligned_until = 0.0  # jusqu'à cette heure, les requêtes ne partent qu'en début de minute
+        self._open_at = 0.0  # pas de requête avant cette heure en début de minute (attente du limiteur, rythme réglé)
+        self._refused_now = False
+        self._served_now = False
 
     def enabled(self) -> bool:
         raise NotImplementedError
@@ -315,15 +369,85 @@ class _EnsembleCollector:
         key = self._settings.meteofrance_api_key
         return key is not None and bool(key.get_secret_value().strip())
 
+    def _aligned(self) -> bool:
+        """Vrai depuis un refus de leur serveur de données, et jusqu'à `ALIGNED_FOR_S` sans refus."""
+        return self._now() < self._aligned_until
+
+    @staticmethod
+    def _opening(at: float) -> float:
+        """`at` s'il tombe dans les `MINUTE_OPEN_S` premières secondes d'une minute, sinon la 1re seconde de la minute suivante."""
+        second = at % 60.0
+        return at if second < MINUTE_OPEN_S else at - second + 61.0
+
     async def _paced(self, url: str, params: list[tuple[str, str]], timeout: float) -> httpx.Response:
-        """Une requête, au plus `per_minute` par minute pour ce lecteur."""
+        """Une requête, au plus `per_minute` par minute pour ce lecteur ; depuis un refus, en début de minute seulement."""
         interval = 60.0 / self._per_minute
         async with self._pace_lock:
-            wait = self._next_at - time.monotonic()
-            if wait > 0:
-                await asyncio.sleep(wait)
-            self._next_at = time.monotonic() + interval
-        return await self._client.get(url, params=params, headers=self._headers(), timeout=timeout)
+            if self._aligned():
+                now = self._now()
+                at = self._opening(max(now, self._open_at))
+                if at > now:
+                    await asyncio.sleep(at - now)
+                self._open_at = at + interval
+            else:
+                wait = self._next_at - time.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                self._next_at = time.monotonic() + interval
+        resp = await self._client.get(url, params=params, headers=self._headers(), timeout=timeout)
+        if resp.status_code < 400:
+            self._strikes = 0  # comme `SharedQuota.answered`
+        if resp.status_code == 429 and OUTAGE_CODES.intersection(refusal_codes(resp.text)):
+            self._refused()
+            raise ProductRefusedError(f"{self.name} refusé par le serveur de données de Météo-France : {refusal_summary(resp.text)}")
+        if url.endswith("/GetCoverage") and (resp.status_code < 400 or resp.status_code == 404):
+            self._served_now = True  # une carte, ou « pas encore publiée » : leur serveur de données répond
+        return resp
+
+    def _refused(self) -> None:
+        """Un refus : début de minute seulement pour 6 h, et pas de requête avant la fin de l'attente que le limiteur vient de poser.
+
+        Le limiteur (`SharedQuota.refused`) bloque l'API 30 s, doublées à chaque refus de suite, 5 min au plus pour ce refus-là ; une
+        requête qui partirait avant attendrait dans le limiteur et sortirait trop tard dans la minute."""
+        now = self._now()
+        self._refused_now = True
+        self._aligned_until = now + ALIGNED_FOR_S
+        if now >= self._blocked_until or not self._strikes:
+            self._strikes += 1
+        block = min(QUOTA_COOLDOWN_S * 2 ** (self._strikes - 1), MAX_OUTAGE_COOLDOWN_S)
+        self._blocked_until = max(self._blocked_until, now + block)
+        self._open_at = max(self._open_at, self._blocked_until)
+
+    def _concurrency(self, configured: int) -> int:
+        """Depuis un refus : une carte à la fois, pour qu'aucune ne parte après la fin de la minute ouverte."""
+        return 1 if self._aligned() else configured
+
+    def _after_try(self) -> None:
+        """Après un essai : une carte reçue remet les refus à zéro (une réponse de métadonnées, non) ; un refus fait réessayer à la
+        prochaine minute ouverte, pas dans `RETRY_EVERY_S` : il ne dure que jusqu'à la minute suivante."""
+        if self._served_now:
+            self.refusals = 0
+        if self._refused_now:
+            self.refusals += 1
+            self._retry_at = 0.0
+            nxt = datetime.fromtimestamp(self._opening(self._open_at), tz=UTC)
+            log.warning(
+                "%s : refusé par le serveur de données de Météo-France (%d de suite), prochaine requête à %s UTC",
+                self.name,
+                self.refusals,
+                nxt.strftime("%H:%M:%S"),
+            )
+
+    def _unfinished(self, now: float, latest: int) -> datetime | None:
+        """Le run commencé le plus avancé, s'il a au moins la moitié de ses cartes et qu'il est encore frais : on le finit avant d'en
+        commencer un plus récent (le 18/12/2026, trois runs PE-AROME lus à 98, 81 et 90 cartes sur 119 ont été abandonnés)."""
+        best: tuple[int, int] | None = None
+        for epoch, count in self.store.partial_counts().items():
+            if epoch <= latest or epoch in self._given_up or 2 * count < self.maps_per_run or now - epoch > self._fresh_s:
+                continue
+            if best is None or count > best[1]:
+                best = (epoch, count)
+        return datetime.fromtimestamp(best[0], tz=UTC) if best else None
 
     async def _grid(self, service_url: str, coverage: str, seconds: int, bbox: bool = True) -> LatLonGrid:
         """La carte d'une échéance (`seconds` après le run), décodée. `RunIncompleteError` quand elle n'est pas publiée.
@@ -372,7 +496,7 @@ class _EnsembleCollector:
         return False
 
     def due(self, now: float) -> bool:
-        if now - self._last_try < RETRY_EVERY_S:
+        if now < self._retry_at:
             return False
         epochs = self.store.epochs()
         newest = run_candidates(datetime.fromtimestamp(now, tz=UTC), self._delay_minutes, self.offset_hours, 1)[0]
@@ -380,33 +504,55 @@ class _EnsembleCollector:
 
     async def refresh(self, now: float | None = None) -> bool:
         """Télécharge le dernier run publié s'il est plus récent que le dernier gardé. Vrai si un run a été écrit."""
-        now = time.time() if now is None else now
+        now = self._now() if now is None else now
         if not self.enabled() or not await asyncio.to_thread(self.due, now):
             return False
-        self._last_try = now
+        self._retry_at = now + RETRY_EVERY_S
         async with _aexclusive(self.store.directory) as mine:
             if not mine:
                 return False
+            self._refused_now = self._served_now = False
             try:
                 return await self._fetch_new(now)
             except RunIncompleteError as exc:  # normal pendant la publication d'un run : on reprend dans 3 minutes
                 self.last_error = str(exc)
                 log.info("%s : %s", self.name, exc)
                 return False
+            except ProductRefusedError as exc:  # leur serveur de données refuse : on reprend à la minute ouverte suivante
+                self.last_error = redact_secret(str(exc), self._settings)[:300]
+                return False
             except Exception as exc:  # une panne de la source ne doit jamais sortir de la tâche de fond
                 self.last_error = redact_secret(f"{type(exc).__name__}: {exc}", self._settings)[:300]
                 log.warning("%s : %s", self.name, self.last_error)
                 return False
+            finally:
+                self._after_try()
 
     async def _fetch_new(self, now: float) -> bool:
         epochs = await asyncio.to_thread(self.store.epochs)
         latest = epochs[-1] if epochs else 0
-        for run in run_candidates(datetime.fromtimestamp(now, tz=UTC), self._delay_minutes, self.offset_hours):
+        runs = run_candidates(datetime.fromtimestamp(now, tz=UTC), self._delay_minutes, self.offset_hours)
+        newest = runs[0]
+        started = await asyncio.to_thread(self._unfinished, now, latest)
+        if started is not None and started != newest:
+            runs = [started, *(run for run in runs if run != started)]
+        for run in runs:
             if int(run.timestamp()) <= latest:
                 return False  # rien de plus récent que ce qu'on garde
-            if not await self._run_listed(run):
+            if int(run.timestamp()) not in self._listed:
+                if not await self._run_listed(run):
+                    continue
+                self._listed.add(int(run.timestamp()))
+            try:
+                loaded = await self._download(run)
+            except RunIncompleteError as exc:
+                if run != started or run == newest:
+                    raise  # le run le plus récent se publie encore : on reprend dans 3 minutes
+                # Un run plus récent est dû : la carte qui manque à celui-ci ne viendra plus. Sans cela, il retiendrait le plus
+                # récent jusqu'à ne plus être frais (14 ou 20 h), alors que le code d'avant lisait le plus récent tout de suite.
+                self._given_up.add(int(run.timestamp()))
+                log.info("%s : run %s laissé (%s), le plus récent est lu à sa place", self.name, run_stamp(run), exc)
                 continue
-            loaded = await self._download(run)
             await asyncio.to_thread(self.store.save, loaded)
             await asyncio.to_thread(self.store.drop_pieces, int(run.timestamp()))
             await asyncio.to_thread(self.store.purge)
@@ -443,9 +589,17 @@ class PeAromeCollector(_EnsembleCollector):
 
     offset_hours = 3
     name = "PE-AROME"
+    maps_per_run = sum(len(p.hours) for p in AROME_PRODUCTS)  # 119
 
     def __init__(self, client: httpx.AsyncClient, store: ProbabilityStore, settings: Settings) -> None:
-        super().__init__(client, store, settings, settings.pearome_requests_per_minute, settings.pearome_publish_delay_minutes)
+        super().__init__(
+            client,
+            store,
+            settings,
+            settings.pearome_requests_per_minute,
+            settings.pearome_publish_delay_minutes,
+            settings.pearome_max_age_minutes,
+        )
         self._partial_run: datetime | None = None
         self._partial: dict[tuple[str, int], np.ndarray] = {}
         self._geometry: GridGeometry | None = None
@@ -475,7 +629,7 @@ class PeAromeCollector(_EnsembleCollector):
         if self._partial_run != run:
             self._partial_run, self._partial, self._geometry = run, {}, None
             await asyncio.to_thread(self._resume, run)
-        sem = asyncio.Semaphore(self._settings.pearome_concurrency)
+        sem = asyncio.Semaphore(self._concurrency(self._settings.pearome_concurrency))
         forget_partial = False
 
         async def one(product: Product, hour: int) -> None:
@@ -529,9 +683,17 @@ class PeArpegeCollector(_EnsembleCollector):
 
     offset_hours = 0
     name = "PE-ARPEGE"
+    maps_per_run = len(ARPEGE_HOURS) * MEMBERS  # 140
 
     def __init__(self, client: httpx.AsyncClient, store: ProbabilityStore, settings: Settings) -> None:
-        super().__init__(client, store, settings, settings.pearp_requests_per_minute, settings.pearp_publish_delay_minutes)
+        super().__init__(
+            client,
+            store,
+            settings,
+            settings.pearp_requests_per_minute,
+            settings.pearp_publish_delay_minutes,
+            settings.pearp_max_age_minutes,
+        )
         self._partial_run: datetime | None = None
         self._counts: dict[int, np.ndarray] = {}  # heure -> `[seuil, J, I]` : membres au-dessus du seuil
         self._done: set[tuple[int, int]] = set()
@@ -572,7 +734,7 @@ class PeArpegeCollector(_EnsembleCollector):
         if self._partial_run != run:
             self._partial_run, self._counts, self._done, self._geometry = run, {}, set(), None
             await asyncio.to_thread(self._resume, run)
-        sem = asyncio.Semaphore(self._settings.pearp_concurrency)
+        sem = asyncio.Semaphore(self._concurrency(self._settings.pearp_concurrency))
         thresholds = tuple(ARPEGE_THRESHOLDS_MM.values())
         forget_partial = False
 
