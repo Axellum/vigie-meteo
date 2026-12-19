@@ -31,7 +31,8 @@ est toujours la minute suivante. Nos requêtes partaient à toute seconde, puis 
 refusées, ~39 requêtes par heure pour les deux produits, et des runs lus à 81-98 cartes sur 119 abandonnés pour le run suivant.
 Donc, après un premier refus, les requêtes ne partent plus que dans les `MINUTE_OPEN_S` premières secondes d'une minute, une à la
 fois, au rythme réglé ; un refus fait réessayer à la minute ouverte suivante (après l'attente du limiteur) ; et un run lu au moins
-à moitié est fini avant d'en commencer un plus récent, tant qu'il est frais (`*_MAX_AGE_MINUTES`).
+à moitié est fini avant d'en commencer un plus récent, tant qu'il est frais (`*_MAX_AGE_MINUTES`). Si une de ses cartes n'est pas
+publiée alors qu'un run plus récent est dû, elle ne viendra plus : ce run est laissé et le plus récent est lu au même essai.
 """
 
 from __future__ import annotations
@@ -344,6 +345,7 @@ class _EnsembleCollector:
         self._decode_lock = asyncio.Lock()
         self._now: Callable[[], float] = time.time  # l'heure des minutes de Météo-France
         self._listed: set[int] = set()  # les runs déjà vus listés : leur liste n'est pas redemandée
+        self._given_up: set[int] = set()  # les runs commencés qu'on ne finira pas : une carte manque, un run plus récent est dû
         # Refus de leur serveur de données (429 `868500`).
         self.refusals = 0  # refus de suite depuis la dernière carte reçue ; une réponse de métadonnées ne les efface pas
         self._strikes = 0  # les mêmes, comptés comme le limiteur (`app/quota.py`) : une réponse acceptée les efface
@@ -441,7 +443,7 @@ class _EnsembleCollector:
         commencer un plus récent (le 18/12/2026, trois runs PE-AROME lus à 98, 81 et 90 cartes sur 119 ont été abandonnés)."""
         best: tuple[int, int] | None = None
         for epoch, count in self.store.partial_counts().items():
-            if epoch <= latest or 2 * count < self.maps_per_run or now - epoch > self._fresh_s:
+            if epoch <= latest or epoch in self._given_up or 2 * count < self.maps_per_run or now - epoch > self._fresh_s:
                 continue
             if best is None or count > best[1]:
                 best = (epoch, count)
@@ -530,8 +532,9 @@ class _EnsembleCollector:
         epochs = await asyncio.to_thread(self.store.epochs)
         latest = epochs[-1] if epochs else 0
         runs = run_candidates(datetime.fromtimestamp(now, tz=UTC), self._delay_minutes, self.offset_hours)
+        newest = runs[0]
         started = await asyncio.to_thread(self._unfinished, now, latest)
-        if started is not None and started != runs[0]:
+        if started is not None and started != newest:
             runs = [started, *(run for run in runs if run != started)]
         for run in runs:
             if int(run.timestamp()) <= latest:
@@ -540,7 +543,16 @@ class _EnsembleCollector:
                 if not await self._run_listed(run):
                     continue
                 self._listed.add(int(run.timestamp()))
-            loaded = await self._download(run)
+            try:
+                loaded = await self._download(run)
+            except RunIncompleteError as exc:
+                if run != started or run == newest:
+                    raise  # le run le plus récent se publie encore : on reprend dans 3 minutes
+                # Un run plus récent est dû : la carte qui manque à celui-ci ne viendra plus. Sans cela, il retiendrait le plus
+                # récent jusqu'à ne plus être frais (14 ou 20 h), alors que le code d'avant lisait le plus récent tout de suite.
+                self._given_up.add(int(run.timestamp()))
+                log.info("%s : run %s laissé (%s), le plus récent est lu à sa place", self.name, run_stamp(run), exc)
+                continue
             await asyncio.to_thread(self.store.save, loaded)
             await asyncio.to_thread(self.store.drop_pieces, int(run.timestamp()))
             await asyncio.to_thread(self.store.purge)

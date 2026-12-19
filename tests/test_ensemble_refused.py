@@ -294,6 +294,8 @@ async def test_a_refused_ensemble_asks_only_at_the_start_of_a_minute(kind: str, 
     hours = portal.per_hour(start, 6)
     late = [round(at % 60) for at, _, _ in portal.sent[1:] if at % 60 >= LATE_FROM_S]
     assert not late, f"requêtes parties après la 21e seconde : {late}"
+    again = portal.sent[1][0] - portal.sent[0][0]
+    assert again <= 30 + 61, again  # le 2e essai part à la minute ouverte qui suit les 30 s du limiteur, pas 3 min plus tard
     assert max(hours[1:]) <= 13, hours  # l'attente du limiteur plafonne à 5 min : 12 essais par heure au plus
     assert ("DescribeCoverage", 200) in {(k, s) for _, k, s in portal.sent}
     assert collector.refusals == sum(1 for _, k, s in portal.sent if s == 429) >= 60
@@ -318,6 +320,78 @@ async def test_a_run_read_at_least_half_is_finished_before_the_newer_one(tmp_pat
     asked = [r for r in portal.wcs.requests[before:] if r.url.path.endswith("/GetCoverage")]
     finish_nine = [r for r in asked if "2026-11-18T09.00.00Z" in r.url.params["coverageid"]]
     assert 1 <= len(finish_nine) <= 5, len(finish_nine)  # quelques cartes pour finir celui de 09 h, pas 119
+
+
+async def test_a_run_read_less_than_half_is_left_for_the_newer_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Le run de 09 h n'a gardé que quelques cartes : quand celui de 15 h est dû, c'est lui qui est lu, sans finir celui de 09 h."""
+    clock = Clock(NOW)
+    simulate(monkeypatch, clock)
+    collector, portal, quota, written = collector_behind("arome", tmp_path, clock, Portal)
+    portal.wcs.broken = {("rain_5mm", 3)}  # la 18e carte du run de 09 h manque : il s'arrête bien avant sa moitié
+    await run_like_the_gateway(collector, clock, 20 * 60)
+    kept = [p for p in (tmp_path / "pearome" / "partial").glob("*/*.npy") if p.stem != "geometry"]
+    assert not written and 1 <= len(kept) < 60, len(kept)
+
+    clock.now = NOW + 6 * 3600  # 17 h 05 : le run de 15 h est dû
+    portal.wcs.broken = set()
+    before = len(portal.wcs.requests)
+    await run_like_the_gateway(collector, clock, 3600)
+    await close(collector, quota)
+    assert written == [datetime(2026, 11, 18, 15, tzinfo=UTC)]
+    assert not [r for r in portal.wcs.requests[before:] if "2026-11-18T09.00.00Z" in r.url.params["coverageid"]]
+
+
+async def test_a_half_read_run_that_is_no_longer_fresh_is_left_for_the_newest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Le run de 09 h, gardé à 118 cartes sur 119, a plus de 14 h (`METEO_PEAROME_MAX_AGE_MINUTES`) quand on y revient : le run le
+    plus récent est lu, pas lui."""
+    clock = Clock(NOW)
+    simulate(monkeypatch, clock)
+    collector, portal, quota, written = collector_behind("arome", tmp_path, clock, Portal)
+    portal.wcs.broken = {("storm", 51)}
+    await run_like_the_gateway(collector, clock, 20 * 60)
+    kept = [p for p in (tmp_path / "pearome" / "partial").glob("*/*.npy") if p.stem != "geometry"]
+    assert not written and len(kept) == 7 * 17 - 1
+
+    clock.now = datetime(2026, 11, 18, 23, 30, tzinfo=UTC).timestamp()  # le run de 09 h a 14 h 30, celui de 21 h est dû
+    portal.wcs.broken = set()
+    before = len(portal.wcs.requests)
+    await run_like_the_gateway(collector, clock, 3600)
+    await close(collector, quota)
+    assert written == [datetime(2026, 11, 18, 21, tzinfo=UTC)]
+    assert not [r for r in portal.wcs.requests[before:] if "2026-11-18T09.00.00Z" in r.url.params["coverageid"]]
+
+
+class NineNeverWhole(FakeAromeWcs):
+    """Le run de 09 h n'aura jamais sa dernière échéance d'orage ; les autres runs sont entiers."""
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        coverage = request.url.params["coverageid"]
+        last_storm = coverage.startswith("N_PROBA_RFX_40DBZ") and "time(183600)" in request.url.params.get_list("subset")
+        if request.url.path.endswith("/GetCoverage") and "2026-11-18T09.00.00Z" in coverage and last_storm:
+            self.requests.append(request)
+            return httpx.Response(404, text="<mw:fault/>")
+        return super().__call__(request)
+
+
+async def test_a_half_read_run_that_never_completes_does_not_hold_the_newer_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Une carte du run de 09 h ne viendra jamais. Quand le run de 15 h est dû, il est lu dans l'heure, comme avant : sans cela, le
+    run de 09 h le retenait jusqu'à ses 14 h (23 h), et le run de 15 h n'était jamais lu."""
+    clock = Clock(NOW)  # 18/11 11 h 05 : le run de 09 h est dû
+    simulate(monkeypatch, clock)
+    collector, portal, quota, written = collector_behind("arome", tmp_path, clock, Portal)
+    portal.wcs = NineNeverWhole()
+    await run_like_the_gateway(collector, clock, 3600)
+    pieces = [p for p in (tmp_path / "pearome" / "partial").glob("*/*.npy") if p.stem != "geometry"]
+    assert not written and len(pieces) == 7 * 17 - 1  # tout le run de 09 h, sauf la carte qui ne viendra pas
+
+    clock.now = NOW + 6 * 3600  # 17 h 05 : le run de 15 h est dû, entier chez Météo-France, et celui de 09 h n'a que 8 h
+    before = len(portal.wcs.requests)
+    await run_like_the_gateway(collector, clock, 3600)
+    await close(collector, quota)
+    assert written == [datetime(2026, 11, 18, 15, tzinfo=UTC)]
+    asked = [r for r in portal.wcs.requests[before:] if r.url.path.endswith("/GetCoverage")]
+    again_nine = [r for r in asked if "2026-11-18T09.00.00Z" in r.url.params["coverageid"]]
+    assert 1 <= len(again_nine) <= 2, len(again_nine)  # un dernier essai pour le run de 09 h, puis plus rien pour lui
 
 
 async def test_a_refused_ensemble_resumes_its_normal_pace_when_maps_come_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
