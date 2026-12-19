@@ -51,12 +51,19 @@ MEASURED_OPEN_MINUTE = (
     0.87, 0.59, 0.67, 0.61, 0.47, 0.82, 0.89, 0.57, 0.62, 0.69, 0.96, 0.77,
     0.81, 0.50, 0.43, 0.57, 0.81, 0.82, 0.92, 0.62, 0.66, 0.75, 0.93, 0.93,
 )  # fmt: skip
-# Dans une minute ouverte, les refus reprennent entre la 20e et la 35e seconde (cartes écrites jusqu'à la 38e, refus dès la 29e).
-CLOSES_FROM_S, CLOSES_UNTIL_S = 20.0, 35.0
+# Dans une minute ouverte, les refus reprennent entre la 15e et la 30e seconde (aucun refus relevé avant la 15e, la plupart entre la
+# 29e et la 33e, aucune carte après la 38e).
+CLOSES_FROM_S, CLOSES_UNTIL_S = 15.0, 30.0
 LATE_FROM_S = 21.0  # une requête partie après la 21e seconde d'une minute est partie trop tard
 # Un refus en début de minute est suivi d'un autre 79 à 84 fois sur 100 ; une suite de refus dure 6 min en médiane, plus de 43 à
-# 66 min une fois sur 10, jusqu'à 91-126 min. Durée moyenne retenue : celle avec laquelle le code d'avant refait son 18/12.
+# 66 min une fois sur 10, jusqu'à 91-126 min : 15 min en moyenne.
 REFUSED_FOR_MIN = 15.0
+# Les minutes ouvertes ne sont que 0,4 fois la part mesurée : la mesure ne voit que les requêtes parties (le code d'avant attendait
+# souvent un refus pour en envoyer). Calé pour que le code d'avant refasse son 18/12 en 3 journées tirées : 273 et 296 cartes par
+# jour (272 et 223 en vrai), 892 et 934 requêtes (735 et 634), 68 et 67 % refusées (55 et 59 %), 0 à 2 runs complets par jour (0),
+# des runs abandonnés à 49-86 et 74-117 cartes (81-98 et 101-110).
+OPEN_SCALE = 0.4
+LATENCY_S = (0.5, 3.0)  # le temps d'une requête (supposé) : sans lui, des requêtes espacées de 5 s retombent toujours à la même seconde
 SEED = 20261218  # le tirage des minutes de la journée simulée
 DAY = datetime(2026, 12, 18, tzinfo=UTC).timestamp()
 
@@ -122,11 +129,16 @@ class Portal:
         self.wcs = wcs
         self.clock = clock
         self.sent: list[tuple[float, str, int]] = []
+        self._latency = random.Random(7)
 
-    def __call__(self, request: httpx.Request) -> httpx.Response:
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        """Acceptée ou refusée à son arrivée, la réponse revient `LATENCY_S` plus tard."""
         kind = request.url.path.rsplit("/", 1)[1]
-        response = self.wcs(request) if self.accepts(kind) else httpx.Response(429, text=OUTAGE_BODY)
-        self.sent.append((self.clock.now, kind, response.status_code))
+        at = self.clock.now
+        accepted = self.accepts(kind)
+        await self.clock.sleep(self._latency.uniform(*LATENCY_S))
+        response = self.wcs(request) if accepted else httpx.Response(429, text=OUTAGE_BODY)
+        self.sent.append((at, kind, response.status_code))
         return response
 
     def accepts(self, kind: str) -> bool:
@@ -151,7 +163,7 @@ class MeasuredPortal(Portal):
         """(ouverte, seconde où elle se ferme) : une chaîne de Markov par minute, qui garde la part mesurée de chaque heure."""
         while len(self._minutes) <= minute - self._first:
             at = (self._first + len(self._minutes)) * 60
-            share = MEASURED_OPEN_MINUTE[datetime.fromtimestamp(at, UTC).hour]
+            share = OPEN_SCALE * MEASURED_OPEN_MINUTE[datetime.fromtimestamp(at, UTC).hour]
             reopen = 1.0 / REFUSED_FOR_MIN
             if not self._minutes:
                 chance = share
@@ -241,8 +253,8 @@ def tries(sent: list[tuple[float, str, int]]) -> list[float]:
 async def test_measured_days_bring_the_runs_complete(kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Trois journées tirées comme le 18/12 : 5 runs deviennent dus chaque jour, 15 en tout.
 
-    Le code d'avant en finit 0 (PE-AROME, 928 requêtes dont 95 % refusées) et 6 (PE-ARPEGE, 1 927 requêtes dont 42 % refusées) ;
-    le vrai 18/12 : 0 run complet, 55 et 59 % refusées. Celui-ci : 15 et 15, 1 831 et 2 254 requêtes, 2 et 6 % refusées."""
+    Le code d'avant en finit 3 (PE-AROME) et 1 (PE-ARPEGE), avec 68 et 67 % de requêtes refusées ; celui-ci 12 et 13, avec 24 et
+    29 % refusées, pour autant de requêtes ou moins."""
     runs: list[list[datetime]] = []
     requests = refused = late = 0
     for day, seed in enumerate((1, 2, 3)):
@@ -260,11 +272,11 @@ async def test_measured_days_bring_the_runs_complete(kind: str, tmp_path: Path, 
 
     complete = sum(len(written) for written in runs)
     report = f"{[len(w) for w in runs]} runs complets, {requests} requêtes, {refused} refusées, {late} parties après la 21e s"
-    assert complete >= 14, report
+    assert complete >= 10, report
     assert all(written == sorted(written) for written in runs), report  # jamais un run plus ancien après un plus récent
     maps = 7 * 17 if kind == "arome" else 4 * 35
-    assert requests <= 1.2 * complete * maps, report  # pas plus d'1,2 requête par carte gardée
-    assert refused <= requests // 10, report
+    assert requests <= 2 * complete * maps, report  # pas plus de 2 requêtes par carte d'un run complet
+    assert refused <= requests // 3, report
     assert late <= 3 * 10, report  # avant le premier refus de chaque journée seulement
 
 
