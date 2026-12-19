@@ -22,6 +22,12 @@ Un run incomplet n'est jamais servi.
 Chaque carte déjà lue d'un run en cours est gardée sur disque (`partial/<run>/`, un `.npy` de 70 Ko par carte réduite) : un
 redémarrage de la passerelle reprend où il en était au lieu de redemander les 119 (ou 140) cartes. Le 25/11/2026, deux
 redémarrages pendant les refus de PE-AROME (des 429 de leur serveur de données pendant des heures) avaient perdu ce qui était lu.
+
+**Produit refusé** (429 `868500` de leur serveur de données, « Synopsis backend error ») : une sonde toutes les 30 min au plus
+(`REFUSED_PROBE_EVERY_S`), une carte à la fois, sans redemander la liste des runs déjà vue. Le lecteur compte lui-même ses refus de
+suite : une réponse de métadonnées (`DescribeCoverage`) ne les remet pas à zéro, seule une carte reçue le fait, et le rythme normal
+reprend aussitôt. Relevé du 19/12/2026 de 14 h 17 à 20 h 29 UTC : ~39 requêtes par heure pour les deux produits, 76 % refusées,
+parce qu'une réponse de métadonnées entre deux refus faisait repartir de 30 s l'attente du limiteur (`app/quota.py`).
 """
 
 from __future__ import annotations
@@ -47,6 +53,7 @@ from app.collectors.grib2 import LatLonGrid, decode_latlon_simple
 from app.collectors.radar import _aexclusive
 from app.config import Settings, redact_secret
 from app.ensemble_grid import GridGeometry, ProbabilityRun, crop_to_box, pool_mean, to_percent
+from app.quota import OUTAGE_CODES, refusal_codes, refusal_summary
 
 try:  # pragma: no cover - dépend du système
     import fcntl
@@ -79,10 +86,16 @@ MEMBERS = 35  # 000 (contrôle) à 034
 # Le 400 intermittent du WCS d'ensemble (relevé le 18/11/2026) : la même requête repasse la fois suivante.
 FLAKY_400 = re.compile(r"Lat and long parameters are not allowed", re.IGNORECASE)
 FLAKY_RETRIES = 8
+# Un produit refusé par leur serveur de données : une sonde (une requête, deux si la liste des runs est à relire) toutes les 30 min.
+REFUSED_PROBE_EVERY_S = 1800
 
 
 class RunIncompleteError(LookupError):
     """Une échéance du run n'est pas encore publiée."""
+
+
+class ProductRefusedError(RuntimeError):
+    """Le serveur de données de Météo-France refuse le produit (429 `868500`) : pas d'autre essai avant la prochaine sonde."""
 
 
 def run_stamp(run: datetime) -> str:
@@ -300,6 +313,12 @@ class _EnsembleCollector:
         self._next_at = 0.0
         # Un seul décodage à la fois : une carte de PE-AROME décodée prend une dizaine de Mo, et le conteneur est limité à 1 Go.
         self._decode_lock = asyncio.Lock()
+        # Refus de leur serveur de données : comptés ici, pas dans le limiteur, dont une réponse de métadonnées efface le compte.
+        self.refusals = 0  # sondes refusées de suite ; une carte reçue le remet à zéro
+        self._probe_at = 0.0  # pas d'essai avant cette heure tant que le produit est refusé
+        self._listed: datetime | None = None  # le dernier run vu listé : la sonde va droit à une de ses cartes
+        self._refused_now = False
+        self._served_now = False
 
     def enabled(self) -> bool:
         raise NotImplementedError
@@ -323,7 +342,32 @@ class _EnsembleCollector:
             if wait > 0:
                 await asyncio.sleep(wait)
             self._next_at = time.monotonic() + interval
-        return await self._client.get(url, params=params, headers=self._headers(), timeout=timeout)
+        resp = await self._client.get(url, params=params, headers=self._headers(), timeout=timeout)
+        if resp.status_code == 429 and OUTAGE_CODES.intersection(refusal_codes(resp.text)):
+            self._refused_now = True
+            raise ProductRefusedError(f"{self.name} refusé par le serveur de données de Météo-France : {refusal_summary(resp.text)}")
+        if url.endswith("/GetCoverage") and (resp.status_code < 400 or resp.status_code == 404):
+            self._served_now = True  # une carte, ou « pas encore publiée » : leur serveur de données répond
+        return resp
+
+    def _concurrency(self, configured: int) -> int:
+        """Produit refusé : une carte à la fois, pour qu'une sonde ne coûte qu'une requête (les autres suivent si elle passe)."""
+        return 1 if self.refusals else configured
+
+    def _after_try(self, now: float) -> None:
+        """Après un essai : une carte reçue remet les refus à zéro (une réponse de métadonnées, non) ; un refus repousse l'essai suivant."""
+        if self._served_now:
+            self.refusals = 0
+            self._probe_at = 0.0
+        if self._refused_now:
+            self.refusals += 1
+            self._probe_at = now + REFUSED_PROBE_EVERY_S
+            log.warning(
+                "%s : refusé par le serveur de données de Météo-France (%d sondes de suite), prochain essai dans %d min",
+                self.name,
+                self.refusals,
+                REFUSED_PROBE_EVERY_S // 60,
+            )
 
     async def _grid(self, service_url: str, coverage: str, seconds: int, bbox: bool = True) -> LatLonGrid:
         """La carte d'une échéance (`seconds` après le run), décodée. `RunIncompleteError` quand elle n'est pas publiée.
@@ -372,7 +416,7 @@ class _EnsembleCollector:
         return False
 
     def due(self, now: float) -> bool:
-        if now - self._last_try < RETRY_EVERY_S:
+        if now - self._last_try < RETRY_EVERY_S or now < self._probe_at:
             return False
         epochs = self.store.epochs()
         newest = run_candidates(datetime.fromtimestamp(now, tz=UTC), self._delay_minutes, self.offset_hours, 1)[0]
@@ -387,16 +431,22 @@ class _EnsembleCollector:
         async with _aexclusive(self.store.directory) as mine:
             if not mine:
                 return False
+            self._refused_now = self._served_now = False
             try:
                 return await self._fetch_new(now)
             except RunIncompleteError as exc:  # normal pendant la publication d'un run : on reprend dans 3 minutes
                 self.last_error = str(exc)
                 log.info("%s : %s", self.name, exc)
                 return False
+            except ProductRefusedError as exc:  # leur serveur de données refuse : prochaine sonde dans 30 min (`_after_try`)
+                self.last_error = redact_secret(str(exc), self._settings)[:300]
+                return False
             except Exception as exc:  # une panne de la source ne doit jamais sortir de la tâche de fond
                 self.last_error = redact_secret(f"{type(exc).__name__}: {exc}", self._settings)[:300]
                 log.warning("%s : %s", self.name, self.last_error)
                 return False
+            finally:
+                self._after_try(now)
 
     async def _fetch_new(self, now: float) -> bool:
         epochs = await asyncio.to_thread(self.store.epochs)
@@ -404,8 +454,10 @@ class _EnsembleCollector:
         for run in run_candidates(datetime.fromtimestamp(now, tz=UTC), self._delay_minutes, self.offset_hours):
             if int(run.timestamp()) <= latest:
                 return False  # rien de plus récent que ce qu'on garde
-            if not await self._run_listed(run):
-                continue
+            if not (self.refusals and run == self._listed):  # produit refusé : la sonde ne relit pas une liste déjà vue
+                if not await self._run_listed(run):
+                    continue
+                self._listed = run
             loaded = await self._download(run)
             await asyncio.to_thread(self.store.save, loaded)
             await asyncio.to_thread(self.store.drop_pieces, int(run.timestamp()))
@@ -475,7 +527,7 @@ class PeAromeCollector(_EnsembleCollector):
         if self._partial_run != run:
             self._partial_run, self._partial, self._geometry = run, {}, None
             await asyncio.to_thread(self._resume, run)
-        sem = asyncio.Semaphore(self._settings.pearome_concurrency)
+        sem = asyncio.Semaphore(self._concurrency(self._settings.pearome_concurrency))
         forget_partial = False
 
         async def one(product: Product, hour: int) -> None:
@@ -572,7 +624,7 @@ class PeArpegeCollector(_EnsembleCollector):
         if self._partial_run != run:
             self._partial_run, self._counts, self._done, self._geometry = run, {}, set(), None
             await asyncio.to_thread(self._resume, run)
-        sem = asyncio.Semaphore(self._settings.pearp_concurrency)
+        sem = asyncio.Semaphore(self._concurrency(self._settings.pearp_concurrency))
         thresholds = tuple(ARPEGE_THRESHOLDS_MM.values())
         forget_partial = False
 
