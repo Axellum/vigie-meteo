@@ -113,10 +113,15 @@ class FranceCoverage:
 
 
 def merged_classes(
-    europe: RadarFrame, france: RadarFrame | None, coverage: FranceCoverage | None, z: int, x: int, y: int
+    europe: RadarFrame | None, france: RadarFrame | None, coverage: FranceCoverage | None, z: int, x: int, y: int
 ) -> tuple[np.ndarray, bool]:
     """Les classes de la tuile fusionnée (256 x 256) et si la tuile touche une des grilles."""
     lon_grid, lat_grid = _tile_lonlat_1d(z, x, y)
+    if europe is None:
+        if france is None:
+            return np.zeros((256, 256), dtype=np.uint8), False
+        mesure, in_france = sample_classes(france, z, lon_grid, lat_grid)
+        return mesure, bool(in_france.any())
     opera, inside = sample_classes(europe, z, lon_grid, lat_grid)
     if coverage is None:
         return opera, bool(inside.any())  # sans couverture connue : OPERA brut, comme avant la fusion
@@ -134,7 +139,7 @@ def merged_classes(
 
 
 def merged_tile_png(
-    europe: RadarFrame, france: RadarFrame | None, coverage: FranceCoverage | None, z: int, x: int, y: int
+    europe: RadarFrame | None, france: RadarFrame | None, coverage: FranceCoverage | None, z: int, x: int, y: int
 ) -> bytes:
     """La tuile (z, x, y) de la mosaïque d'Europe fusionnée : PNG de 256 px, transparent où il ne pleut pas."""
     image, touches = merged_classes(europe, france, coverage, z, x, y)
@@ -179,10 +184,29 @@ class MergedEurope:
         near = min(self.france.store.epochs(), key=lambda e: abs(e - epoch), default=None)
         return near if near is not None and abs(near - epoch) <= MAX_EPOCH_GAP_S else None
 
+    def _europe_epoch(self, epoch: int) -> int | None:
+        near = min(self.europe.store.epochs(), key=lambda e: abs(e - epoch), default=None)
+        return near if near is not None and abs(near - epoch) <= MAX_EPOCH_GAP_S else None
+
+    def is_complete(self, epoch: int) -> bool:
+        """Vrai quand l'image OPERA de cette date est présente (tuile définitive) ; faux si servie provisoirement avec la France seule."""
+        return self._europe_epoch(epoch) is not None
+
     def epochs(self) -> list[int]:
-        """Les images d'Europe prêtes à être servies, de la plus ancienne à la plus récente."""
+        """Les images d'Europe prêtes à être servies, de la plus ancienne à la plus récente.
+
+        Une image de la métropole plus récente que la dernière image OPERA est exposée tout de suite (provisoire, sans `immutable`),
+        puis complétée quand OPERA arrive (~2 min plus tard) : cela évite d'afficher la pluie avec 5 min de retard.
+        """
         now = self._now()
-        return [e for e in self.europe.store.epochs() if now - e > self.WAIT_FRANCE_S or self._france_epoch(e) is not None]
+        opera_epochs = self.europe.store.epochs()
+        ready = [e for e in opera_epochs if now - e > self.WAIT_FRANCE_S or self._france_epoch(e) is not None]
+        if opera_epochs:
+            newest_opera = opera_epochs[-1]
+            provisional = [f for f in self.france.store.epochs() if f > newest_opera + MAX_EPOCH_GAP_S]
+        else:
+            provisional = [f for f in self.france.store.epochs() if now - f < 3600]
+        return sorted(set(ready).union(provisional))
 
     def coverage(self) -> FranceCoverage | None:
         """La couverture de la dernière image de la métropole ; None tant qu'elle n'est pas écrite (OPERA seul, comme avant)."""
@@ -203,26 +227,32 @@ class MergedEurope:
         return coverage
 
     def stamp(self, epoch: int) -> int | None:
-        """La clé de cache des tuiles de cette image, ou None si OPERA ne l'a plus. Elle change si la lame d'eau de la même date est
-        écrite ou réécrite, ou quand la couverture apparaît ; pas à chaque nouvelle couverture (les tuiles gardées resteraient à refaire)."""
-        europe_stamp = self.europe.store.stamp(epoch)
-        if europe_stamp is None:
-            return None
+        """La clé de cache des tuiles de cette image, ou None si aucune des deux sources ne l'a. Elle change quand la lame d'eau
+        ou OPERA arrive ou est réécrit, ou quand la couverture apparaît ; pas à chaque nouvelle couverture identique."""
+        europe_epoch = self._europe_epoch(epoch)
+        europe_stamp = self.europe.store.stamp(europe_epoch) if europe_epoch is not None else None
         france_epoch = self._france_epoch(epoch)
         france_stamp = self.france.store.stamp(france_epoch) if france_epoch is not None else None
+        if europe_stamp is None and france_stamp is None:
+            return None
         return combined_stamp(europe_stamp, france_epoch, france_stamp, self.coverage() is not None)
 
     def load(self, epoch: int) -> RadarFrame | None:
-        return self.europe.store.load(epoch)
+        europe_epoch = self._europe_epoch(epoch)
+        if europe_epoch is not None:
+            return self.europe.store.load(europe_epoch)
+        france_epoch = self._france_epoch(epoch)
+        return self.france.store.load(france_epoch) if france_epoch is not None else None
 
     def tile(self, epoch: int, z: int, x: int, y: int) -> bytes | None:
-        """La tuile fusionnée de cette image ; None si OPERA ne l'a plus."""
-        europe = self.europe.store.load(epoch)
-        if europe is None:
-            return None
+        """La tuile fusionnée de cette image (provisoire France seule si OPERA n'est pas encore là) ; None si aucune source ne l'a."""
+        europe_epoch = self._europe_epoch(epoch)
+        europe = self.europe.store.load(europe_epoch) if europe_epoch is not None else None
         coverage = self.coverage()
         france_epoch = self._france_epoch(epoch)
-        france = self.france.store.load(france_epoch) if france_epoch is not None and coverage is not None else None
+        france = self.france.store.load(france_epoch) if france_epoch is not None and (coverage is not None or europe is None) else None
+        if europe is None and france is None:
+            return None
         return merged_tile_png(europe, france, coverage, z, x, y)
 
 

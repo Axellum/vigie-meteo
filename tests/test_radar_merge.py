@@ -291,3 +291,51 @@ def test_europe_is_opera_alone_when_the_metropole_is_not_read(tmp_path: Path) ->
         assert not isinstance(client.app.state.radar_views["europe"], MergedEurope)
         client.app.state.radars["europe"].store.save(europe_frame((PARIS, 6)))
         assert [f["epoch"] for f in client.get("/v1/radar/europe/frames").json()["frames"]] == [EPOCH]
+
+
+def test_europe_publishes_france_early_then_completes_when_opera_arrives(tmp_path: Path) -> None:
+    with api_client(tmp_path) as client:
+        radars = client.app.state.radars
+        merged: MergedEurope = client.app.state.radar_views["europe"]
+        older = EPOCH - 300
+        radars["europe"].store.save(europe_frame((PARIS, 6), (ROME, 6), end=datetime.fromtimestamp(older, tz=UTC)))
+        radars["france"].store.save(france_frame((PARIS, 3), end=datetime.fromtimestamp(older, tz=UTC)))
+        save_covered(Path(radars["france"].store.directory) / COVERAGE_FILE, western_coverage())
+
+        # Newer France image arrives before OPERA: Europe serves it right away as provisional (X-Radar-Complete: 0, no immutable).
+        radars["france"].store.save(france_frame((PARIS, 4), end=END))
+        assert merged.epochs() == [older, EPOCH]
+        assert merged.is_complete(older) is True
+        assert merged.is_complete(EPOCH) is False
+        provisional_stamp = merged.stamp(EPOCH)
+        assert provisional_stamp is not None
+
+        xp, yp, pxp, pyp = tile_of(*PARIS)
+        xr, yr, pxr, pyr = tile_of(*ROME)
+        r_fr_prov = client.get(f"/v1/radar/europe/tiles/{EPOCH}/{ZOOM}/{xp}/{yp}.png")
+        assert r_fr_prov.status_code == 200
+        assert r_fr_prov.headers["x-radar-complete"] == "0"
+        assert "immutable" not in r_fr_prov.headers["cache-control"]
+        assert read_png(r_fr_prov.content)[pyp, pxp] == 4
+
+        r_it_prov = client.get(f"/v1/radar/europe/tiles/{EPOCH}/{ZOOM}/{xr}/{yr}.png")
+        assert r_it_prov.status_code == 200
+        assert r_it_prov.headers["x-radar-complete"] == "0"
+        assert read_png(r_it_prov.content)[pyr, pxr] == 0  # transparent outside France until OPERA arrives
+
+        # OPERA arrives ~2 min later: stamp changes, tile becomes complete and immutable, Italy shows lowered OPERA (6 -> 5).
+        radars["europe"].store.save(europe_frame((PARIS, 6), (ROME, 6), end=END))
+        assert merged.is_complete(EPOCH) is True
+        assert merged.stamp(EPOCH) != provisional_stamp
+
+        r_fr_done = client.get(f"/v1/radar/europe/tiles/{EPOCH}/{ZOOM}/{xp}/{yp}.png")
+        assert r_fr_done.status_code == 200
+        assert r_fr_done.headers["x-radar-complete"] == "1"
+        assert "immutable" in r_fr_done.headers["cache-control"]
+        assert read_png(r_fr_done.content)[pyp, pxp] == 4
+
+        r_it_done = client.get(f"/v1/radar/europe/tiles/{EPOCH}/{ZOOM}/{xr}/{yr}.png")
+        assert r_it_done.status_code == 200
+        assert r_it_done.headers["x-radar-complete"] == "1"
+        assert "immutable" in r_it_done.headers["cache-control"]
+        assert read_png(r_it_done.content)[pyr, pxr] == 5

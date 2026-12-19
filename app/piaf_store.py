@@ -119,7 +119,7 @@ class PiafStore:
                 continue
         return None
 
-    def save(self, run: datetime, steps: list[LatLonGrid]) -> float:
+    def save(self, run: datetime, steps: list[LatLonGrid], checked_at: float | None = None) -> float:
         """Range un run (écriture atomique) et rend sa date de modification, qui vaut « vérifié maintenant »."""
         self.directory.mkdir(parents=True, exist_ok=True)
         epoch = int(run.timestamp())
@@ -132,13 +132,15 @@ class PiafStore:
                 handle, geometry=np.array([first.lat0, first.lon0, first.dlat, first.dlon], dtype=np.float64), **arrays
             )
         os.replace(tmp, target)
+        if checked_at is not None:
+            os.utime(target, (checked_at, checked_at))
         return target.stat().st_mtime
 
-    def touch(self, epoch: int) -> float | None:
+    def touch(self, epoch: int, checked_at: float | None = None) -> float | None:
         """Dit aux autres processus que ce run est toujours le plus récent publié ; rend la date posée."""
         path = self._path(epoch)
         try:
-            os.utime(path, None)
+            os.utime(path, None if checked_at is None else (checked_at, checked_at))
             return path.stat().st_mtime
         except OSError:
             return None

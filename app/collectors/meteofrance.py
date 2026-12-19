@@ -149,17 +149,113 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
 
     provider_name = "meteofrance-nowcast"
 
-    def __init__(self, client: httpx.AsyncClient, cache: CacheStore, settings: Settings) -> None:
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        cache: CacheStore,
+        settings: Settings,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
         super().__init__(client, cache, settings)
         self._run: PiafRun | None = None
         self._lock = asyncio.Lock()
         # Serialize GRIB2 decoding across steps to cap peak memory within the container budget.
         self._decode_lock = asyncio.Lock()
         self._refresh: asyncio.Task[None] | None = None
+        self._custom_clock = clock is not None
+        self._clock: Callable[[], float] = clock if clock is not None else time.time
         # Le run rangé sur disque : les deux processus de la passerelle n'en téléchargent qu'un (voir `app/piaf_store.py`).
         self._store = self._open_store(settings)
         # Appelé avec chaque run nouveau pour ce processus (téléchargé ou relu sur disque) : pré-rendu des tuiles (`app/tile_store.py`).
         self.on_new_run: Callable[[PiafRun], None] | None = None
+
+    def enabled(self) -> bool:
+        """Vrai si la clé Météo-France est configurée pour PIAF."""
+        return self._auth_headers() is not None
+
+    def _probe_interval_seconds(self, current: PiafRun | None, now: datetime, now_ts: float) -> float:
+        """Cadence de vérification : rapide pendant la fenêtre de publication attendue, lente (`piaf_ttl_seconds`) sinon."""
+        if current is None:
+            return 0.0
+        latest_candidate = piaf_run_candidates(now, self._settings.piaf_publish_delay_minutes, count=1)[0]
+        if latest_candidate <= current.run:
+            return float(self._settings.piaf_ttl_seconds)
+        expected_at = (latest_candidate + timedelta(minutes=self._settings.piaf_publish_delay_minutes)).timestamp()
+        since_expected = now_ts - expected_at
+        if 0.0 <= since_expected <= self._settings.piaf_probe_window_seconds:
+            return float(self._settings.piaf_probe_interval_seconds)
+        return float(self._settings.piaf_ttl_seconds)
+
+    def _is_refresh_due(self, current: PiafRun | None, now: datetime, now_ts: float) -> bool:
+        """Vrai s'il n'y a aucun run en mémoire ou si le dernier contrôle est assez ancien pour sonder un nouveau run."""
+        if current is None:
+            return True
+        interval = self._probe_interval_seconds(current, now, now_ts)
+        return (now_ts - current.loaded_at) >= interval
+
+    async def _adopt_newer_from_disk(self, current: PiafRun | None) -> PiafRun | None:
+        """Adopte sans réseau un run strictement plus récent déjà écrit sur disque par l'autre processus."""
+        if self._store is None:
+            return None
+        newest = await asyncio.to_thread(self._store.newest)
+        if newest is None:
+            return None
+        epoch, checked = newest
+        if current is not None and epoch <= epoch_of(current.run):
+            return None
+        loaded = await asyncio.to_thread(self._store.load, epoch, self._settings.piaf_steps)
+        if loaded is None:
+            return None
+        steps, checked = loaded
+        self._run = PiafRun(run=datetime.fromtimestamp(epoch, tz=UTC), steps=steps, loaded_at=checked)
+        if self.on_new_run is not None:
+            try:
+                self.on_new_run(self._run)
+            except Exception:
+                log.exception("PIAF : pré-rendu des tuiles non lancé")
+        return self._run
+
+    async def poll_once(self, now: datetime | None = None) -> bool:
+        """Un passage de la tâche de fond : adopte le disque si plus récent, sinon sonde quand la fenêtre de publication est due.
+
+        Retourne vrai si un nouveau run a été chargé (téléchargé ou repris du disque). Un 404 d'attente sur un run non publié
+        ne compte pas comme un échec de circuit breaker tant qu'un run précédent reste disponible.
+        """
+        headers = self._auth_headers()
+        if headers is None or await self._cache.ais_circuit_open(self.provider_name):
+            return False
+        ref_now = now or datetime.fromtimestamp(self._clock(), tz=UTC)
+        now_ts = ref_now.timestamp() if self._custom_clock else self._clock()
+        before = self.current_run()
+        adopted = await self._adopt_newer_from_disk(before)
+        if adopted is not None:
+            return True
+        current = self.current_run()
+        if not self._is_refresh_due(current, ref_now, now_ts):
+            return False
+        try:
+            loaded = await self._load(headers, ref_now, seen=current)
+        except (httpx.HTTPError, ValueError) as exc:
+            err_msg = redact_secret(str(exc), self._settings)
+            await self._cache.arecord_failure(
+                self.provider_name,
+                err_msg,
+                self._settings.circuit_fail_threshold,
+                self._settings.circuit_cooldown_seconds,
+            )
+            log.warning("sondage PIAF en échec : %s", err_msg)
+            return False
+        if loaded is not current:
+            await self._cache.arecord_success(self.provider_name)
+            return True
+        return False
+
+    async def run_forever(self) -> None:
+        """Tâche de fond : vérifie la fenêtre de publication toutes les <= 15 s (aucune requête réseau hors créneau dû)."""
+        sleep_s = min(15, self._settings.piaf_probe_interval_seconds)
+        while True:
+            await self.poll_once()
+            await asyncio.sleep(sleep_s)
 
     @staticmethod
     def _open_store(settings: Settings) -> PiafStore | None:
@@ -191,9 +287,14 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
 
         Ne lève jamais : retourne le run en mémoire encore utilisable, ou None en cas d'indisponibilité.
         """
-        ref_now = now or datetime.now(tz=UTC)
+        ref_now = now or datetime.fromtimestamp(self._clock(), tz=UTC)
+        now_ts = ref_now.timestamp() if self._custom_clock else self._clock()
         current = self.current_run()
-        age = (time.time() - current.loaded_at) if current is not None else None
+        if current is not None:
+            adopted = await self._adopt_newer_from_disk(current)
+            if adopted is not None:
+                current = adopted
+        age = (now_ts - current.loaded_at) if current is not None else None
 
         needs_newer_epoch = False
         if (
@@ -210,7 +311,7 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
                 needs_newer_epoch = True
 
         # Cas rapide : un run frais est déjà en mémoire et couvre la demande.
-        if current is not None and age is not None and age < self._settings.piaf_ttl_seconds and not needs_newer_epoch:
+        if current is not None and not self._is_refresh_due(current, ref_now, now_ts) and not needs_newer_epoch:
             return current
 
         fallback = (
@@ -325,8 +426,9 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
         """
         current = self._run
         if current is not None:
-            age = time.time() - current.loaded_at
-            if age < self._settings.piaf_ttl_seconds:
+            now_ts = now.timestamp() if self._custom_clock else self._clock()
+            age = now_ts - current.loaded_at
+            if not self._is_refresh_due(current, now, now_ts):
                 return current
             if age < self._settings.piaf_grid_max_stale_seconds:
                 if self._refresh is None or self._refresh.done():
@@ -359,17 +461,20 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             if self._store is None:
                 return await self._download_latest(headers, now)
             async with self._store.exclusive():
+                now_ts = now.timestamp() if self._custom_clock else self._clock()
                 shared = await self._adopt_from_disk(seen)
-                if shared is not None and time.time() - shared.loaded_at < self._settings.piaf_ttl_seconds:
-                    return shared  # téléchargé ou vérifié il y a moins d'un délai par l'autre processus : rien à redemander
+                effective_interval = self._probe_interval_seconds(shared, now, now_ts)
+                if shared is not None and now_ts - shared.loaded_at < effective_interval:
+                    return shared  # téléchargé ou vérifié assez récemment par l'autre processus : rien à redemander
                 before = self._run
                 run = await self._download_latest(headers, now)
+                checked_arg = now_ts if self._custom_clock else None
                 try:
                     if run is not before:
-                        checked = await asyncio.to_thread(self._store.save, run.run, run.steps)
+                        checked = await asyncio.to_thread(self._store.save, run.run, run.steps, checked_arg)
                         await asyncio.to_thread(self._store.purge)
                     else:
-                        checked = await asyncio.to_thread(self._store.touch, epoch_of(run.run))  # still latest published
+                        checked = await asyncio.to_thread(self._store.touch, epoch_of(run.run), checked_arg)  # still latest published
                     if checked is not None:
                         run.loaded_at = checked  # notre propre écriture n'est pas une vérification de l'autre processus
                 except OSError as exc:  # disque plein ou illisible : ce processus sert son run, l'autre téléchargera le sien

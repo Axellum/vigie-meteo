@@ -214,12 +214,15 @@ def prerender_merged(prerenderer: Prerenderer, merged: MergedEurope, epoch: int)
 
 
 def prerender_france_frame(prerenderer: Prerenderer, radar: RadarCollector, merged: MergedEurope | None, frame: RadarFrame, stamp: int) -> None:
-    """Une nouvelle image de la métropole : ses tuiles, et celles de l'image d'Europe de la même date (si OPERA l'a déjà)."""
+    """Une nouvelle image de la métropole : ses tuiles, et celles de l'image d'Europe (complète si OPERA est là, provisoire sinon)."""
     prerender_radar(prerenderer, radar, frame, stamp)
     if merged is not None:
-        for epoch in merged.europe.store.epochs():
-            if abs(epoch - frame.epoch) <= MAX_EPOCH_GAP_S:
+        matched = [epoch for epoch in merged.europe.store.epochs() if abs(epoch - frame.epoch) <= MAX_EPOCH_GAP_S]
+        if matched:
+            for epoch in matched:
                 prerender_merged(prerenderer, merged, epoch)
+        else:
+            prerender_merged(prerenderer, merged, frame.epoch)
 
 
 def create_app(
@@ -328,6 +331,7 @@ def create_app(
         pearp_task = asyncio.create_task(pearp.run_forever()) if pearp.enabled() and own_client else None
 
         purge_task = asyncio.create_task(purge_cache_forever(cache, cfg)) if own_client else None
+        piaf_task = asyncio.create_task(now_collector.run_forever()) if now_collector.enabled() and own_client else None
 
         if own_client and tiles.enabled:
             await run_in_threadpool(tiles.drop_other_styles)
@@ -354,7 +358,7 @@ def create_app(
         try:
             yield
         finally:
-            for task in (pearome_task, pearp_task, aromeom_task, forests_task, purge_task):
+            for task in (pearome_task, pearp_task, aromeom_task, forests_task, purge_task, piaf_task):
                 if task is not None:
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
@@ -1035,6 +1039,13 @@ def create_app(
         png = await run_in_threadpool(tiles.fetch, tiles.radar_tile(radar.area.slug, epoch, stamp, z, x, y), draw)
         if png is None:
             raise HTTPException(status_code=404, detail="Image radar inconnue ou déjà purgée.")
+        if isinstance(radar, MergedEurope):
+            complete = await run_in_threadpool(radar.is_complete, epoch)
+            headers = {
+                "Cache-Control": "public, max-age=86400, immutable" if complete else "public, max-age=60",
+                "X-Radar-Complete": "1" if complete else "0",
+            }
+            return Response(content=png, media_type="image/png", headers=headers)
         return Response(content=png, media_type="image/png", headers={"Cache-Control": "public, max-age=86400, immutable"})
 
     @app.get("/v1/radar/frames", response_model=RadarFramesResponse, tags=["Radar"])
