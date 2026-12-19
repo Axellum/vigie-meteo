@@ -28,8 +28,9 @@ _MAX_VALID_MM_5MIN = 500.0
 _MIN_WET_MM_5MIN = np.float32(0.0083)
 # Échelle log1p(mm/h / 0,1) de l'interpolation bilinéaire des zooms fins (la pluie varie plutôt en rapport qu'en écart).
 _LOG_THRESHOLDS = np.log1p(np.asarray(THRESHOLDS_MM_H, dtype=np.float32) * np.float32(10.0))
-# Rayon (en mailles) autour du centre d'un pic local isolé où l'on garde au moins la classe du pic.
-_PEAK_CORE_RADIUS_SQ = np.float32(0.35 * 0.35)
+# Cœur (en mailles) et rayon extérieur du cône amorti autour d'un nœud local isolé aux zooms fins (z >= 7).
+_PEAK_CORE_RADIUS_SQ = np.float32(0.18 * 0.18)
+_PEAK_CONE_RADIUS = 0.65
 
 
 def grid_bounds(grid: LatLonGrid) -> tuple[float, float, float, float]:
@@ -132,8 +133,9 @@ def piaf_tile_png(grid: LatLonGrid, z: int, x: int, y: int) -> bytes:
         v_top = horiz[lj0]
         bilin_log = v_top + wy * (horiz[lj1] - v_top)
 
-        # Garde le cœur (r <= 0,35 maille avant écrêtage) des pics isolés (1x1 ou 1x2 sur classes natives >= 2),
-        # uniquement sur les pixels déjà humides (`bilin_log >= _LOG_THRESHOLDS[0]`) pour conserver la surface mouillée.
+        # Garde le cœur des pics isolés (1x1 ou doublet 8-connexe, classe native >= 2) avec un profil conique amorti
+        # vers le bilinéaire (anneaux 6-7-8 autour du 9) et une boîte cœur calée sur le pas pixel à z=7/8, uniquement
+        # sur les pixels déjà humides (`bilin_log >= _LOG_THRESHOLDS[0]`) et avant écrêtage des coordonnées.
         pa, pb = max(0, ja - 2), min(nj, jb + 2)
         qa, qb = max(0, ia - 2), min(ni, ib + 2)
         cls_ext = classify_mm_5min(grid.values[pa:pb, qa:qb])
@@ -148,18 +150,43 @@ def piaf_tile_png(grid: LatLonGrid, z: int, x: int, y: int) -> bytes:
             )
             is_peak = _isolated_peak_mask(cls_pad, 2, 2 + bh, 2, 2 + bw)
             if is_peak is not None:
-                jn = np.clip(np.rint(fj_raw).astype(np.int64), 0, nj - 1)
-                in_ = np.clip(np.rint(fi_raw).astype(np.int64), 0, ni - 1)
-                ljn = jn - ja
-                lin = in_ - ia
-                # Compute distance from unclipped (fj_raw, fi_raw) so border clamping never widens the 0.35-cell disk.
-                dy2 = (fj_raw - jn).astype(np.float32) ** 2
-                dx2 = (fi_raw - in_).astype(np.float32) ** 2
-                d2 = dy2[:, None] + dx2[None, :]
-                peak_mask = is_peak[np.ix_(ljn, lin)] & (d2 <= _PEAK_CORE_RADIUS_SQ) & (bilin_log >= _LOG_THRESHOLDS[0])
-                if peak_mask.any():
-                    nn_vals = log_sub[np.ix_(ljn, lin)]
-                    bilin_log = np.where(peak_mask, np.maximum(bilin_log, nn_vals), bilin_log)
+                p00 = is_peak[np.ix_(lj0, li0)]
+                p01 = is_peak[np.ix_(lj0, li1)]
+                p10 = is_peak[np.ix_(lj1, li0)]
+                p11 = is_peak[np.ix_(lj1, li1)]
+                wet_mask = bilin_log >= _LOG_THRESHOLDS[0]
+                any_peak = (p00 | p01 | p10 | p11) & wet_mask
+                if any_peak.any():
+                    hy, hx = np.nonzero(any_peak)
+                    r_core = float(np.sqrt(float(_PEAK_CORE_RADIUS_SQ)))
+                    r_cone = max(_PEAK_CONE_RADIUS, r_core + 1e-6)
+                    sx = float(px_dlon / grid.dlon)
+                    sy_all = np.abs(lat_edges[rj] - lat_edges[rj + 1]) / grid.dlat
+                    sy_h = sy_all[hy]
+                    fj_h = fj_raw[hy]
+                    fi_h = fi_raw[hx]
+                    base_h = bilin_log[hy, hx]
+                    best_h = base_h.copy()
+                    for pm, r_idx, lj_c, c_idx, li_c in (
+                        (p00, j0, lj0, i0, li0),
+                        (p01, j0, lj0, i1, li1),
+                        (p10, j1, lj1, i0, li0),
+                        (p11, j1, lj1, i1, li1),
+                    ):
+                        m_sub = pm[hy, hx]
+                        if not m_sub.any():
+                            continue
+                        # Unclipped distance (fj_raw, fi_raw) so border clamping never widens the cone outside the grid.
+                        dy = np.abs(fj_h - r_idx[hy])
+                        dx = np.abs(fi_h - c_idx[hx])
+                        dist = np.hypot(dx, dy)
+                        in_px_box = (dx <= 0.505 * sx) & (dy <= 0.505 * sy_h)
+                        w = np.clip((r_cone - dist) / (r_cone - r_core), 0.0, 1.0)
+                        w = np.where(in_px_box, 1.0, w).astype(np.float32)
+                        peak_vals = log_sub[lj_c[hy], li_c[hx]]
+                        cand = base_h + w * (peak_vals - base_h)
+                        best_h = np.where(m_sub, np.maximum(best_h, cand), best_h)
+                    bilin_log[hy, hx] = best_h
 
         classes_sub = np.searchsorted(_LOG_THRESHOLDS, bilin_log, side="right").astype(np.uint8)
         if not classes_sub.any():

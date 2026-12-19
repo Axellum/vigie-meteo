@@ -559,10 +559,17 @@ def test_routes_serve_the_overseas_areas_and_keep_the_old_ones(tmp_path: Path) -
             assert sources[name]["status"] == "unavailable"
 
 
-def test_isolated_class_9_cell_preserves_peak_at_z10_without_affecting_edges() -> None:
-    from app.radar_grid import _sample_bilinear, tile_lonlat
+def test_isolated_class_9_cell_preserves_peak_with_conical_profile_and_8_neighbor_ridges() -> None:
+    from app.radar_grid import (
+        _CLASS_TO_LOG,
+        _LOG_THRESHOLDS,
+        _isolated_peak_mask,
+        _sample_bilinear,
+        tile_lonlat,
+    )
     from app.radar_world import EUROPE
 
+    r_core, r_cone = 0.18, 0.65
     classes = np.zeros((SIZE, SIZE), dtype=np.uint8)
     x, y = project(*PARIS)
     col, row = int(x // PIXEL_M), int((TOP_M - y) // PIXEL_M)
@@ -571,16 +578,47 @@ def test_isolated_class_9_cell_preserves_peak_at_z10_without_affecting_edges() -
     tx, ty, _, _ = place_in_tile(*PARIS, 10)
     image = read_png(tile_png(frame, 10, tx, ty))
 
+    # 1. Exact pixel-for-pixel match with the conical convex blend at z=10, preserving intermediate rings 6, 7, 8.
     lon_grid, lat_grid = tile_lonlat(10, tx, ty)
     px, py = project(lat_grid, lon_grid)
     base_img, _ = _sample_bilinear(classes, METROPOLE, px, py, preserve_peaks=False)
-    dist = np.hypot(px / PIXEL_M - (col + 0.5), (TOP_M - py) / PIXEL_M - (row + 0.5))
-    expected = np.where((dist <= 0.35) & (base_img > 0), np.uint8(9), base_img)
-    assert int((expected == 9).sum()) >= 4
+    dx = np.abs(px / PIXEL_M - (col + 0.5))
+    dy = np.abs((TOP_M - py) / PIXEL_M - (row + 0.5))
+    dist = np.hypot(dx, dy)
+    bilin_log = np.where((dx < 1.0) & (dy < 1.0), (1.0 - dx) * (1.0 - dy) * float(_CLASS_TO_LOG[9]), 0.0)
+    w = np.clip((r_cone - dist) / (r_cone - r_core), 0.0, 1.0)
+    cone_log = np.where(
+        bilin_log >= float(_LOG_THRESHOLDS[0]),
+        bilin_log + w * (float(_CLASS_TO_LOG[9]) - bilin_log),
+        bilin_log,
+    )
+    expected = np.searchsorted(_LOG_THRESHOLDS, cone_log.astype(np.float32), side="right").astype(np.uint8)
+    assert int((expected == 9).sum()) >= 3
+    for ring_cls in (6, 7, 8, 9):
+        assert int((image == ring_cls).sum()) > 0, f"missing intermediate class-{ring_cls} ring around class-9 core"
+    adjacent_to_9 = np.unique(np.concatenate([np.roll(image, k, axis=h)[image == 9] for k in (-1, 1) for h in (0, 1)]))
+    assert int(adjacent_to_9.min()) >= 7
     assert np.array_equal(image, expected)
     assert np.array_equal(image > 0, base_img > 0)
 
-    # Weak isolated class-1 cell never widens wet surface at z=7..10.
+    # 2. Pixel-step-relative core at z=7 and z=8: >= 99/100 isolated class-9 cells hit class 9 without blinking.
+    for z in (7, 8):
+        zx, zy, _, _ = place_in_tile(*PARIS, z)
+        hits = 0
+        for dr in range(10):
+            for dc in range(10):
+                grid_100 = np.zeros((SIZE, SIZE), dtype=np.uint8)
+                grid_100[row + dr, col + dc] = 9
+                fr_100 = RadarFrame(end=END, classes=grid_100)
+                peak_seen = max(
+                    int(read_png(tile_png(fr_100, z, zx + ox, zy + oy)).max())
+                    for ox in (-1, 0, 1)
+                    for oy in (-1, 0, 1)
+                )
+                hits += int(peak_seen == 9)
+        assert hits >= 99, f"radar z={z} hit rate {hits}/100 < 99/100"
+
+    # 3. Weak isolated class-1 cell never widens wet surface at z=7..10.
     weak = np.zeros((SIZE, SIZE), dtype=np.uint8)
     weak[row, col] = 1
     weak_frame = RadarFrame(end=END, classes=weak)
@@ -592,7 +630,7 @@ def test_isolated_class_9_cell_preserves_peak_at_z10_without_affecting_edges() -
         weak_got = read_png(tile_png(weak_frame, z, zx, zy))
         assert np.array_equal(weak_got, weak_base)
 
-    # OPERA at z <= 6 (where pool_factor is already 1 at z=6) stays pixel-for-pixel untouched.
+    # 4. OPERA at z <= 6 (where pool_factor is already 1 at z=6) stays pixel-for-pixel untouched.
     oz, ox, oy = 6, 34, 21
     olon, olat = tile_lonlat(oz, ox, oy)
     opx, opy = EUROPE.project(olat, olon)
@@ -605,12 +643,12 @@ def test_isolated_class_9_cell_preserves_peak_at_z10_without_affecting_edges() -
     assert int(obase[orow, ocol]) < 9
     assert np.array_equal(read_png(tile_png(oframe, oz, ox, oy)), obase)
 
-    # 1x2 isolated doublet keeps class 9 at both cores, while 1x3 and 1x10 ridges stay pixel-for-pixel unpromoted.
+    # 5. 1x2 isolated doublet promotes both cores, while cardinal AND diagonal (45°/135°) 1x3 and 1x10 ridges stay unpromoted.
     for length, should_promote in ((2, True), (3, False), (10, False)):
-        ridge = np.zeros((20, 20), dtype=np.uint8)
+        ridge = np.zeros((24, 24), dtype=np.uint8)
         ridge[10, 5 : 5 + length] = 9
         rpx = (np.arange(length, dtype=np.float64) + 5.5) * PIXEL_M
-        rpy = np.full(length, TOP_M - 10.8 * PIXEL_M)
+        rpy = np.full(length, TOP_M - 10.6 * PIXEL_M)
         rbase, _ = _sample_bilinear(ridge, METROPOLE, rpx, rpy, preserve_peaks=False)
         rgot, _ = _sample_bilinear(ridge, METROPOLE, rpx, rpy, preserve_peaks=True)
         if should_promote:
@@ -618,7 +656,16 @@ def test_isolated_class_9_cell_preserves_peak_at_z10_without_affecting_edges() -
         else:
             assert np.array_equal(rgot, rbase)
 
-    # Straight step edge (0 | 7) and 5x5 plateau stay pixel-for-pixel identical to pure bilinear interpolation.
+    for diag_len in (3, 10):
+        for sign in (1, -1):
+            diag = np.zeros((SIZE, SIZE), dtype=np.uint8)
+            for k in range(diag_len):
+                diag[row - 5 + k, col - 5 + sign * k] = 9
+            assert _isolated_peak_mask(diag, row - 8, row + 8, col - 18, col + 18) is None
+            diag_base, _ = _sample_bilinear(diag, METROPOLE, px, py, preserve_peaks=False)
+            assert np.array_equal(read_png(tile_png(RadarFrame(end=END, classes=diag), 10, tx, ty)), diag_base)
+
+    # 6. Straight step edge (0 | 7) and 5x5 plateau stay pixel-for-pixel identical to pure bilinear interpolation.
     edge = np.zeros((SIZE, SIZE), dtype=np.uint8)
     edge[:, col:] = 7
     edge_base, _ = _sample_bilinear(edge, METROPOLE, px, py, preserve_peaks=False)
