@@ -10,7 +10,7 @@ Conventions appliquées :
 from datetime import date, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 FreshnessStatus = Literal["fresh", "stale", "unavailable", "not_configured"]
 
@@ -115,6 +115,20 @@ class RadarFrameInfo(BaseModel):
 
     time: datetime = Field(..., description="Fin des 5 minutes de cumul (UTC).")
     epoch: int = Field(..., description="La même date en secondes UNIX : c'est elle qui adresse les tuiles.")
+    complete: bool = Field(
+        default=True,
+        description="Vrai quand toutes les sources de la mosaïque sont assemblées ; faux quand l'image d'Europe n'a encore que la métropole en attendant OPERA.",
+    )
+    stamp: str = Field(
+        default="",
+        description="Tampon d'adresse immuable de l'image (`{epoch}` quand complète, `{epoch}-0` quand provisoire).",
+    )
+
+    @model_validator(mode="after")
+    def _fill_stamp(self) -> "RadarFrameInfo":
+        if not self.stamp:
+            self.stamp = str(self.epoch) if self.complete else f"{self.epoch}-0"
+        return self
 
 
 class RadarLegendClass(BaseModel):

@@ -12,6 +12,7 @@ import random
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -30,8 +31,9 @@ class CacheStore:
     # Les réponses prêtes expirées sont supprimées au plus une fois par minute (à l'écriture d'une autre).
     READY_PURGE_EVERY_S = 60.0
 
-    def __init__(self, db_path: str) -> None:
+    def __init__(self, db_path: str, clock: Callable[[], float] | None = None) -> None:
         self._db_path = db_path
+        self._clock: Callable[[], float] = clock if clock is not None else (lambda: time.time())
         self._lock = threading.Lock()
         self._ready_purged_at = 0.0
         if db_path != ":memory:":
@@ -133,7 +135,7 @@ class CacheStore:
 
     def set_cache(self, cache_key: str, provider: str, payload: Any) -> float:
         """Enregistre ou met à jour une entrée en cache et retourne son horodatage UNIX."""
-        now_ts = time.time()
+        now_ts = self._clock()
         serialized = json.dumps(payload, ensure_ascii=False)
         with self._lock:
             self._conn.execute(
@@ -152,7 +154,7 @@ class CacheStore:
 
     def get_ready(self, cache_key: str, now_ts: float | None = None) -> tuple[bytes, float] | None:
         """Les octets d'une réponse prête et leur fin de validité, ou None si absente ou expirée."""
-        now_ts = time.time() if now_ts is None else now_ts
+        now_ts = self._clock() if now_ts is None else now_ts
         with self._lock:
             row = self._conn.execute(
                 "SELECT body, expires_at_ts FROM ready_responses WHERE cache_key = ? AND expires_at_ts > ?",
@@ -164,7 +166,7 @@ class CacheStore:
 
     def set_ready(self, cache_key: str, body: bytes, expires_at_ts: float) -> None:
         """Garde les octets d'une réponse jusqu'à `expires_at_ts` ; les réponses expirées partent au passage (une fois par minute)."""
-        now_ts = time.time()
+        now_ts = self._clock()
         with self._lock:
             self._conn.execute(
                 """
@@ -183,7 +185,7 @@ class CacheStore:
 
         Au-delà de `METEO_MAX_STALE_SECONDS` une entrée ne peut plus être servie, même en panne de la source : elle ne sert plus à rien.
         """
-        cutoff = time.time() - max_age_seconds
+        cutoff = self._clock() - max_age_seconds
         marks = ",".join("?" for _ in keep_providers)
         sql = "DELETE FROM cache_entries WHERE updated_at_ts < ?" + (f" AND provider NOT IN ({marks})" if marks else "")
         with self._lock:
@@ -193,7 +195,7 @@ class CacheStore:
 
     def is_circuit_open(self, provider: str) -> bool:
         """Indique si le circuit breaker d'un fournisseur est actuellement ouvert."""
-        now_ts = time.time()
+        now_ts = self._clock()
         with self._lock:
             row = self._conn.execute(
                 "SELECT open_until_ts FROM circuit_state WHERE provider = ?",
@@ -205,7 +207,7 @@ class CacheStore:
 
     def record_success(self, provider: str) -> None:
         """Réinitialise le compteur d'échecs d'un fournisseur après un appel réussi."""
-        now_ts = time.time()
+        now_ts = self._clock()
         with self._lock:
             self._conn.execute(
                 """
@@ -229,7 +231,7 @@ class CacheStore:
         cooldown_seconds: int,
     ) -> None:
         """Incrémente les échecs et ouvre le circuit breaker si le seuil est atteint."""
-        now_ts = time.time()
+        now_ts = self._clock()
         with self._lock:
             row = self._conn.execute(
                 "SELECT fail_count FROM circuit_state WHERE provider = ?",
@@ -253,7 +255,7 @@ class CacheStore:
 
     def get_provider_state(self, provider: str) -> dict[str, Any]:
         """Retourne l'état synthétique d'un fournisseur pour `/v1/health`."""
-        now_ts = time.time()
+        now_ts = self._clock()
         with self._lock:
             row = self._conn.execute(
                 "SELECT fail_count, open_until_ts, last_success_ts, last_error FROM circuit_state WHERE provider = ?",

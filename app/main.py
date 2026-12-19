@@ -97,7 +97,7 @@ from app.models import (
 )
 from app.piaf_grid import grid_bounds, piaf_tile_png
 from app.quota import SharedQuota
-from app.radar_grid import AREAS, MAX_ZOOM, METROPOLE, MIN_ZOOM, TRANSPARENT_TILE, RadarFrame, legend, tile_png
+from app.radar_grid import AREAS, MAX_ZOOM, METROPOLE, MIN_ZOOM, RadarFrame, legend, tile_png
 from app.radar_merge import MAX_EPOCH_GAP_S, MergedEurope
 from app.radar_nowcast import ATTRIBUTION as NOWCAST_ATTRIBUTION
 from app.radar_nowcast import ISLANDS as NOWCAST_ISLANDS
@@ -199,27 +199,30 @@ def prerender_latest_radar(prerenderer: Prerenderer, radar: RadarCollector) -> N
 
 
 def prerender_merged(prerenderer: Prerenderer, merged: MergedEurope, epoch: int) -> None:
-    """Pré-rendu des tuiles fusionnées d'une image d'Europe, dès qu'elle est servie (OPERA et la lame d'eau de sa date sont là)."""
-    stamp = merged.stamp(epoch)
-    if stamp is None or epoch not in merged.epochs():
+    """Pré-rendu des tuiles fusionnées d'une image d'Europe à partir d'un snapshot atomique décodé."""
+    resolved = merged.resolve_served(epoch)
+    if resolved is None:
         return
     prerenderer.radar_frame(
         merged.area.slug,
         epoch,
-        stamp,
-        lambda z, x, y: merged.tile(epoch, z, x, y) or TRANSPARENT_TILE,
+        resolved.stamp,
+        resolved.tile,
         merged.area.bounds,
         keep=lambda kept, written: merged.stamp(kept) == written,
     )
 
 
 def prerender_france_frame(prerenderer: Prerenderer, radar: RadarCollector, merged: MergedEurope | None, frame: RadarFrame, stamp: int) -> None:
-    """Une nouvelle image de la métropole : ses tuiles, et celles de l'image d'Europe de la même date (si OPERA l'a déjà)."""
+    """Une nouvelle image de la métropole : ses tuiles, et celles de l'image d'Europe (complète si OPERA est là, provisoire sinon)."""
     prerender_radar(prerenderer, radar, frame, stamp)
     if merged is not None:
-        for epoch in merged.europe.store.epochs():
-            if abs(epoch - frame.epoch) <= MAX_EPOCH_GAP_S:
+        matched = [epoch for epoch in merged.europe.store.epochs() if abs(epoch - frame.epoch) <= MAX_EPOCH_GAP_S]
+        if matched:
+            for epoch in matched:
                 prerender_merged(prerenderer, merged, epoch)
+        else:
+            prerender_merged(prerenderer, merged, frame.epoch)
 
 
 def create_app(
@@ -295,42 +298,29 @@ def create_app(
             views["europe"] = merged
         app_instance.state.radar_views = views
         app_instance.state.radar = radars[METROPOLE.slug]
-        radar_tasks = [
-            asyncio.create_task(radar.run_forever())
-            for slug, radar in radars.items()
-            if (slug in wanted or slug in world_wanted) and radar.enabled() and own_client
-        ]
 
         aromepi_dir = Path(cfg.aromepi_dir) if cfg.aromepi_dir else Path(cfg.db_path).resolve().parent / "aromepi"
         aromepi_store = AromePiStore(aromepi_dir, keep_runs=cfg.aromepi_keep_runs)
         aromepi = AromePiCollector(client, aromepi_store, cfg)
         app_instance.state.aromepi = aromepi
-        aromepi_task = asyncio.create_task(aromepi.run_forever()) if aromepi.enabled() and own_client else None
 
         aromeom_dir = Path(cfg.aromeom_dir) if cfg.aromeom_dir else Path(cfg.db_path).resolve().parent / "aromeom"
         aromeom = AromeOmCollector(client, AromeOmStore(aromeom_dir, keep_runs=cfg.aromeom_keep_runs), cfg)
         app_instance.state.aromeom = aromeom
-        aromeom_task = asyncio.create_task(aromeom.run_forever()) if aromeom.enabled() and own_client else None
 
         dpclim = StationDailyCollector(client, cache, cfg)
         app_instance.state.dpclim = dpclim
         forests = ForestsCollector(client, cache, cfg)
         app_instance.state.forests = forests
-        forests_task = asyncio.create_task(forests.run_forever()) if forests.enabled() and own_client else None
 
         pearome_dir = Path(cfg.pearome_dir) if cfg.pearome_dir else Path(cfg.db_path).resolve().parent / "pearome"
         pearome = PeAromeCollector(client, ProbabilityStore(pearome_dir, keep_runs=cfg.pearome_keep_runs), cfg)
         app_instance.state.pearome = pearome
-        pearome_task = asyncio.create_task(pearome.run_forever()) if pearome.enabled() and own_client else None
         pearp_dir = Path(cfg.pearp_dir) if cfg.pearp_dir else Path(cfg.db_path).resolve().parent / "pearp"
         pearp = PeArpegeCollector(client, ProbabilityStore(pearp_dir, keep_runs=cfg.pearp_keep_runs), cfg)
         app_instance.state.pearp = pearp
-        pearp_task = asyncio.create_task(pearp.run_forever()) if pearp.enabled() and own_client else None
-
-        purge_task = asyncio.create_task(purge_cache_forever(cache, cfg)) if own_client else None
 
         if own_client and tiles.enabled:
-            await run_in_threadpool(tiles.drop_other_styles)
             now_collector.on_new_run = partial(prerender_piaf, prerenderer)
             for radar in radars.values():
                 if radar is europe and merged is not None:
@@ -339,6 +329,7 @@ def create_app(
                     radar.on_new_frame = partial(prerender_france_frame, prerenderer, radar, merged)
                 else:
                     radar.on_new_frame = partial(prerender_radar, prerenderer, radar)
+            await run_in_threadpool(tiles.drop_other_styles)
             # Après un redémarrage : la dernière image de chaque zone, si ses tuiles ne sont pas déjà toutes sur disque.
             for radar in radars.values():
                 if radar is europe and merged is not None:
@@ -348,13 +339,26 @@ def create_app(
                 else:
                     await run_in_threadpool(prerender_latest_radar, prerenderer, radar)
 
+        radar_tasks = [
+            asyncio.create_task(radar.run_forever())
+            for slug, radar in radars.items()
+            if (slug in wanted or slug in world_wanted) and radar.enabled() and own_client
+        ]
+        aromepi_task = asyncio.create_task(aromepi.run_forever()) if aromepi.enabled() and own_client else None
+        aromeom_task = asyncio.create_task(aromeom.run_forever()) if aromeom.enabled() and own_client else None
+        forests_task = asyncio.create_task(forests.run_forever()) if forests.enabled() and own_client else None
+        pearome_task = asyncio.create_task(pearome.run_forever()) if pearome.enabled() and own_client else None
+        pearp_task = asyncio.create_task(pearp.run_forever()) if pearp.enabled() and own_client else None
+        purge_task = asyncio.create_task(purge_cache_forever(cache, cfg)) if own_client else None
+        piaf_task = asyncio.create_task(now_collector.run_forever()) if now_collector.enabled() and own_client else None
+
         # Each uvicorn worker measures the lag of its own event loop (`meteo_api_asyncio_event_loop_lag_*`).
         lag_task = start_event_loop_lag_monitor()
         app_instance.state.event_loop_lag_task = lag_task
         try:
             yield
         finally:
-            for task in (pearome_task, pearp_task, aromeom_task, forests_task, purge_task):
+            for task in (pearome_task, pearp_task, aromeom_task, forests_task, purge_task, piaf_task):
                 if task is not None:
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
@@ -994,8 +998,12 @@ def create_app(
 
     async def frames_of(request: Request, response: Response, slug: str) -> RadarFramesResponse:
         radar = radar_of(request, slug)
-        epochs = await run_in_threadpool(radar.store.epochs)
-        if not epochs:
+        if isinstance(radar, MergedEurope):
+            frame_items = await run_in_threadpool(radar.frames_status)
+        else:
+            raw_epochs = await run_in_threadpool(radar.store.epochs)
+            frame_items = [(e, True) for e in raw_epochs]
+        if not frame_items:
             raise HTTPException(status_code=503, detail="Aucune image radar pour l'instant.")
         area = radar.area
         response.headers["Cache-Control"] = "public, max-age=60"
@@ -1014,21 +1022,77 @@ def create_app(
             max_zoom=MAX_ZOOM,
             tile_path=tile_path,
             legend=[RadarLegendClass(**entry) for entry in legend()],
-            frames=[RadarFrameInfo(time=datetime.fromtimestamp(e, tz=UTC), epoch=e) for e in epochs],
+            frames=[
+                RadarFrameInfo(
+                    time=datetime.fromtimestamp(e, tz=UTC),
+                    epoch=e,
+                    complete=done,
+                    stamp=str(e) if done else f"{e}-0",
+                )
+                for e, done in frame_items
+            ],
         )
 
-    async def tile_of(request: Request, slug: str, epoch: int, z: int, x: int, y: int) -> Response:
+    def _parse_tile_stamp(raw_stamp: str, complete_query: int | None) -> tuple[int, int | None]:
+        want = complete_query
+        if "-" in raw_stamp:
+            epoch_part, bit_part = raw_stamp.split("-", 1)
+            if not epoch_part.isdecimal() or bit_part not in ("0", "1"):
+                raise HTTPException(status_code=422, detail="Tampon d'image radar invalide.")
+            bit = int(bit_part)
+            if want is not None and want != bit:
+                raise HTTPException(status_code=404, detail="Tampon de complétude incohérent.")
+            return int(epoch_part), bit
+        if raw_stamp.lstrip("-").isdecimal():
+            return int(raw_stamp), want
+        raise HTTPException(status_code=422, detail="Date d'image radar invalide.")
+
+    async def tile_of(
+        request: Request,
+        slug: str,
+        epoch: int,
+        z: int,
+        x: int,
+        y: int,
+        want_complete: int | None = None,
+    ) -> Response:
         radar = radar_of(request, slug)
         if not (0 <= z <= MAX_ZOOM) or not (0 <= x < 2**z) or not (0 <= y < 2**z):
             raise HTTPException(status_code=404, detail="Tuile hors de la carte.")
+        tiles: TileStore = request.app.state.tiles
+        if isinstance(radar, MergedEurope):
+            resolved = await run_in_threadpool(radar.resolve_served, epoch, want_complete)
+            if resolved is None:
+                raise HTTPException(status_code=404, detail="Image radar inconnue ou déjà purgée.")
+            png = await run_in_threadpool(
+                tiles.fetch,
+                tiles.radar_tile(radar.area.slug, epoch, resolved.stamp, z, x, y),
+                lambda: resolved.tile(z, x, y),
+            )
+            if png is None:
+                raise HTTPException(status_code=404, detail="Image radar inconnue ou déjà purgée.")
+            if resolved.complete:
+                cache_control = "public, max-age=86400, immutable"
+            elif want_complete == 0:
+                # Provisional-pinned address (`{epoch}-0` or `?complete=0`): immutable under its own provisional URL.
+                cache_control = "public, max-age=300, immutable"
+            else:
+                cache_control = "public, max-age=60"
+            return Response(
+                content=png,
+                media_type="image/png",
+                headers={
+                    "Cache-Control": cache_control,
+                    "X-Radar-Complete": "1" if resolved.complete else "0",
+                },
+            )
+        if want_complete == 0:
+            raise HTTPException(status_code=404, detail="Image radar déjà complète.")
         stamp = await run_in_threadpool(radar.store.stamp, epoch)
         if stamp is None:
             raise HTTPException(status_code=404, detail="Image radar inconnue ou déjà purgée.")
-        tiles: TileStore = request.app.state.tiles
 
         def draw() -> bytes | None:
-            if isinstance(radar, MergedEurope):
-                return radar.tile(epoch, z, x, y)
             frame = radar.store.load(epoch)
             return tile_png(frame, z, x, y) if frame is not None else None
 
@@ -1042,10 +1106,18 @@ def create_app(
         """Les images de la mosaïque radar de la métropole (lame d'eau) gardées, toutes les 5 minutes (comme `/v1/radar/france/frames`)."""
         return await frames_of(request, response, METROPOLE.slug)
 
-    @app.get("/v1/radar/tiles/{epoch}/{z}/{x}/{y}.png", tags=["Radar"], response_class=Response)
-    async def get_radar_tile(request: Request, epoch: int, z: int, x: int, y: int) -> Response:
+    @app.get("/v1/radar/tiles/{stamp}/{z}/{x}/{y}.png", tags=["Radar"], response_class=Response)
+    async def get_radar_tile(
+        request: Request,
+        stamp: str,
+        z: int,
+        x: int,
+        y: int,
+        complete: int | None = Query(default=None, ge=0, le=1),
+    ) -> Response:
         """Une tuile PNG (256 px, Web Mercator) d'une image radar de la métropole ; l'adresse contient la date, donc elle ne change jamais."""
-        return await tile_of(request, METROPOLE.slug, epoch, z, x, y)
+        epoch, want = _parse_tile_stamp(stamp, complete)
+        return await tile_of(request, METROPOLE.slug, epoch, z, x, y, want)
 
     @app.get("/v1/radar/{area}/frames", response_model=RadarFramesResponse, tags=["Radar"])
     async def get_radar_area_frames(request: Request, response: Response, area: str) -> RadarFramesResponse:
@@ -1097,10 +1169,19 @@ def create_app(
             attribution=NOWCAST_ATTRIBUTION,
         )
 
-    @app.get("/v1/radar/{area}/tiles/{epoch}/{z}/{x}/{y}.png", tags=["Radar"], response_class=Response)
-    async def get_radar_area_tile(request: Request, area: str, epoch: int, z: int, x: int, y: int) -> Response:
-        """Une tuile PNG (256 px, Web Mercator) d'une image d'une mosaïque radar ; l'adresse contient la date, donc elle ne change jamais."""
-        return await tile_of(request, area, epoch, z, x, y)
+    @app.get("/v1/radar/{area}/tiles/{stamp}/{z}/{x}/{y}.png", tags=["Radar"], response_class=Response)
+    async def get_radar_area_tile(
+        request: Request,
+        area: str,
+        stamp: str,
+        z: int,
+        x: int,
+        y: int,
+        complete: int | None = Query(default=None, ge=0, le=1),
+    ) -> Response:
+        """Une tuile PNG (256 px, Web Mercator) d'une image d'une mosaïque radar ; l'adresse contient son tampon (`{epoch}` ou `{epoch}-0` / `{epoch}-1`)."""
+        epoch, want = _parse_tile_stamp(stamp, complete)
+        return await tile_of(request, area, epoch, z, x, y, want)
 
     @app.get("/v1/forecast", tags=["Compatibilité Open-Meteo"])
     async def proxy_open_meteo_forecast(request: Request) -> JSONResponse:

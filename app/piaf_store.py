@@ -72,6 +72,32 @@ class PiafStore:
     def _path(self, epoch: int) -> Path:
         return self.directory / f"{epoch}.npz"
 
+    def _probe_path(self) -> Path:
+        return self.directory / ".probe_state"
+
+    def record_negative_probe(self, candidate_epoch: int, checked_at: float) -> None:
+        """Share a negative upstream probe (candidate run not yet published) across workers and restarts."""
+        with contextlib.suppress(OSError):
+            self.directory.mkdir(parents=True, exist_ok=True)
+            target = self._probe_path()
+            tmp = target.with_name(f".probe.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(f"{int(candidate_epoch)} {float(checked_at):.6f}\n", encoding="ascii")
+            os.replace(tmp, target)
+
+    def negative_probe(self) -> tuple[int, float] | None:
+        """Return `(candidate_epoch, checked_at)` of the latest shared negative probe, or None."""
+        try:
+            raw = self._probe_path().read_text(encoding="ascii").strip().split()
+            if len(raw) != 2:
+                return None
+            return int(raw[0]), float(raw[1])
+        except (OSError, ValueError):
+            return None
+
+    def clear_negative_probe(self) -> None:
+        with contextlib.suppress(OSError):
+            self._probe_path().unlink()
+
     @contextlib.asynccontextmanager
     async def exclusive(self) -> AsyncIterator[bool]:
         """Verrou entre processus, attendu sans bloquer la boucle. Vrai si pris ; faux si l'attente a dépassé `lock_timeout`.
@@ -119,7 +145,7 @@ class PiafStore:
                 continue
         return None
 
-    def save(self, run: datetime, steps: list[LatLonGrid]) -> float:
+    def save(self, run: datetime, steps: list[LatLonGrid], checked_at: float | None = None) -> float:
         """Range un run (écriture atomique) et rend sa date de modification, qui vaut « vérifié maintenant »."""
         self.directory.mkdir(parents=True, exist_ok=True)
         epoch = int(run.timestamp())
@@ -132,13 +158,16 @@ class PiafStore:
                 handle, geometry=np.array([first.lat0, first.lon0, first.dlat, first.dlon], dtype=np.float64), **arrays
             )
         os.replace(tmp, target)
+        if checked_at is not None:
+            os.utime(target, (checked_at, checked_at))
+        self.clear_negative_probe()
         return target.stat().st_mtime
 
-    def touch(self, epoch: int) -> float | None:
+    def touch(self, epoch: int, checked_at: float | None = None) -> float | None:
         """Dit aux autres processus que ce run est toujours le plus récent publié ; rend la date posée."""
         path = self._path(epoch)
         try:
-            os.utime(path, None)
+            os.utime(path, None if checked_at is None else (checked_at, checked_at))
             return path.stat().st_mtime
         except OSError:
             return None
