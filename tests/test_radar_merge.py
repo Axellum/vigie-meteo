@@ -339,3 +339,94 @@ def test_europe_publishes_france_early_then_completes_when_opera_arrives(tmp_pat
         assert r_it_done.headers["x-radar-complete"] == "1"
         assert "immutable" in r_it_done.headers["cache-control"]
         assert read_png(r_it_done.content)[pyr, pxr] == 5
+
+
+def test_europe_overlap_arrival_and_opera_purge_never_lie_about_completeness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When OPERA arrives while a provisional tile is being rendered, the provisional PNG must keep X-Radar-Complete: 0
+    (and never be served on the complete stamp/query); once OPERA purges the epoch after 60 min while France still keeps
+    it for 180 min, the tile route must answer 404 instead of regressing to a provisional France-only tile."""
+    from datetime import timedelta
+
+    with api_client(tmp_path) as c:
+        v: MergedEurope = c.app.state.radar_views["europe"]
+        v._now = lambda: float(EPOCH + 180)
+        opera, france = v.europe.store, v.france.store
+        france.save(france_frame((PARIS, 4)))
+        save_covered(france.directory / COVERAGE_FILE, western_coverage())
+        x, y, px, py = tile_of(*ROME)
+        bare_path = f"/v1/radar/europe/tiles/{EPOCH}/{ZOOM}/{x}/{y}.png"
+
+        tiles = c.app.state.tiles
+        fetch = tiles.fetch
+
+        def interleave(*args: object) -> bytes | None:
+            png = fetch(*args)  # type: ignore[arg-type]
+            opera.save(europe_frame((ROME, 6)))
+            return png
+
+        frames_before = c.get("/v1/radar/europe/frames").json()["frames"]
+        monkeypatch.setattr(tiles, "fetch", interleave)
+        first = c.get(bare_path)
+        assert first.status_code == 200
+        assert int(read_png(first.content)[py, px]) == 0
+        assert first.headers["x-radar-complete"] == "0"
+        assert "immutable" not in first.headers["cache-control"]
+        assert [(f["epoch"], f["complete"], f["stamp"]) for f in frames_before] == [(EPOCH, False, f"{EPOCH}-0")]
+
+        monkeypatch.setattr(tiles, "fetch", fetch)
+        frames_after = c.get("/v1/radar/europe/frames").json()["frames"]
+        assert [(f["epoch"], f["complete"], f["stamp"]) for f in frames_after] == [(EPOCH, True, str(EPOCH))]
+
+        second = c.get(bare_path)
+        assert second.status_code == 200
+        assert int(read_png(second.content)[py, px]) == 5
+        assert second.headers["x-radar-complete"] == "1"
+        assert "immutable" in second.headers["cache-control"]
+
+        pinned_complete = c.get(f"/v1/radar/europe/tiles/{EPOCH}-1/{ZOOM}/{x}/{y}.png")
+        assert pinned_complete.status_code == 200
+        assert int(read_png(pinned_complete.content)[py, px]) == 5
+        assert "immutable" in pinned_complete.headers["cache-control"]
+
+        # While a newer France frame is still provisional, its complete-pinned URLs (`-1`, `?complete=1`) must 404,
+        # while its provisional-pinned URL (`-0`, `?complete=0`) is safely immutable under its own address.
+        newer = EPOCH + 300
+        france.save(france_frame((PARIS, 4), end=END + timedelta(seconds=300)))
+        assert c.get(f"/v1/radar/europe/tiles/{newer}-1/{ZOOM}/{x}/{y}.png").status_code == 404
+        assert c.get(f"/v1/radar/europe/tiles/{newer}/{ZOOM}/{x}/{y}.png?complete=1").status_code == 404
+        prov_pinned = c.get(f"/v1/radar/europe/tiles/{newer}-0/{ZOOM}/{x}/{y}.png")
+        assert prov_pinned.status_code == 200
+        assert prov_pinned.headers["x-radar-complete"] == "0"
+        assert "immutable" in prov_pinned.headers["cache-control"]
+
+        # Neighbouring timestamps within +-150 s that are not listed in frames must answer 404.
+        assert c.get(f"/v1/radar/europe/tiles/{EPOCH + 60}/{ZOOM}/{x}/{y}.png").status_code == 404
+
+        # After 60 min OPERA purges EPOCH while France (180 min) still holds it: EPOCH leaves frames and must 404.
+        v._now = lambda: float(EPOCH + 3610)
+        opera.save(europe_frame(end=END + timedelta(seconds=3600)))
+        opera.purge(EPOCH + 3610)
+        france.purge(EPOCH + 3610)
+        assert EPOCH not in v.epochs()
+        assert c.get(bare_path).status_code == 404
+
+
+def test_europe_corrupt_opera_file_is_never_marked_complete(tmp_path: Path) -> None:
+    """An unreadable OPERA file on disk must never mark a France-only fallback tile as complete or immutable."""
+    with api_client(tmp_path) as c:
+        v: MergedEurope = c.app.state.radar_views["europe"]
+        v._now = lambda: float(EPOCH + 180)
+        v.france.store.save(france_frame((PARIS, 4)))
+        v.europe.store.save(europe_frame((ROME, 6)))
+        v.europe.store._path(EPOCH).write_bytes(b"bad")
+        assert v.europe.store.load(EPOCH) is None
+
+        x, y, px, py = tile_of(*ROME)
+        res = c.get(f"/v1/radar/europe/tiles/{EPOCH}/{ZOOM}/{x}/{y}.png")
+        assert res.status_code == 200
+        assert int(read_png(res.content)[py, px]) == 0
+        assert res.headers["x-radar-complete"] == "0"
+        assert "immutable" not in res.headers["cache-control"]
+        assert c.get(f"/v1/radar/europe/tiles/{EPOCH}-1/{ZOOM}/{x}/{y}.png").status_code == 404

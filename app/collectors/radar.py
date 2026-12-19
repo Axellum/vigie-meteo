@@ -56,7 +56,8 @@ class RadarStore:
         self.directory = Path(directory)
         self.area = area
         self.keep_seconds = keep_seconds
-        self._memory: OrderedDict[int, RadarFrame] = OrderedDict()
+        self._memory: OrderedDict[int, tuple[int, int, RadarFrame]] = OrderedDict()
+        self._valid: dict[int, tuple[int, int, bool]] = {}
         self._memory_frames = memory_frames
         self._lock = threading.Lock()
 
@@ -73,12 +74,28 @@ class RadarStore:
                 found.append(int(entry.stem))
         return sorted(found)
 
-    def stamp(self, epoch: int) -> int | None:
-        """Date d'écriture (ns) du fichier d'une image, ou None s'il n'existe plus : fait partie de la clé du cache des tuiles."""
+    def _stat_sig(self, epoch: int) -> tuple[int, int] | None:
         try:
-            return self._path(epoch).stat().st_mtime_ns
+            st = self._path(epoch).stat()
+            return st.st_mtime_ns, st.st_size
         except OSError:
             return None
+
+    def stamp(self, epoch: int) -> int | None:
+        """Date d'écriture (ns) du fichier d'une image, ou None s'il n'existe plus : fait partie de la clé du cache des tuiles."""
+        sig = self._stat_sig(epoch)
+        return sig[0] if sig is not None else None
+
+    def is_readable(self, epoch: int) -> bool:
+        """Vrai si le fichier de cette image existe et se décode en une grille valide (vérifié une seule fois par signature disque)."""
+        sig = self._stat_sig(epoch)
+        if sig is None:
+            return False
+        with self._lock:
+            cached_valid = self._valid.get(epoch)
+            if cached_valid is not None and cached_valid[:2] == sig:
+                return cached_valid[2]
+        return self.load(epoch) is not None
 
     def save(self, frame: RadarFrame) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -87,22 +104,45 @@ class RadarStore:
         try:
             tmp.write_bytes(zlib.compress(frame.classes.tobytes(), 1))
             os.replace(tmp, target)
+            sig = self._stat_sig(frame.epoch)
+            if sig is not None:
+                with self._lock:
+                    self._valid[frame.epoch] = (sig[0], sig[1], True)
+                    if frame.epoch in self._memory:
+                        self._memory[frame.epoch] = (sig[0], sig[1], frame)
+                        self._memory.move_to_end(frame.epoch)
         except BaseException:
             with contextlib.suppress(OSError):
                 tmp.unlink()
             raise
 
     def load(self, epoch: int) -> RadarFrame | None:
+        sig = self._stat_sig(epoch)
+        if sig is None:
+            with self._lock:
+                self._memory.pop(epoch, None)
+                self._valid.pop(epoch, None)
+            return None
         with self._lock:
-            if epoch in self._memory:
+            held = self._memory.get(epoch)
+            if held is not None and held[:2] == sig:
                 self._memory.move_to_end(epoch)
-                return self._memory[epoch]
+                return held[2]
+            cached_valid = self._valid.get(epoch)
+            if cached_valid is not None and cached_valid[:2] == sig and not cached_valid[2]:
+                return None
         path = self._path(epoch)
         try:
             raw = zlib.decompress(path.read_bytes())
-        except (FileNotFoundError, zlib.error):
+        except (FileNotFoundError, OSError, zlib.error):
+            with self._lock:
+                self._memory.pop(epoch, None)
+                self._valid[epoch] = (sig[0], sig[1], False)
             return None
         if len(raw) != self.area.rows * self.area.cols:
+            with self._lock:
+                self._memory.pop(epoch, None)
+                self._valid[epoch] = (sig[0], sig[1], False)
             return None
         frame = RadarFrame(
             end=datetime.fromtimestamp(epoch, tz=UTC),
@@ -110,10 +150,12 @@ class RadarStore:
             area=self.area,
         )
         with self._lock:
-            if epoch in self._memory:
+            self._valid[epoch] = (sig[0], sig[1], True)
+            existing = self._memory.get(epoch)
+            if existing is not None and existing[:2] == sig:
                 self._memory.move_to_end(epoch)
-                return self._memory[epoch]
-            self._memory[epoch] = frame
+                return existing[2]
+            self._memory[epoch] = (sig[0], sig[1], frame)
             while len(self._memory) > self._memory_frames:
                 self._memory.popitem(last=False)
             return frame
@@ -128,6 +170,7 @@ class RadarStore:
                     removed += 1
                 with self._lock:
                     self._memory.pop(epoch, None)
+                    self._valid.pop(epoch, None)
         if self.directory.is_dir():
             for stale in self.directory.glob("*.tmp"):
                 with contextlib.suppress(OSError):
