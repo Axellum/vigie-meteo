@@ -17,10 +17,12 @@ import numpy as np
 import pytest
 
 from app.radar_grid import (
+    ANTILLES,
     METROPOLE,
     TILE,
     RadarArea,
     RadarFrame,
+    pool_factor,
     sample_classes,
     tile_lonlat,
     tile_png,
@@ -340,6 +342,96 @@ def test_bilinear_interpolation_uses_log_scale_not_linear() -> None:
     lat_mid, lon_mid = _invert_project(area, c0 * _METROPOLE_CELL_M, _METROPOLE_TOP_M - (r0 + 0.5) * _METROPOLE_CELL_M, *PARIS)
     out_18, _ = sample_classes(frame_18, 10, np.array([[lon_mid]]), np.array([[lat_mid]]))
     assert int(out_18[0, 0]) == 4
+
+    # Horizontal step `classes[r0:, :] = 9` (north dry -> south class 9) varying vertical weight `wy`:
+    # guards `val = h0 + wy * (h1 - h0)` in `app/radar_grid.py` against linear mm/h interpolation along `wy`.
+    classes_y = np.zeros((area.rows, area.cols), dtype=np.uint8)
+    classes_y[r0:, :] = 9
+    frame_y = RadarFrame(end=END, classes=classes_y, area=area)
+    actual_y09 = []
+    for wy in (0.25, 0.50, 0.75):
+        fy = (r0 - 0.5) + wy
+        lat_y, lon_y = _invert_project(area, (c0 + 0.5) * _METROPOLE_CELL_M, _METROPOLE_TOP_M - fy * _METROPOLE_CELL_M, *PARIS)
+        out_y, inside_y = sample_classes(frame_y, 10, np.array([[lon_y]]), np.array([[lat_y]]))
+        assert bool(inside_y[0, 0])
+        actual_y09.append(int(out_y[0, 0]))
+    assert actual_y09 == [1, 4, 6]
+
+    classes_y18 = np.ones((area.rows, area.cols), dtype=np.uint8)
+    classes_y18[r0:, :] = 8
+    frame_y18 = RadarFrame(end=END, classes=classes_y18, area=area)
+    lat_ymid, lon_ymid = _invert_project(area, (c0 + 0.5) * _METROPOLE_CELL_M, _METROPOLE_TOP_M - r0 * _METROPOLE_CELL_M, *PARIS)
+    out_y18, _ = sample_classes(frame_y18, 10, np.array([[lon_ymid]]), np.array([[lat_ymid]]))
+    assert int(out_y18[0, 0]) == 4
+
+
+@pytest.mark.parametrize(
+    ("area", "zoom", "ref_point", "top_m_fixed"),
+    [
+        (ANTILLES, 7, (16.24, -61.53), 2310 * 500.0),
+        (METROPOLE, 6, PARIS, _METROPOLE_TOP_M),
+    ],
+)
+def test_pooled_zoom_block_alignment_uses_floor_not_round(
+    area: RadarArea, zoom: int, ref_point: tuple[float, float], top_m_fixed: float
+) -> None:
+    """Guard the reduced-resolution (`pool_factor == 2`) branch in `sample_classes` / `tile_png`:
+    a pooled 2x2 block `(rp, cp)` spans `[cp, cp + 1)` x `[rp, rp + 1)` in 1000 m block units, so replacing
+    `np.floor` with `np.round` (half-block shift of 500 m) or transposing/flipping pooled axes fails immediately."""
+    assert pool_factor(zoom, area.ref_lat, area.pixel_m) == 2
+    block_m = 1000.0  # 2 * 500.0 m fixed literal block size
+
+    # 1. Exact sub-block probing via sample_classes around ref_point (`+0.75` inside vs `-0.25` outside on both X and Y).
+    px0, py0 = area.project(*ref_point)
+    cp = int(float(px0) // block_m)
+    rp = int((top_m_fixed - float(py0)) // block_m)
+    classes = np.zeros((area.rows, area.cols), dtype=np.uint8)
+    classes[2 * rp : 2 * rp + 2, 2 * cp : 2 * cp + 2] = 9
+    frame = RadarFrame(end=END, classes=classes, area=area)
+
+    for u_off, v_off, expected in (
+        (0.75, 0.50, 9),  # eastern half of block `cp`: `floor` -> `cp` (9), `round` -> `cp + 1` (0)
+        (-0.25, 0.50, 0),  # 0.25 block west of `cp`: `floor` -> `cp - 1` (0), `round` -> `cp` (9)
+        (0.50, 0.75, 9),  # southern half of block `rp`: `floor` -> `rp` (9), `round` -> `rp + 1` (0)
+        (0.50, -0.25, 0),  # 0.25 block north of `rp`: `floor` -> `rp - 1` (0), `round` -> `rp` (9)
+    ):
+        lat_p, lon_p = _invert_project(
+            area,
+            (cp + u_off) * block_m,
+            top_m_fixed - (rp + v_off) * block_m,
+            *ref_point,
+        )
+        out, inside = sample_classes(frame, zoom, np.array([[lon_p]]), np.array([[lat_p]]))
+        assert bool(inside[0, 0])
+        assert int(out[0, 0]) == expected
+
+    # 2. End-to-end Web Mercator `tile_png` check at `zoom` (`z=7` on ANTILLES, `z=6` on METROPOLE):
+    # find a real pixel center whose fractional block coordinates `(u - floor(u), v - floor(v))` both exceed 0.55.
+    n = 2**zoom
+    tx = int((ref_point[1] + 180.0) / 360.0 * n)
+    ty = int((1.0 - math.asinh(math.tan(math.radians(ref_point[0]))) / math.pi) / 2.0 * n)
+    lon_g, lat_g = tile_lonlat(zoom, tx, ty)
+    px_g, py_g = area.project(lat_g, lon_g)
+    u_g = px_g / block_m
+    v_g = (top_m_fixed - py_g) / block_m
+    candidates = np.argwhere(
+        (u_g >= 2.0)
+        & (u_g < area.cols / 2 - 2)
+        & (v_g >= 2.0)
+        & (v_g < area.rows / 2 - 2)
+        & ((u_g - np.floor(u_g)) > 0.55)
+        & ((u_g - np.floor(u_g)) < 0.95)
+        & ((v_g - np.floor(v_g)) > 0.55)
+        & ((v_g - np.floor(v_g)) < 0.95)
+    )
+    assert len(candidates) > 0
+    py_idx, px_idx = (int(v) for v in candidates[0])
+    cp_t = int(math.floor(float(u_g[py_idx, px_idx])))
+    rp_t = int(math.floor(float(v_g[py_idx, px_idx])))
+    tile_classes = np.zeros((area.rows, area.cols), dtype=np.uint8)
+    tile_classes[2 * rp_t : 2 * rp_t + 2, 2 * cp_t : 2 * cp_t + 2] = 9
+    rendered = _decode_png(tile_png(RadarFrame(end=END, classes=tile_classes, area=area), zoom, tx, ty))
+    assert int(rendered[py_idx, px_idx]) == 9
 
 
 # -------------------------------------------------------------------------------------- 4. Prime meridian & fixed metre references
