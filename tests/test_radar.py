@@ -218,51 +218,47 @@ def _png_chunks(png: bytes) -> dict[bytes, bytes]:
     return chunks
 
 
-@pytest.mark.parametrize("zoom", [6, 7, 8, 10])
-def test_radar_tile_preserves_exact_palette_and_transparency_chunks(zoom: int) -> None:
+@pytest.mark.parametrize("zoom", [7, 8, 10])
+def test_radar_tile_bilinear_smooths_sharp_step_at_fine_zooms(zoom: int) -> None:
     from app.radar_grid import PALETTE
 
-    frame = frame_with_rain_at(*PARIS, cls=5, half=20)
-    x, y, _, _ = place_in_tile(*PARIS, zoom)
-    chunks = _png_chunks(tile_png(frame, zoom, x, y))
+    classes = np.zeros((SIZE, SIZE), dtype=np.uint8)
+    x, y = project(*PARIS)
+    col, row = int(x // PIXEL_M), int((TOP_M - y) // PIXEL_M)
+    classes[row - 16 : row + 17, col : col + 20] = 7
+    frame = RadarFrame(end=END, classes=classes)
+    tx, ty, _, _ = place_in_tile(*PARIS, zoom)
+    png = tile_png(frame, zoom, tx, ty)
+    unique = set(np.unique(read_png(png)).tolist())
+    # Le bord se fond par des classes intermédiaires (à la maille la plus proche, il n'y aurait que 0 et 7), sans dépasser la pluie.
+    assert 7 in unique and unique & {1, 2, 3, 4, 5, 6}, f"z={zoom} : {unique}"
+    assert max(unique) == 7
+    # La tuile interpolée reste un PNG 8 bits à palette, avec la même palette et la même transparence.
+    chunks = _png_chunks(png)
+    assert chunks[b"IHDR"][8:10] == bytes((8, 3))
     assert chunks[b"PLTE"] == b"".join(bytes(c[:3]) for c in PALETTE)
     assert chunks[b"tRNS"] == bytes(c[3] for c in PALETTE)
 
 
-def test_radar_pool_factor_aligns_z6_and_z7_to_mercator_pixel_footprint() -> None:
-    assert pool_factor(6) == 4
-    assert pool_factor(7) == 2
-    assert pool_factor(8) == 1
-    assert pool_factor(10) == 1
+def test_radar_tile_interpolates_only_where_the_image_is_not_reduced() -> None:
+    # La même marche (sec | classe 7) à tous les zooms : des classes intermédiaires n'apparaissent qu'aux zooms où l'image n'est
+    # pas réduite (`pool_factor` = 1 : z >= 7 pour la métropole) ; ailleurs, chaque bloc garde sa classe maximale (0 ou 7).
+    classes = np.zeros((SIZE, SIZE), dtype=np.uint8)
+    x, y = project(*PARIS)
+    col, row = int(x // PIXEL_M), int((TOP_M - y) // PIXEL_M)
+    classes[row - 16 : row + 17, col : col + 20] = 7
+    frame = RadarFrame(end=END, classes=classes)
+    smoothed = set()
+    for zoom in range(3, 11):
+        tx, ty, _, _ = place_in_tile(*PARIS, zoom)
+        unique = set(np.unique(read_png(tile_png(frame, zoom, tx, ty))).tolist())
+        assert 7 in unique, f"z={zoom} : {unique}"
+        if unique & {1, 2, 3, 4, 5, 6}:
+            smoothed.add(zoom)
+    assert smoothed == {z for z in range(3, 11) if pool_factor(z) == 1} == set(range(7, 11))
 
 
 @pytest.mark.parametrize("zoom", [8, 10])
-def test_radar_tile_bilinear_smooths_sharp_step_at_fine_zooms(zoom: int) -> None:
-    classes = np.zeros((SIZE, SIZE), dtype=np.uint8)
-    x, y = project(*PARIS)
-    col, row = int(x // PIXEL_M), int((TOP_M - y) // PIXEL_M)
-    classes[row - 16 : row + 17, col : col + 20] = 7
-    frame = RadarFrame(end=END, classes=classes)
-    tx, ty, _, _ = place_in_tile(*PARIS, zoom)
-    image = read_png(tile_png(frame, zoom, tx, ty))
-    unique = set(np.unique(image).tolist())
-    assert 7 in unique
-    assert unique & {1, 2, 3, 4, 5, 6}, f"expected intermediate interpolated classes at z={zoom}, got {unique}"
-
-
-@pytest.mark.parametrize("zoom", [6, 7])
-def test_radar_tile_broad_zooms_use_pooled_blocks_without_interpolation(zoom: int) -> None:
-    classes = np.zeros((SIZE, SIZE), dtype=np.uint8)
-    x, y = project(*PARIS)
-    col, row = int(x // PIXEL_M), int((TOP_M - y) // PIXEL_M)
-    classes[row - 16 : row + 17, col : col + 20] = 7
-    frame = RadarFrame(end=END, classes=classes)
-    tx, ty, _, _ = place_in_tile(*PARIS, zoom)
-    image = read_png(tile_png(frame, zoom, tx, ty))
-    assert set(np.unique(image).tolist()) == {0, 7}
-
-
-@pytest.mark.parametrize("zoom", [6, 8, 10])
 def test_radar_tile_handles_grid_corners_cleanly(zoom: int) -> None:
     classes = np.zeros((SIZE, SIZE), dtype=np.uint8)
     classes[0:6, 0:6] = 5
@@ -272,7 +268,9 @@ def test_radar_tile_handles_grid_corners_cleanly(zoom: int) -> None:
         tx, ty, _, _ = place_in_tile(lat, lon, zoom)
         image = read_png(tile_png(frame, zoom, tx, ty))
         assert image.shape == (TILE, TILE)
-        assert (image == 5).any()
+        # La tache du coin garde sa classe 5 et son bord intérieur se fond ; rien n'est dessiné hors de la grille.
+        unique = set(np.unique(image).tolist())
+        assert 5 in unique and max(unique) == 5 and unique & {1, 2, 3, 4}, f"z={zoom}, coin ({lat}, {lon}) : {unique}"
 
 
 # ------------------------------------------------------------------------------------------------ images gardées

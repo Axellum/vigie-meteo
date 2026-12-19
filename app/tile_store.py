@@ -38,7 +38,7 @@ from app.radar_grid import MIN_ZOOM, PALETTE, THRESHOLDS_MM_H, TRANSPARENT_TILE
 
 log = logging.getLogger(__name__)
 
-# Rendering version: bump whenever tile downsampling or interpolation changes so stale disk caches are dropped.
+# Version du rendu : à incrémenter quand la réduction ou l'interpolation des tuiles change (les tuiles déjà dessinées sont jetées).
 STYLE_VERSION = 2
 # Identifiant du style (version de rendu, palette et seuils d'intensité) : change si l'un d'eux change, le dossier des tuiles aussi.
 STYLE_ID = zlib.crc32(repr((STYLE_VERSION, PALETTE, THRESHOLDS_MM_H)).encode()) & 0xFFFFFFFF

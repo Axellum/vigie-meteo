@@ -43,7 +43,7 @@ MM_5MIN_TO_MM_H = 12.0
 
 # Seuils des classes d'intensité (mm/h) : en dessous du premier, ou hors couverture, rien n'est dessiné.
 THRESHOLDS_MM_H = (0.1, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0)
-# Representative rain rate (mm/h) per class 0..9 and log-scale LUT for bilinear interpolation at fine zooms.
+# Une intensité représentative (mm/h) par classe 0..9, et son logarithme, pour l'interpolation bilinéaire des zooms fins.
 _CLASS_TO_MM_H = np.array([0.0, 0.25, 0.72, 1.45, 2.85, 5.70, 11.3, 22.6, 45.2, 80.0], dtype=np.float32)
 _CLASS_TO_LOG = np.log1p(_CLASS_TO_MM_H * np.float32(10.0))
 _LOG_THRESHOLDS = np.log1p(np.asarray(THRESHOLDS_MM_H, dtype=np.float32) * np.float32(10.0))
@@ -338,21 +338,18 @@ TRANSPARENT_TILE = encode_png(np.zeros((TILE, TILE), dtype=np.uint8))
 
 
 def pool_factor(zoom: int, ref_lat: float = 46.5, pixel_m: float = PIXEL_M) -> int:
-    """Downsampling factor (1, 2, 4, or 8) aligned to the Web Mercator pixel footprint at `ref_lat`.
-
-    A factor is chosen once the pooled cell covers at least 80% of the pixel width (`metres_per_pixel < 1.25 * factor * pixel_m`),
-    aligning z=6 (1,687 m -> factor 4, 2,000 m) and z=7 (843 m -> factor 2, 1,000 m) for 500 m mosaics,
-    and z=6 (factor 2) / z=7 (factor 1) for 1,000 m OPERA mosaics.
-    """
+    """Le facteur de réduction de l'image à ce zoom : un pixel d'écran vaut 1 à 8 pixels de la grille (500 m par défaut), calculé à
+    la latitude de la zone (une grille en Web Mercator, dont les pixels se mesurent comme ceux de l'écran, passe `ref_lat` = 0)."""
     metres_per_pixel = 156543.03 * np.cos(np.radians(ref_lat)) / (2**zoom)
     for factor in (1, 2, 4):
-        if metres_per_pixel < 1.25 * factor * pixel_m:
+        if metres_per_pixel < 2 * factor * pixel_m:
             return factor
     return 8
 
 
 def _tile_lonlat_1d(z: int, x: int, y: int) -> tuple[np.ndarray, np.ndarray]:
-    """Broadcastable 1D longitudes `(1, TILE)` and latitudes `(TILE, 1)` of pixel centers for tile `(z, x, y)`."""
+    """Les longitudes `(1, TILE)` et latitudes `(TILE, 1)` du centre des pixels de la tuile (z, x, y), à diffuser l'une sur l'autre
+    (256 + 256 calculs trigonométriques au lieu de 65 536)."""
     n = 2**z
     steps = (np.arange(TILE) + 0.5) / TILE
     lon = ((x + steps) / n * 360.0 - 180.0)[None, :]
@@ -368,7 +365,10 @@ def tile_lonlat(z: int, x: int, y: int) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _sample_bilinear(classes: np.ndarray, area: RadarArea, px: np.ndarray, py: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Bilinear interpolation in log1p(mm_h / 0.1) space between native cell centers before 9-class quantization."""
+    """Les classes aux points donnés, interpolées entre les centres des mailles (en log1p(mm/h / 0,1)) puis reclassées.
+
+    Utilisée là où l'image n'est pas réduite (`pool_factor` = 1). Hors couverture, une maille vaut 0 (sec) : l'interpolation
+    ne dépasse jamais la plus forte des quatre mailles voisines, donc ne crée pas de pluie là où aucune n'est mesurée."""
     cell = area.pixel_m
     rows, cols = classes.shape
     fx_raw = px / cell
@@ -378,7 +378,7 @@ def _sample_bilinear(classes: np.ndarray, area: RadarArea, px: np.ndarray, py: n
         return np.zeros(px.shape, dtype=np.uint8), inside
 
     all_in = bool(inside.all())
-    # Native cell centers sit at (col + 0.5, row + 0.5) * cell; clamp the outer 0.5-cell rim to edge centers.
+    # Le centre d'une maille est en (col + 0,5, row + 0,5) * maille ; la demi-maille du bord prend la valeur de la maille du bord.
     fx = np.clip((fx_raw if all_in else fx_raw[inside]) - 0.5, 0.0, cols - 1.0).ravel()
     fy = np.clip((fy_raw if all_in else fy_raw[inside]) - 0.5, 0.0, rows - 1.0).ravel()
     c0 = fx.astype(np.int32)
@@ -417,7 +417,8 @@ def _sample_bilinear(classes: np.ndarray, area: RadarArea, px: np.ndarray, py: n
 
 
 def sample_classes(frame: RadarFrame, z: int, lon_grid: np.ndarray, lat_grid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Sample intensity classes (0..9) at `lon_grid`, `lat_grid` for zoom `z` and return `(classes, inside_mask)`."""
+    """Les classes de l'image aux points donnés (interpolées si l'image n'est pas réduite au zoom `z`, sinon lues dans l'image
+    réduite) et où ces points tombent dans la grille de l'image."""
     area = frame.area
     px, py = area.project(lat_grid, lon_grid)
     target_shape = np.broadcast_shapes(lat_grid.shape, lon_grid.shape)

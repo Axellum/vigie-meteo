@@ -25,7 +25,7 @@ from app.radar_grid import (
 # Limite physique d'un cumul PIAF de 5 min valide (identique à `piaf_mm_5min` dans meteofrance.py).
 _MAX_VALID_MM_5MIN = 500.0
 _MIN_WET_MM_5MIN = np.float32(0.0083)
-# Log-rate scale log1p(mm_h / 0.1) so bilinear interpolation follows exponential rain gradients without halos.
+# Échelle log1p(mm/h / 0,1) de l'interpolation bilinéaire des zooms fins (la pluie varie plutôt en rapport qu'en écart).
 _LOG_THRESHOLDS = np.log1p(np.asarray(THRESHOLDS_MM_H, dtype=np.float32) * np.float32(10.0))
 
 
@@ -85,8 +85,8 @@ def piaf_tile_png(grid: LatLonGrid, z: int, x: int, y: int) -> bytes:
     px_dlat = (tile_north - tile_south) / TILE
     px_dlon = (tile_east - tile_west) / TILE
 
-    # Fine zooms (pixel finer than or comparable to the 0.01 deg cell, z >= 7):
-    # bilinear interpolation in log1p(mm_h / 0.1) space before 9-class quantization.
+    # Zooms fins (pixel jusqu'à 1,5 maille, z >= 7) : interpolation bilinéaire entre les nœuds, en log1p(mm/h / 0,1), puis classes.
+    # Un nœud invalide (NaN, négatif, > 500 mm) compte comme sec ; la valeur ne dépasse jamais le plus fort des quatre nœuds voisins.
     if px_dlat <= 1.5 * grid.dlat and px_dlon <= 1.5 * grid.dlon:
         fj = (lat - grid.lat0) / grid.dlat
         fi = (lon - grid_west) / grid.dlon
@@ -121,7 +121,7 @@ def piaf_tile_png(grid: LatLonGrid, z: int, x: int, y: int) -> bytes:
         lj0 = j0 - ja
         lj1 = j1 - ja
 
-        # Separable 1D interpolation preserves exact values on uniform cells (v0 + w * (v1 - v0)).
+        # Deux interpolations linéaires séparées (v0 + w * (v1 - v0)) : une zone uniforme garde exactement sa valeur.
         h_left = log_sub[:, li0]
         horiz = h_left + wx * (log_sub[:, li1] - h_left)
         v_top = horiz[lj0]
@@ -134,8 +134,7 @@ def piaf_tile_png(grid: LatLonGrid, z: int, x: int, y: int) -> bytes:
         image[np.ix_(rj, ci)] = classes_sub
         return encode_png(image)
 
-    # Broad zooms (z <= 6, pixel covers multiple nodes): mean valid accumulation over the pixel footprint
-    # instead of full-pixel max, avoiding the +5.5 pt (+26-29% relative) rain-area inflation at z=6.
+    # Zooms larges (un pixel couvre plusieurs nœuds) : classe maximale du pixel pour ne pas effacer une averse.
     j_lo = np.ceil((lat_edges[1:] - grid.lat0) / grid.dlat).astype(np.int64)
     j_hi = np.floor((lat_edges[:-1] - grid.lat0) / grid.dlat).astype(np.int64)
     j_c = np.rint((lat - grid.lat0) / grid.dlat).astype(np.int64)
@@ -166,29 +165,17 @@ def piaf_tile_png(grid: LatLonGrid, z: int, x: int, y: int) -> bytes:
     i0 = int(i_lo[c_idx].min())
     i1 = int(i_hi[c_idx].max()) + 1
 
-    sub = grid.values[j0:j1, i0:i1]
-    valid = np.isfinite(sub) & (sub >= 0.0) & (sub <= _MAX_VALID_MM_5MIN)
-    if not np.any(valid & (sub >= _MIN_WET_MM_5MIN)):
+    sub_cls = classify_mm_5min(grid.values[j0:j1, i0:i1])
+    if not sub_cls.any():
         return TRANSPARENT_TILE
 
-    clean = np.where(valid, sub, np.float32(0.0))
-    sh, sw = clean.shape
-    sum_ps = np.zeros((sh + 1, sw + 1), dtype=np.float64)
-    np.cumsum(clean, axis=0, dtype=np.float64, out=sum_ps[1:, 1:])
-    np.cumsum(sum_ps[1:, 1:], axis=1, dtype=np.float64, out=sum_ps[1:, 1:])
-    cnt_ps = np.zeros((sh + 1, sw + 1), dtype=np.int32)
-    np.cumsum(valid, axis=0, dtype=np.int32, out=cnt_ps[1:, 1:])
-    np.cumsum(cnt_ps[1:, 1:], axis=1, dtype=np.int32, out=cnt_ps[1:, 1:])
+    row_reduced = np.empty((len(r_idx), i1 - i0), dtype=np.uint8)
+    for out_r, r in enumerate(r_idx):
+        row_reduced[out_r] = sub_cls[j_lo[r] - j0 : j_hi[r] - j0 + 1].max(axis=0)
 
-    ja = (j_lo[r_idx] - j0)[:, None]
-    jb = (j_hi[r_idx] - j0 + 1)[:, None]
-    ia = (i_lo[c_idx] - i0)[None, :]
-    ib = (i_hi[c_idx] - i0 + 1)[None, :]
-
-    area_sum = sum_ps[jb, ib] - sum_ps[ja, ib] - sum_ps[jb, ia] + sum_ps[ja, ia]
-    area_cnt = cnt_ps[jb, ib] - cnt_ps[ja, ib] - cnt_ps[jb, ia] + cnt_ps[ja, ia]
-    mean_mm = np.where(area_cnt > 0, area_sum / np.maximum(area_cnt, 1), 0.0).astype(np.float32)
-    tile_sub = classify_mm_5min(mean_mm)
+    tile_sub = np.empty((len(r_idx), len(c_idx)), dtype=np.uint8)
+    for out_c, c in enumerate(c_idx):
+        tile_sub[:, out_c] = row_reduced[:, i_lo[c] - i0 : i_hi[c] - i0 + 1].max(axis=1)
 
     if not tile_sub.any():
         return TRANSPARENT_TILE

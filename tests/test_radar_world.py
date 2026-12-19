@@ -127,12 +127,13 @@ def test_decode_refuses_another_file(change: dict) -> None:
 
 
 def test_pool_factor_of_a_one_kilometre_grid() -> None:
-    assert [pool_factor(z, EUROPE.ref_lat, EUROPE.pixel_m) for z in (3, 4, 5, 6, 7, 10)] == [8, 8, 4, 2, 1, 1]
-    assert [pool_factor(z) for z in (3, 4, 5, 6, 7, 8)] == [8, 8, 8, 4, 2, 1]
+    assert [pool_factor(z, EUROPE.ref_lat, EUROPE.pixel_m) for z in (3, 4, 5, 6, 7, 10)] == [8, 4, 2, 1, 1, 1]
+    # Les mosaïques de Météo-France (500 m) ne changent pas.
+    assert [pool_factor(z) for z in (3, 4, 5, 6, 7, 8)] == [8, 8, 4, 2, 1, 1]
 
 
-@pytest.mark.parametrize("zoom", [7, 8, 10])
-def test_opera_one_kilometre_grid_interpolates_bilinearly_from_zoom_7(zoom: int) -> None:
+@pytest.mark.parametrize("zoom", [6, 7, 8, 10])
+def test_opera_one_kilometre_grid_interpolates_bilinearly_from_zoom_6(zoom: int) -> None:
     classes = np.zeros((EUROPE.rows, EUROPE.cols), dtype=np.uint8)
     x, y = EUROPE.project(*CITIES["Rome"])
     col, row = int(x // EUROPE.pixel_m), int((EUROPE.top_m - y) // EUROPE.pixel_m)
@@ -141,19 +142,25 @@ def test_opera_one_kilometre_grid_interpolates_bilinearly_from_zoom_7(zoom: int)
     tx, ty, _, _ = place_in_tile(*CITIES["Rome"], zoom)
     image = read_png(tile_png(frame, zoom, tx, ty))
     unique = set(np.unique(image).tolist())
-    assert 7 in unique
-    assert unique & {1, 2, 3, 4, 5, 6}, f"expected intermediate interpolated classes for OPERA at z={zoom}, got {unique}"
+    assert 7 in unique and max(unique) == 7
+    assert unique & {1, 2, 3, 4, 5, 6}, f"OPERA, z={zoom} : {unique}"
 
 
-def test_opera_zoom_6_uses_2km_pooling_without_interpolation() -> None:
+def test_opera_interpolates_only_where_the_image_is_not_reduced() -> None:
+    # Des classes intermédiaires seulement aux zooms où l'image d'OPERA (1 km) n'est pas réduite : z >= 6.
     classes = np.zeros((EUROPE.rows, EUROPE.cols), dtype=np.uint8)
     x, y = EUROPE.project(*CITIES["Rome"])
     col, row = int(x // EUROPE.pixel_m), int((EUROPE.top_m - y) // EUROPE.pixel_m)
     classes[row - 10 : row + 11, col : col + 12] = 7
     frame = RadarFrame(end=END, classes=classes, area=EUROPE)
-    tx, ty, _, _ = place_in_tile(*CITIES["Rome"], 6)
-    image = read_png(tile_png(frame, 6, tx, ty))
-    assert set(np.unique(image).tolist()) == {0, 7}
+    smoothed = set()
+    for zoom in range(3, 11):
+        tx, ty, _, _ = place_in_tile(*CITIES["Rome"], zoom)
+        unique = set(np.unique(read_png(tile_png(frame, zoom, tx, ty))).tolist())
+        assert 7 in unique, f"z={zoom} : {unique}"
+        if unique & {1, 2, 3, 4, 5, 6}:
+            smoothed.add(zoom)
+    assert smoothed == {z for z in range(3, 11) if pool_factor(z, EUROPE.ref_lat, EUROPE.pixel_m) == 1} == set(range(6, 11))
 
 
 def test_tile_far_from_the_rain_or_outside_the_grid_is_transparent() -> None:
