@@ -448,3 +448,132 @@ def test_rain_nowcast_frames_and_tiles_routes(tmp_path: Path) -> None:
 
         # Échéance alignée postérieure au run chargé : tente un rafraîchissement, échoue en amont -> repli 404 propre
         assert client.get(f"/v1/rain-nowcast/tiles/{wet_epoch + 7200}/8/{tx}/{ty}.png").status_code == 404
+
+
+def _pure_bilinear_piaf_tile(grid: LatLonGrid, z: int, x: int, y: int) -> np.ndarray:
+    """Reference fine-zoom bilinear log1p PIAF tile without any isolated-peak promotion."""
+    from app.radar_grid import MM_5MIN_TO_MM_H, THRESHOLDS_MM_H, TILE, tile_lonlat
+
+    lon_grid, lat_grid = tile_lonlat(z, x, y)
+    nj, ni = grid.values.shape
+    grid_west = ((grid.lon0 + 180.0) % 360.0) - 180.0
+    fj = (lat_grid[:, 0] - grid.lat0) / grid.dlat
+    fi = (lon_grid[0, :] - grid_west) / grid.dlon
+    rj = np.flatnonzero((fj >= -0.5) & (fj <= nj - 0.5))
+    ci = np.flatnonzero((fi >= -0.5) & (fi <= ni - 0.5))
+    out = np.zeros((TILE, TILE), dtype=np.uint8)
+    if len(rj) == 0 or len(ci) == 0:
+        return out
+    fj_sub = np.clip(fj[rj], 0.0, nj - 1.0)
+    fi_sub = np.clip(fi[ci], 0.0, ni - 1.0)
+    j0 = np.floor(fj_sub).astype(np.int64)
+    j1 = np.minimum(j0 + 1, nj - 1)
+    i0 = np.floor(fi_sub).astype(np.int64)
+    i1 = np.minimum(i0 + 1, ni - 1)
+    valid = np.isfinite(grid.values) & (grid.values >= 0.0) & (grid.values <= 500.0)
+    mm_h = np.where(valid, grid.values.astype(np.float32) * np.float32(MM_5MIN_TO_MM_H), np.float32(0.0))
+    log_v = np.log1p(mm_h * np.float32(10.0))
+    wy = (fj_sub - j0).astype(np.float32)[:, None]
+    wx = (fi_sub - i0).astype(np.float32)[None, :]
+    h0 = log_v[np.ix_(j0, i0)] + wx * (log_v[np.ix_(j0, i1)] - log_v[np.ix_(j0, i0)])
+    h1 = log_v[np.ix_(j1, i0)] + wx * (log_v[np.ix_(j1, i1)] - log_v[np.ix_(j1, i0)])
+    bilin = h0 + wy * (h1 - h0)
+    log_thr = np.log1p(np.asarray(THRESHOLDS_MM_H, dtype=np.float32) * np.float32(10.0))
+    out[np.ix_(rj, ci)] = np.searchsorted(log_thr, bilin, side="right").astype(np.uint8)
+    return out
+
+
+def test_isolated_class_9_piaf_node_preserves_peak_with_conical_profile_and_8_neighbor_ridges() -> None:
+    from app.piaf_grid import _LOG_THRESHOLDS
+    from app.radar_grid import MM_5MIN_TO_MM_H, tile_lonlat
+
+    r_core, r_cone = 0.18, 0.65
+    values = np.zeros((PIAF_NJ, PIAF_NI), dtype=np.float32)
+    j = round((PARIS[0] - 41.0) / 0.01)
+    i = round((PARIS[1] - (-6.0)) / 0.01)
+    node_lat, node_lon = 41.0 + j * 0.01, -6.0 + i * 0.01
+    peak_val = np.float32(80.0 / 12.0)  # 80 mm/h -> class 9
+    peak_log = float(np.log1p(peak_val * np.float32(MM_5MIN_TO_MM_H * 10.0)))
+    values[j, i] = peak_val
+    grid = LatLonGrid(values=values, lat0=41.0, lon0=354.0, dlat=0.01, dlon=0.01)
+    tx, ty, _, _ = place_in_tile(node_lat, node_lon, 10)
+    image = read_png(piaf_tile_png(grid, 10, tx, ty))
+
+    # 1. Exact pixel-for-pixel match with the conical convex blend at z=10, preserving rings 6, 7, 8 around 9.
+    base_img = _pure_bilinear_piaf_tile(grid, 10, tx, ty)
+    lon_grid, lat_grid = tile_lonlat(10, tx, ty)
+    dx = np.abs((lon_grid - node_lon) / 0.01)
+    dy = np.abs((lat_grid - node_lat) / 0.01)
+    dist = np.hypot(dx, dy)
+    bilin_log = np.where((dx < 1.0) & (dy < 1.0), (1.0 - dx) * (1.0 - dy) * peak_log, 0.0)
+    w = np.clip((r_cone - dist) / (r_cone - r_core), 0.0, 1.0)
+    cone_log = np.where(
+        bilin_log >= float(_LOG_THRESHOLDS[0]),
+        bilin_log + w * (peak_log - bilin_log),
+        bilin_log,
+    )
+    expected = np.searchsorted(_LOG_THRESHOLDS, cone_log.astype(np.float32), side="right").astype(np.uint8)
+    assert int((expected == 9).sum()) >= 10
+    for ring_cls in (6, 7, 8, 9):
+        assert int((image == ring_cls).sum()) > 0, f"missing intermediate PIAF class-{ring_cls} ring around class-9 core"
+    adjacent_to_9 = np.unique(np.concatenate([np.roll(image, k, axis=h)[image == 9] for k in (-1, 1) for h in (0, 1)]))
+    assert int(adjacent_to_9.min()) >= 7
+    assert np.array_equal(image, expected)
+    assert np.array_equal(image > 0, base_img > 0)
+
+    # 2. Pixel-step-relative core at z=7 and z=8: >= 99/100 isolated class-9 PIAF nodes hit class 9 without blinking.
+    for z in (7, 8):
+        zx, zy, _, _ = place_in_tile(*PARIS, z)
+        hits = 0
+        for dj in range(10):
+            for di in range(10):
+                pv = np.zeros((PIAF_NJ, PIAF_NI), dtype=np.float32)
+                pv[j + dj, i + di] = peak_val
+                g_100 = LatLonGrid(values=pv, lat0=41.0, lon0=354.0, dlat=0.01, dlon=0.01)
+                peak_seen = max(
+                    int(read_png(piaf_tile_png(g_100, z, zx + ox, zy + oy)).max())
+                    for ox in (-1, 0, 1)
+                    for oy in (-1, 0, 1)
+                )
+                hits += int(peak_seen == 9)
+        assert hits >= 99, f"PIAF z={z} hit rate {hits}/100 < 99/100"
+
+    # 3. Weak isolated class-1 node (0.01 mm / 5 min = 0.12 mm/h) keeps wet surface pixel-for-pixel unchanged at z=7..10.
+    weak_grid = make_piaf_grid((48.0, 2.0), 0.01, half=0)
+    for z in range(7, 11):
+        wx, wy, _, _ = place_in_tile(48.0, 2.0, z)
+        wgot = read_png(piaf_tile_png(weak_grid, z, wx, wy))
+        wbase = _pure_bilinear_piaf_tile(weak_grid, z, wx, wy)
+        assert np.array_equal(wgot, wbase)
+
+    # 4. Grid borders and corners compute distance before coordinate clamping: zero changed pixel beyond _PEAK_CONE_RADIUS.
+    for blat, blon in ((48.0, -6.0), (48.0, 10.5), (41.0, 2.0), (51.5, 2.0), (51.5, 10.5)):
+        bgrid = make_piaf_grid((blat, blon), 80.0 / 12.0, half=0)
+        bx, by, _, _ = place_in_tile(blat, blon, 10)
+        bgot = read_png(piaf_tile_png(bgrid, 10, bx, by))
+        bbase = _pure_bilinear_piaf_tile(bgrid, 10, bx, by)
+        blng, bphi = tile_lonlat(10, bx, by)
+        bdist = np.hypot((blng - blon) / 0.01, (bphi - blat) / 0.01)
+        assert not np.any((bgot != bbase) & (bdist > r_cone))
+        assert np.array_equal(bgot > 0, bbase > 0)
+
+    # 5. Cardinal AND diagonal (45°/135°) 1x3 and 1x10 ridges and intra-class-9 steps (6.00 vs 6.01) stay unpromoted.
+    rx, ry, _, _ = place_in_tile(48.0, 2.0, 10)
+    for length in (3, 10):
+        rgrid = make_piaf_grid()
+        rgrid.values[700, 800 : 800 + length] = peak_val
+        assert np.array_equal(read_png(piaf_tile_png(rgrid, 10, rx, ry)), _pure_bilinear_piaf_tile(rgrid, 10, rx, ry))
+        for sign in (1, -1):
+            dgrid = make_piaf_grid()
+            for k in range(length):
+                dgrid.values[696 + k, 796 + sign * k] = peak_val
+            assert np.array_equal(read_png(piaf_tile_png(dgrid, 10, rx, ry)), _pure_bilinear_piaf_tile(dgrid, 10, rx, ry))
+
+    sgrid = make_piaf_grid()
+    sgrid.values[:, 800:] = np.float32(6.0)
+    sgrid.values[700, 800] = np.float32(6.01)
+    assert np.array_equal(read_png(piaf_tile_png(sgrid, 10, rx, ry)), _pure_bilinear_piaf_tile(sgrid, 10, rx, ry))
+
+    # 6. Dry grid stays completely transparent.
+    dry = LatLonGrid(values=np.zeros((PIAF_NJ, PIAF_NI), dtype=np.float32), lat0=41.0, lon0=354.0, dlat=0.01, dlon=0.01)
+    assert piaf_tile_png(dry, 10, tx, ty) == TRANSPARENT_TILE
