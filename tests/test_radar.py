@@ -560,6 +560,9 @@ def test_routes_serve_the_overseas_areas_and_keep_the_old_ones(tmp_path: Path) -
 
 
 def test_isolated_class_9_cell_preserves_peak_at_z10_without_affecting_edges() -> None:
+    from app.radar_grid import _sample_bilinear, tile_lonlat
+    from app.radar_world import EUROPE
+
     classes = np.zeros((SIZE, SIZE), dtype=np.uint8)
     x, y = project(*PARIS)
     col, row = int(x // PIXEL_M), int((TOP_M - y) // PIXEL_M)
@@ -567,15 +570,61 @@ def test_isolated_class_9_cell_preserves_peak_at_z10_without_affecting_edges() -
     frame = RadarFrame(end=END, classes=classes)
     tx, ty, _, _ = place_in_tile(*PARIS, 10)
     image = read_png(tile_png(frame, 10, tx, ty))
-    # Core keeps class 9 while the outer halo stays smoothly interpolated and bounded by 9.
-    assert int((image == 9).sum()) >= 4
-    assert int(image.max()) == 9
-    assert int((image == 1).sum()) > 0
 
-    # A straight step edge (0 | 7) is not a local peak: interpolation stays smooth (no class-7 plateau snap inside the edge).
+    lon_grid, lat_grid = tile_lonlat(10, tx, ty)
+    px, py = project(lat_grid, lon_grid)
+    base_img, _ = _sample_bilinear(classes, METROPOLE, px, py, preserve_peaks=False)
+    dist = np.hypot(px / PIXEL_M - (col + 0.5), (TOP_M - py) / PIXEL_M - (row + 0.5))
+    expected = np.where((dist <= 0.35) & (base_img > 0), np.uint8(9), base_img)
+    assert int((expected == 9).sum()) >= 4
+    assert np.array_equal(image, expected)
+    assert np.array_equal(image > 0, base_img > 0)
+
+    # Weak isolated class-1 cell never widens wet surface at z=7..10.
+    weak = np.zeros((SIZE, SIZE), dtype=np.uint8)
+    weak[row, col] = 1
+    weak_frame = RadarFrame(end=END, classes=weak)
+    for z in range(7, 11):
+        zx, zy, _, _ = place_in_tile(*PARIS, z)
+        zlon, zlat = tile_lonlat(z, zx, zy)
+        zpx, zpy = project(zlat, zlon)
+        weak_base, _ = _sample_bilinear(weak, METROPOLE, zpx, zpy, preserve_peaks=False)
+        weak_got = read_png(tile_png(weak_frame, z, zx, zy))
+        assert np.array_equal(weak_got, weak_base)
+
+    # OPERA at z <= 6 (where pool_factor is already 1 at z=6) stays pixel-for-pixel untouched.
+    oz, ox, oy = 6, 34, 21
+    olon, olat = tile_lonlat(oz, ox, oy)
+    opx, opy = EUROPE.project(olat, olon)
+    oi, oj = opx / EUROPE.pixel_m, (EUROPE.top_m - opy) / EUROPE.pixel_m
+    orow, ocol = np.argwhere((np.hypot(oi % 1 - 0.5, oj % 1 - 0.5) < 0.34) & (np.hypot(oi % 1 - 0.5, oj % 1 - 0.5) > 0.30))[0]
+    oclasses = np.zeros((EUROPE.rows, EUROPE.cols), dtype=np.uint8)
+    oclasses[int(oj[orow, ocol]), int(oi[orow, ocol])] = 9
+    oframe = RadarFrame(end=END, classes=oclasses, area=EUROPE)
+    obase, _ = _sample_bilinear(oclasses, EUROPE, opx, opy, preserve_peaks=False)
+    assert int(obase[orow, ocol]) < 9
+    assert np.array_equal(read_png(tile_png(oframe, oz, ox, oy)), obase)
+
+    # 1x2 isolated doublet keeps class 9 at both cores, while 1x3 and 1x10 ridges stay pixel-for-pixel unpromoted.
+    for length, should_promote in ((2, True), (3, False), (10, False)):
+        ridge = np.zeros((20, 20), dtype=np.uint8)
+        ridge[10, 5 : 5 + length] = 9
+        rpx = (np.arange(length, dtype=np.float64) + 5.5) * PIXEL_M
+        rpy = np.full(length, TOP_M - 10.8 * PIXEL_M)
+        rbase, _ = _sample_bilinear(ridge, METROPOLE, rpx, rpy, preserve_peaks=False)
+        rgot, _ = _sample_bilinear(ridge, METROPOLE, rpx, rpy, preserve_peaks=True)
+        if should_promote:
+            assert rgot.tolist() == [9, 9]
+        else:
+            assert np.array_equal(rgot, rbase)
+
+    # Straight step edge (0 | 7) and 5x5 plateau stay pixel-for-pixel identical to pure bilinear interpolation.
     edge = np.zeros((SIZE, SIZE), dtype=np.uint8)
     edge[:, col:] = 7
-    edge_frame = RadarFrame(end=END, classes=edge)
-    edge_img = read_png(tile_png(edge_frame, 10, tx, ty))
-    assert set(np.unique(edge_img).tolist()) >= {1, 2, 3, 4, 5, 6, 7}
-    assert int(edge_img.max()) == 7
+    edge_base, _ = _sample_bilinear(edge, METROPOLE, px, py, preserve_peaks=False)
+    assert np.array_equal(read_png(tile_png(RadarFrame(end=END, classes=edge), 10, tx, ty)), edge_base)
+
+    plateau = np.zeros((SIZE, SIZE), dtype=np.uint8)
+    plateau[row - 2 : row + 3, col - 2 : col + 3] = 9
+    plat_base, _ = _sample_bilinear(plateau, METROPOLE, px, py, preserve_peaks=False)
+    assert np.array_equal(read_png(tile_png(RadarFrame(end=END, classes=plateau), 10, tx, ty)), plat_base)

@@ -450,17 +450,89 @@ def test_rain_nowcast_frames_and_tiles_routes(tmp_path: Path) -> None:
         assert client.get(f"/v1/rain-nowcast/tiles/{wet_epoch + 7200}/8/{tx}/{ty}.png").status_code == 404
 
 
+def _pure_bilinear_piaf_tile(grid: LatLonGrid, z: int, x: int, y: int) -> np.ndarray:
+    """Reference fine-zoom bilinear log1p PIAF tile without any isolated-peak promotion."""
+    from app.radar_grid import MM_5MIN_TO_MM_H, THRESHOLDS_MM_H, TILE, tile_lonlat
+
+    lon_grid, lat_grid = tile_lonlat(z, x, y)
+    nj, ni = grid.values.shape
+    grid_west = ((grid.lon0 + 180.0) % 360.0) - 180.0
+    fj = (lat_grid[:, 0] - grid.lat0) / grid.dlat
+    fi = (lon_grid[0, :] - grid_west) / grid.dlon
+    rj = np.flatnonzero((fj >= -0.5) & (fj <= nj - 0.5))
+    ci = np.flatnonzero((fi >= -0.5) & (fi <= ni - 0.5))
+    out = np.zeros((TILE, TILE), dtype=np.uint8)
+    if len(rj) == 0 or len(ci) == 0:
+        return out
+    fj_sub = np.clip(fj[rj], 0.0, nj - 1.0)
+    fi_sub = np.clip(fi[ci], 0.0, ni - 1.0)
+    j0 = np.floor(fj_sub).astype(np.int64)
+    j1 = np.minimum(j0 + 1, nj - 1)
+    i0 = np.floor(fi_sub).astype(np.int64)
+    i1 = np.minimum(i0 + 1, ni - 1)
+    valid = np.isfinite(grid.values) & (grid.values >= 0.0) & (grid.values <= 500.0)
+    mm_h = np.where(valid, grid.values.astype(np.float32) * np.float32(MM_5MIN_TO_MM_H), np.float32(0.0))
+    log_v = np.log1p(mm_h * np.float32(10.0))
+    wy = (fj_sub - j0).astype(np.float32)[:, None]
+    wx = (fi_sub - i0).astype(np.float32)[None, :]
+    h0 = log_v[np.ix_(j0, i0)] + wx * (log_v[np.ix_(j0, i1)] - log_v[np.ix_(j0, i0)])
+    h1 = log_v[np.ix_(j1, i0)] + wx * (log_v[np.ix_(j1, i1)] - log_v[np.ix_(j1, i0)])
+    bilin = h0 + wy * (h1 - h0)
+    log_thr = np.log1p(np.asarray(THRESHOLDS_MM_H, dtype=np.float32) * np.float32(10.0))
+    out[np.ix_(rj, ci)] = np.searchsorted(log_thr, bilin, side="right").astype(np.uint8)
+    return out
+
+
 def test_isolated_class_9_piaf_node_preserves_peak_at_z10_and_never_creates_rain() -> None:
+    from app.radar_grid import tile_lonlat
+
     values = np.zeros((PIAF_NJ, PIAF_NI), dtype=np.float32)
     j = round((PARIS[0] - 41.0) / 0.01)
     i = round((PARIS[1] - (-6.0)) / 0.01)
+    node_lat, node_lon = 41.0 + j * 0.01, -6.0 + i * 0.01
     values[j, i] = np.float32(80.0 / 12.0)  # 80 mm/h -> class 9
     grid = LatLonGrid(values=values, lat0=41.0, lon0=354.0, dlat=0.01, dlon=0.01)
-    tx, ty, _, _ = place_in_tile(*PARIS, 10)
+    tx, ty, _, _ = place_in_tile(node_lat, node_lon, 10)
     image = read_png(piaf_tile_png(grid, 10, tx, ty))
-    assert int((image == 9).sum()) >= 10
-    assert int(image.max()) == 9
-    assert int((image == 1).sum()) > 0
+
+    base_img = _pure_bilinear_piaf_tile(grid, 10, tx, ty)
+    lon_grid, lat_grid = tile_lonlat(10, tx, ty)
+    dist = np.hypot((lon_grid - node_lon) / 0.01, (lat_grid - node_lat) / 0.01)
+    expected = np.where((dist <= 0.35) & (base_img > 0), np.uint8(9), base_img)
+    assert int((expected == 9).sum()) >= 10
+    assert np.array_equal(image, expected)
+    assert np.array_equal(image > 0, base_img > 0)
+
+    # Weak isolated class-1 node (0.01 mm / 5 min = 0.12 mm/h) keeps wet surface pixel-for-pixel unchanged at z=7..10.
+    weak_grid = make_piaf_grid((48.0, 2.0), 0.01, half=0)
+    for z in range(7, 11):
+        wx, wy, _, _ = place_in_tile(48.0, 2.0, z)
+        wgot = read_png(piaf_tile_png(weak_grid, z, wx, wy))
+        wbase = _pure_bilinear_piaf_tile(weak_grid, z, wx, wy)
+        assert np.array_equal(wgot, wbase)
+
+    # Grid borders and corners compute radius before coordinate clamping: zero changed pixel beyond 0.35 cell.
+    for blat, blon in ((48.0, -6.0), (48.0, 10.5), (41.0, 2.0), (51.5, 2.0), (51.5, 10.5)):
+        bgrid = make_piaf_grid((blat, blon), 80.0 / 12.0, half=0)
+        bx, by, _, _ = place_in_tile(blat, blon, 10)
+        bgot = read_png(piaf_tile_png(bgrid, 10, bx, by))
+        bbase = _pure_bilinear_piaf_tile(bgrid, 10, bx, by)
+        blng, bphi = tile_lonlat(10, bx, by)
+        bdist = np.hypot((blng - blon) / 0.01, (bphi - blat) / 0.01)
+        expected_border = np.where((bdist <= 0.35) & (bbase > 0), np.uint8(9), bbase)
+        assert np.array_equal(bgot, expected_border)
+
+    # 1x3 and 1x10 ridges and intra-class-9 step fluctuation (6.00 vs 6.01 mm/5min) stay pixel-for-pixel unpromoted.
+    rx, ry, _, _ = place_in_tile(48.0, 2.0, 10)
+    for length in (3, 10):
+        rgrid = make_piaf_grid()
+        rgrid.values[700, 800 : 800 + length] = np.float32(80.0 / 12.0)
+        assert np.array_equal(read_png(piaf_tile_png(rgrid, 10, rx, ry)), _pure_bilinear_piaf_tile(rgrid, 10, rx, ry))
+
+    sgrid = make_piaf_grid()
+    sgrid.values[:, 800:] = np.float32(6.0)
+    sgrid.values[700, 800] = np.float32(6.01)
+    assert np.array_equal(read_png(piaf_tile_png(sgrid, 10, rx, ry)), _pure_bilinear_piaf_tile(sgrid, 10, rx, ry))
 
     # Dry grid stays completely transparent.
     dry = LatLonGrid(values=np.zeros((PIAF_NJ, PIAF_NI), dtype=np.float32), lat0=41.0, lon0=354.0, dlat=0.01, dlon=0.01)
