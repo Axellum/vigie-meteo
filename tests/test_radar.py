@@ -207,6 +207,72 @@ def test_png_is_small_and_valid() -> None:
     assert png != TRANSPARENT_TILE and len(png) < 20_000
 
 
+def _png_chunks(png: bytes) -> dict[bytes, bytes]:
+    chunks: dict[bytes, bytes] = {}
+    pos = 8
+    while pos < len(png):
+        (length,) = struct.unpack(">I", png[pos : pos + 4])
+        kind, body = png[pos + 4 : pos + 8], png[pos + 8 : pos + 8 + length]
+        chunks[kind] = body
+        pos += 12 + length
+    return chunks
+
+
+@pytest.mark.parametrize("zoom", [7, 8, 10])
+def test_radar_tile_bilinear_smooths_sharp_step_at_fine_zooms(zoom: int) -> None:
+    from app.radar_grid import PALETTE
+
+    classes = np.zeros((SIZE, SIZE), dtype=np.uint8)
+    x, y = project(*PARIS)
+    col, row = int(x // PIXEL_M), int((TOP_M - y) // PIXEL_M)
+    classes[row - 16 : row + 17, col : col + 20] = 7
+    frame = RadarFrame(end=END, classes=classes)
+    tx, ty, _, _ = place_in_tile(*PARIS, zoom)
+    png = tile_png(frame, zoom, tx, ty)
+    unique = set(np.unique(read_png(png)).tolist())
+    # Le bord se fond par des classes intermédiaires (à la maille la plus proche, il n'y aurait que 0 et 7), sans dépasser la pluie.
+    assert 7 in unique and unique & {1, 2, 3, 4, 5, 6}, f"z={zoom} : {unique}"
+    assert max(unique) == 7
+    # La tuile interpolée reste un PNG 8 bits à palette, avec la même palette et la même transparence.
+    chunks = _png_chunks(png)
+    assert chunks[b"IHDR"][8:10] == bytes((8, 3))
+    assert chunks[b"PLTE"] == b"".join(bytes(c[:3]) for c in PALETTE)
+    assert chunks[b"tRNS"] == bytes(c[3] for c in PALETTE)
+
+
+def test_radar_tile_interpolates_only_where_the_image_is_not_reduced() -> None:
+    # La même marche (sec | classe 7) à tous les zooms : des classes intermédiaires n'apparaissent qu'aux zooms où l'image n'est
+    # pas réduite (`pool_factor` = 1 : z >= 7 pour la métropole) ; ailleurs, chaque bloc garde sa classe maximale (0 ou 7).
+    classes = np.zeros((SIZE, SIZE), dtype=np.uint8)
+    x, y = project(*PARIS)
+    col, row = int(x // PIXEL_M), int((TOP_M - y) // PIXEL_M)
+    classes[row - 16 : row + 17, col : col + 20] = 7
+    frame = RadarFrame(end=END, classes=classes)
+    smoothed = set()
+    for zoom in range(3, 11):
+        tx, ty, _, _ = place_in_tile(*PARIS, zoom)
+        unique = set(np.unique(read_png(tile_png(frame, zoom, tx, ty))).tolist())
+        assert 7 in unique, f"z={zoom} : {unique}"
+        if unique & {1, 2, 3, 4, 5, 6}:
+            smoothed.add(zoom)
+    assert smoothed == {z for z in range(3, 11) if pool_factor(z) == 1} == set(range(7, 11))
+
+
+@pytest.mark.parametrize("zoom", [8, 10])
+def test_radar_tile_handles_grid_corners_cleanly(zoom: int) -> None:
+    classes = np.zeros((SIZE, SIZE), dtype=np.uint8)
+    classes[0:6, 0:6] = 5
+    classes[-6:, -6:] = 5
+    frame = RadarFrame(end=END, classes=classes)
+    for lat, lon in ((53.67, -9.965), (37.45745953865351, 11.976054526221487)):
+        tx, ty, _, _ = place_in_tile(lat, lon, zoom)
+        image = read_png(tile_png(frame, zoom, tx, ty))
+        assert image.shape == (TILE, TILE)
+        # La tache du coin garde sa classe 5 et son bord intérieur se fond ; rien n'est dessiné hors de la grille.
+        unique = set(np.unique(image).tolist())
+        assert 5 in unique and max(unique) == 5 and unique & {1, 2, 3, 4}, f"z={zoom}, coin ({lat}, {lon}) : {unique}"
+
+
 # ------------------------------------------------------------------------------------------------ images gardées
 
 

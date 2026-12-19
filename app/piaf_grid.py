@@ -24,6 +24,9 @@ from app.radar_grid import (
 
 # Limite physique d'un cumul PIAF de 5 min valide (identique à `piaf_mm_5min` dans meteofrance.py).
 _MAX_VALID_MM_5MIN = 500.0
+_MIN_WET_MM_5MIN = np.float32(0.0083)
+# Échelle log1p(mm/h / 0,1) de l'interpolation bilinéaire des zooms fins (la pluie varie plutôt en rapport qu'en écart).
+_LOG_THRESHOLDS = np.log1p(np.asarray(THRESHOLDS_MM_H, dtype=np.float32) * np.float32(10.0))
 
 
 def grid_bounds(grid: LatLonGrid) -> tuple[float, float, float, float]:
@@ -82,19 +85,53 @@ def piaf_tile_png(grid: LatLonGrid, z: int, x: int, y: int) -> bytes:
     px_dlat = (tile_north - tile_south) / TILE
     px_dlon = (tile_east - tile_west) / TILE
 
-    # Zooms fins (pixel <= maille) : lecture directe au nœud le plus proche.
-    if px_dlat <= grid.dlat and px_dlon <= grid.dlon:
-        j = np.rint((lat - grid.lat0) / grid.dlat).astype(np.int64)
-        i = np.rint((lon - grid_west) / grid.dlon).astype(np.int64)
-        valid_j = (j >= 0) & (j < nj)
-        valid_i = (i >= 0) & (i < ni)
+    # Zooms fins (pixel jusqu'à 1,5 maille, z >= 7) : interpolation bilinéaire entre les nœuds, en log1p(mm/h / 0,1), puis classes.
+    # Un nœud invalide (NaN, négatif, > 500 mm) compte comme sec ; la valeur ne dépasse jamais le plus fort des quatre nœuds voisins.
+    if px_dlat <= 1.5 * grid.dlat and px_dlon <= 1.5 * grid.dlon:
+        fj = (lat - grid.lat0) / grid.dlat
+        fi = (lon - grid_west) / grid.dlon
+        valid_j = (fj >= -0.5) & (fj <= nj - 0.5)
+        valid_i = (fi >= -0.5) & (fi <= ni - 0.5)
         if not (valid_j.any() and valid_i.any()):
             return TRANSPARENT_TILE
-        classes_sub = classify_mm_5min(grid.values[np.ix_(j[valid_j], i[valid_i])])
+
+        rj = np.flatnonzero(valid_j)
+        ci = np.flatnonzero(valid_i)
+        fj_sub = np.clip(fj[rj], 0.0, nj - 1.0)
+        fi_sub = np.clip(fi[ci], 0.0, ni - 1.0)
+        j0 = np.floor(fj_sub).astype(np.int64)
+        j1 = np.minimum(j0 + 1, nj - 1)
+        i0 = np.floor(fi_sub).astype(np.int64)
+        i1 = np.minimum(i0 + 1, ni - 1)
+
+        ja, jb = int(j0.min()), int(j1.max()) + 1
+        ia, ib = int(i0.min()), int(i1.max()) + 1
+        sub = grid.values[ja:jb, ia:ib]
+        valid = np.isfinite(sub) & (sub >= 0.0) & (sub <= _MAX_VALID_MM_5MIN)
+        if not np.any(valid & (sub >= _MIN_WET_MM_5MIN)):
+            return TRANSPARENT_TILE
+
+        clean_mm_h = np.where(valid, sub.astype(np.float32) * np.float32(MM_5MIN_TO_MM_H), np.float32(0.0))
+        log_sub = np.log1p(clean_mm_h * np.float32(10.0))
+
+        wy = (fj_sub - j0).astype(np.float32)[:, None]
+        wx = (fi_sub - i0).astype(np.float32)[None, :]
+        li0 = i0 - ia
+        li1 = i1 - ia
+        lj0 = j0 - ja
+        lj1 = j1 - ja
+
+        # Deux interpolations linéaires séparées (v0 + w * (v1 - v0)) : une zone uniforme garde exactement sa valeur.
+        h_left = log_sub[:, li0]
+        horiz = h_left + wx * (log_sub[:, li1] - h_left)
+        v_top = horiz[lj0]
+        bilin_log = v_top + wy * (horiz[lj1] - v_top)
+
+        classes_sub = np.searchsorted(_LOG_THRESHOLDS, bilin_log, side="right").astype(np.uint8)
         if not classes_sub.any():
             return TRANSPARENT_TILE
         image = np.zeros((TILE, TILE), dtype=np.uint8)
-        image[np.ix_(valid_j, valid_i)] = classes_sub
+        image[np.ix_(rj, ci)] = classes_sub
         return encode_png(image)
 
     # Zooms larges (un pixel couvre plusieurs nœuds) : classe maximale du pixel pour ne pas effacer une averse.

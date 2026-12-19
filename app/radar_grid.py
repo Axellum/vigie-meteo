@@ -43,6 +43,10 @@ MM_5MIN_TO_MM_H = 12.0
 
 # Seuils des classes d'intensité (mm/h) : en dessous du premier, ou hors couverture, rien n'est dessiné.
 THRESHOLDS_MM_H = (0.1, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0)
+# Une intensité représentative (mm/h) par classe 0..9, et son logarithme, pour l'interpolation bilinéaire des zooms fins.
+_CLASS_TO_MM_H = np.array([0.0, 0.25, 0.72, 1.45, 2.85, 5.70, 11.3, 22.6, 45.2, 80.0], dtype=np.float32)
+_CLASS_TO_LOG = np.log1p(_CLASS_TO_MM_H * np.float32(10.0))
+_LOG_THRESHOLDS = np.log1p(np.asarray(THRESHOLDS_MM_H, dtype=np.float32) * np.float32(10.0))
 # Une couleur (R, V, B, A) par classe 1..9 ; la classe 0 est transparente.
 PALETTE = (
     (0, 0, 0, 0),
@@ -343,27 +347,95 @@ def pool_factor(zoom: int, ref_lat: float = 46.5, pixel_m: float = PIXEL_M) -> i
     return 8
 
 
-def tile_lonlat(z: int, x: int, y: int) -> tuple[np.ndarray, np.ndarray]:
-    """Les longitudes et latitudes (degrés, WGS84) du centre des 256 x 256 pixels de la tuile (z, x, y), lignes du nord au sud."""
+def _tile_lonlat_1d(z: int, x: int, y: int) -> tuple[np.ndarray, np.ndarray]:
+    """Les longitudes `(1, TILE)` et latitudes `(TILE, 1)` du centre des pixels de la tuile (z, x, y), à diffuser l'une sur l'autre
+    (256 + 256 calculs trigonométriques au lieu de 65 536)."""
     n = 2**z
     steps = (np.arange(TILE) + 0.5) / TILE
-    lon = (x + steps) / n * 360.0 - 180.0
-    lat = np.degrees(np.arctan(np.sinh(np.pi * (1.0 - 2.0 * (y + steps) / n))))
-    lon_grid, lat_grid = np.meshgrid(lon, lat)
+    lon = ((x + steps) / n * 360.0 - 180.0)[None, :]
+    lat = np.degrees(np.arctan(np.sinh(np.pi * (1.0 - 2.0 * (y + steps) / n))))[:, None]
+    return lon, lat
+
+
+def tile_lonlat(z: int, x: int, y: int) -> tuple[np.ndarray, np.ndarray]:
+    """Les longitudes et latitudes (degrés, WGS84) du centre des 256 x 256 pixels de la tuile (z, x, y), lignes du nord au sud."""
+    lon, lat = _tile_lonlat_1d(z, x, y)
+    lon_grid, lat_grid = np.meshgrid(lon[0], lat[:, 0])
     return lon_grid, lat_grid
 
 
+def _sample_bilinear(classes: np.ndarray, area: RadarArea, px: np.ndarray, py: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Les classes aux points donnés, interpolées entre les centres des mailles (en log1p(mm/h / 0,1)) puis reclassées.
+
+    Utilisée là où l'image n'est pas réduite (`pool_factor` = 1). Hors couverture, une maille vaut 0 (sec) : l'interpolation
+    ne dépasse jamais la plus forte des quatre mailles voisines, donc ne crée pas de pluie là où aucune n'est mesurée."""
+    cell = area.pixel_m
+    rows, cols = classes.shape
+    fx_raw = px / cell
+    fy_raw = (area.top_m - py) / cell
+    inside = (fx_raw >= 0.0) & (fx_raw < cols) & (fy_raw >= 0.0) & (fy_raw < rows)
+    if not inside.any():
+        return np.zeros(px.shape, dtype=np.uint8), inside
+
+    all_in = bool(inside.all())
+    # Le centre d'une maille est en (col + 0,5, row + 0,5) * maille ; la demi-maille du bord prend la valeur de la maille du bord.
+    fx = np.clip((fx_raw if all_in else fx_raw[inside]) - 0.5, 0.0, cols - 1.0).ravel()
+    fy = np.clip((fy_raw if all_in else fy_raw[inside]) - 0.5, 0.0, rows - 1.0).ravel()
+    c0 = fx.astype(np.int32)
+    r0 = fy.astype(np.int32)
+    c1 = np.minimum(c0 + 1, cols - 1)
+    r1 = np.minimum(r0 + 1, rows - 1)
+
+    ra, rb = int(r0.min()), int(r1.max()) + 1
+    ca, cb = int(c0.min()), int(c1.max()) + 1
+    sub = classes[ra:rb, ca:cb]
+    if not sub.any():
+        return np.zeros(px.shape, dtype=np.uint8), inside
+
+    sw = cb - ca
+    lr0 = (r0 - ra) * sw
+    lr1 = (r1 - ra) * sw
+    lc0 = c0 - ca
+    lc1 = c1 - ca
+    sub_flat = _CLASS_TO_LOG[np.minimum(sub, 9)].ravel()
+    v00 = sub_flat[lr0 + lc0]
+    v01 = sub_flat[lr0 + lc1]
+    v10 = sub_flat[lr1 + lc0]
+    v11 = sub_flat[lr1 + lc1]
+
+    wx = (fx - c0).astype(np.float32)
+    wy = (fy - r0).astype(np.float32)
+    h0 = v00 + wx * (v01 - v00)
+    h1 = v10 + wx * (v11 - v10)
+    val = h0 + wy * (h1 - h0)
+    out = np.searchsorted(_LOG_THRESHOLDS, val, side="right").astype(np.uint8)
+    if all_in:
+        return out.reshape(px.shape), inside
+    image = np.zeros(px.shape, dtype=np.uint8)
+    image[inside] = out
+    return image, inside
+
+
 def sample_classes(frame: RadarFrame, z: int, lon_grid: np.ndarray, lat_grid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Les classes de l'image aux points donnés (l'image réduite au zoom `z`) et où ces points tombent dans la grille de l'image."""
+    """Les classes de l'image aux points donnés (interpolées si l'image n'est pas réduite au zoom `z`, sinon lues dans l'image
+    réduite) et où ces points tombent dans la grille de l'image."""
     area = frame.area
     px, py = area.project(lat_grid, lon_grid)
+    target_shape = np.broadcast_shapes(lat_grid.shape, lon_grid.shape)
+    if px.shape != target_shape or py.shape != target_shape:
+        px, py = np.broadcast_arrays(
+            np.broadcast_to(px, target_shape),
+            np.broadcast_to(py, target_shape),
+        )
     factor = pool_factor(z, area.ref_lat, area.pixel_m)
+    if factor == 1:
+        return _sample_bilinear(frame.classes, area, px, py)
     cell = area.pixel_m * factor
     col = np.floor(px / cell).astype(np.int64)
     row = np.floor((area.top_m - py) / cell).astype(np.int64)
     pooled = frame.pooled(factor)
     inside = (col >= 0) & (col < pooled.shape[1]) & (row >= 0) & (row < pooled.shape[0])
-    image = np.zeros(lon_grid.shape, dtype=np.uint8)
+    image = np.zeros(target_shape, dtype=np.uint8)
     if inside.any():
         image[inside] = pooled[row[inside], col[inside]]
     return image, inside
@@ -373,7 +445,7 @@ def tile_png(frame: RadarFrame, z: int, x: int, y: int) -> bytes:
     """La tuile (z, x, y) de la carte Web Mercator (schéma « slippy map ») : PNG de 256 px, transparent où il ne pleut pas."""
     if not (0 <= z <= MAX_ZOOM) or not (0 <= x < 2**z) or not (0 <= y < 2**z):
         raise ValueError("tuile hors de la carte")
-    lon_grid, lat_grid = tile_lonlat(z, x, y)
+    lon_grid, lat_grid = _tile_lonlat_1d(z, x, y)
     image, inside = sample_classes(frame, z, lon_grid, lat_grid)
     if not inside.any() or not image.any():
         return TRANSPARENT_TILE

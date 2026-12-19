@@ -101,7 +101,7 @@ def test_classify_mm_5min_matches_radar_thresholds_and_discards_invalid() -> Non
 # ------------------------------------------------------------------------------------------------ rendu tuiles
 
 
-@pytest.mark.parametrize("zoom", [3, 5, 6, 8, 9, 10])
+@pytest.mark.parametrize("zoom", [3, 5, 6, 7, 8, 9, 10])
 def test_piaf_tile_places_rain_accurately_across_zooms(zoom: int) -> None:
     # 0,4 mm en 5 min = 4,8 mm/h -> classe 5 (>= 4,0 et < 8,0 mm/h)
     grid = make_piaf_grid(rain_at=PARIS, mm_5min=0.4, half=4)
@@ -149,6 +149,79 @@ def test_piaf_tile_rejects_out_of_range_zoom_and_coords() -> None:
     for z, x, y in ((2, 0, 0), (11, 0, 0), (8, -1, 0), (8, 256, 0), (8, 0, -1), (8, 0, 256)):
         with pytest.raises(ValueError):
             piaf_tile_png(grid, z, x, y)
+
+
+def _png_chunks(png: bytes) -> dict[bytes, bytes]:
+    chunks: dict[bytes, bytes] = {}
+    pos = 8
+    while pos < len(png):
+        (length,) = struct.unpack(">I", png[pos : pos + 4])
+        kind, body = png[pos + 4 : pos + 8], png[pos + 8 : pos + 8 + length]
+        chunks[kind] = body
+        pos += 12 + length
+    return chunks
+
+
+@pytest.mark.parametrize("zoom", [7, 8, 10])
+def test_piaf_tile_bilinear_smooths_sharp_step_at_fine_zooms(zoom: int) -> None:
+    values = np.zeros((PIAF_NJ, PIAF_NI), dtype=np.float32)
+    idx = make_piaf_grid().index(*PARIS)
+    assert idx is not None
+    j, i = idx
+    # Une marche franche du sec (0) à la forte pluie (2,0 mm en 5 min = 24 mm/h, classe 7) au milieu de Paris.
+    values[j - 8 : j + 9, i : i + 12] = 2.0
+    grid = LatLonGrid(values=values, lat0=41.0, lon0=354.0, dlat=0.01, dlon=0.01)
+    tx, ty, _, _ = place_in_tile(*PARIS, zoom)
+    png = piaf_tile_png(grid, zoom, tx, ty)
+    unique = set(np.unique(read_png(png)).tolist())
+    # Le bord se fond par des classes intermédiaires (au nœud le plus proche, il n'y aurait que 0 et 7), sans dépasser la pluie.
+    assert 7 in unique and unique & {1, 2, 3, 4, 5, 6}, f"z={zoom} : {unique}"
+    assert max(unique) == 7
+    # La tuile interpolée reste un PNG 8 bits à palette, avec la même palette et la même transparence.
+    chunks = _png_chunks(png)
+    assert chunks[b"IHDR"][8:10] == bytes((8, 3))
+    assert chunks[b"PLTE"] == b"".join(bytes(c[:3]) for c in PALETTE)
+    assert chunks[b"tRNS"] == bytes(c[3] for c in PALETTE)
+
+
+@pytest.mark.parametrize("zoom", [8, 10])
+def test_piaf_tile_handles_nan_invalid_and_grid_borders(zoom: int) -> None:
+    # 1) Une grille entièrement invalide (NaN, inf, négatif, > 500 mm) reste transparente.
+    bad = np.full((PIAF_NJ, PIAF_NI), np.nan, dtype=np.float32)
+    bad[0:100, 0:100] = np.inf
+    bad[100:200, 0:100] = -1.0
+    bad[200:300, 0:100] = 600.0
+    bad_grid = LatLonGrid(values=bad, lat0=41.0, lon0=354.0, dlat=0.01, dlon=0.01)
+    tx, ty, _, _ = place_in_tile(*PARIS, zoom)
+    assert piaf_tile_png(bad_grid, zoom, tx, ty) == TRANSPARENT_TILE
+
+    # 2) De la pluie (0,4 mm en 5 min, classe 5) contre des nœuds NaN : un NaN compte comme sec. Le bord se fond vers 0 sans
+    #    dépasser la classe 5, et le pixel d'un nœud NaN à 3 mailles de la pluie reste sec.
+    idx = bad_grid.index(*PARIS)
+    assert idx is not None
+    j, i = idx
+    mixed = np.zeros((PIAF_NJ, PIAF_NI), dtype=np.float32)
+    mixed[j - 5 : j + 6, i - 5 : i + 1] = 0.4
+    mixed[j - 5 : j + 6, i + 1 : i + 11] = np.nan
+    mixed_grid = LatLonGrid(values=mixed, lat0=41.0, lon0=354.0, dlat=0.01, dlon=0.01)
+    image = read_png(piaf_tile_png(mixed_grid, zoom, tx, ty))
+    unique = set(np.unique(image).tolist())
+    assert max(unique) == 5 and unique & {1, 2, 3, 4}, f"z={zoom} : {unique}"
+    nx, ny, npx, npy = place_in_tile(41.0 + j * 0.01, -6.0 + (i + 3) * 0.01, zoom)
+    assert (nx, ny) == (tx, ty) and image[npy, npx] == 0
+
+    # 3) De la pluie sur les coins sud-ouest (41,0 ; -6,0) et nord-est (51,5 ; 10,5) : le pixel du nœud du coin garde la classe 5
+    #    (la demi-maille du bord prend la valeur du bord) et le bord intérieur de la tache se fond.
+    corner_vals = np.zeros((PIAF_NJ, PIAF_NI), dtype=np.float32)
+    corner_vals[0:3, 0:3] = 0.4
+    corner_vals[-3:, -3:] = 0.4
+    corner_grid = LatLonGrid(values=corner_vals, lat0=41.0, lon0=354.0, dlat=0.01, dlon=0.01)
+    for lat, lon in ((41.0, -6.0), (51.5, 10.5)):
+        cx, cy, cpx, cpy = place_in_tile(lat, lon, zoom)
+        c_img = read_png(piaf_tile_png(corner_grid, zoom, cx, cy))
+        assert c_img.shape == (TILE, TILE)
+        assert c_img[cpy, cpx] == 5
+        assert set(np.unique(c_img).tolist()) & {1, 2, 3, 4}, f"z={zoom}, coin ({lat}, {lon})"
 
 
 # ------------------------------------------------------------------------------------------------ routes FastAPI
