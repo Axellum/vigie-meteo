@@ -424,6 +424,7 @@ def _make_pressure_lab(tmp_path: Path, monkeypatch):
                 await stop(w)
             assert len(grants) == len(events) and not tickets
             assert max_in_60s(grants) <= 45
+            assert max_in_60s([t for t, _, _ in events]) <= 45
 
     return session()
 
@@ -469,6 +470,7 @@ async def test_busy_two_workers_restart_404_and_late_publish_stay_within_45_per_
         assert a.current_run().run == b.current_run().run
         assert sum(run == _cov(-600) and status == 200 for _, run, status in lab.events) == 18
         assert max_in_60s(lab.grants) <= 45
+        assert max_in_60s([t for t, _, _ in lab.events]) <= 45
 
 
 async def test_all_candidates_404_are_shared_across_workers_without_opening_circuit(

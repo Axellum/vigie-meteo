@@ -179,6 +179,7 @@ class MergedEurope:
     avant d'être complète."""
 
     WAIT_FRANCE_S = 600
+    FRANCE_FALLBACK_SECONDS = 3600
 
     def __init__(self, europe: Any, france: Any, now: Callable[[], float] = time.time) -> None:
         self.europe = europe  # des collecteurs : `.store` est lu, rien n'est écrit
@@ -233,8 +234,9 @@ class MergedEurope:
                     if f > newest_opera + MAX_EPOCH_GAP_S:
                         status_by_epoch.setdefault(f, False)
             else:
+                keep_s = int(getattr(self.europe.store, "keep_seconds", self.FRANCE_FALLBACK_SECONDS))
                 for f in france_epochs:
-                    if now - f <= self.WAIT_FRANCE_S:
+                    if now - f <= keep_s:
                         status_by_epoch.setdefault(f, False)
             return sorted(status_by_epoch.items())
 

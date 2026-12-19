@@ -430,3 +430,28 @@ def test_europe_corrupt_opera_file_is_never_marked_complete(tmp_path: Path) -> N
         assert res.headers["x-radar-complete"] == "0"
         assert "immutable" not in res.headers["cache-control"]
         assert c.get(f"/v1/radar/europe/tiles/{EPOCH}-1/{ZOOM}/{x}/{y}.png").status_code == 404
+
+
+def test_europe_keeps_one_hour_france_fallback_when_opera_is_empty(tmp_path: Path) -> None:
+    """When OPERA has been empty for > 60 min while France (kept 3 h) continues publishing every 5 min,
+    MergedEurope must expose a full 1-hour (3600 s, 12 frames) provisional France-only loop instead of
+    truncating to WAIT_FRANCE_S (10 min / 3 frames), while excluding France frames older than 1 h."""
+    with api_client(tmp_path) as c:
+        v: MergedEurope = c.app.state.radar_views["europe"]
+        now = float(EPOCH + 3600)
+        v._now = lambda: now
+        # Save 14 France frames: 2 older than 1 h (now - 4200, now - 3900) and 12 within the last hour (now - 3300 .. now).
+        for k in range(14, -1, -1):
+            if k == 12:
+                continue  # test exact 12 frames [now - 3300 .. now] plus 2 > 3600 s (k=13 -> 3900 s, k=14 -> 4200 s)
+            ts = int(now) - 300 * k
+            v.france.store.save(france_frame((PARIS, 4), end=datetime.fromtimestamp(ts, tz=UTC)))
+        status = v.frames_status()
+        assert len(status) == 12
+        assert status == [(int(now) - 300 * k, False) for k in range(11, -1, -1)]
+        oldest_kept = int(now) - 3300
+        too_old = int(now) - 3900
+        xp, yp, pxp, pyp = tile_of(*PARIS)
+        r_ok = c.get(f"/v1/radar/europe/tiles/{oldest_kept}-0/{ZOOM}/{xp}/{yp}.png")
+        assert r_ok.status_code == 200 and int(read_png(r_ok.content)[pyp, pxp]) == 4
+        assert c.get(f"/v1/radar/europe/tiles/{too_old}/{ZOOM}/{xp}/{yp}.png").status_code == 404
