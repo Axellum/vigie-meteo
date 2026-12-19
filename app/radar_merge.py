@@ -43,7 +43,7 @@ from typing import Any
 
 import numpy as np
 
-from app.radar_grid import METROPOLE, TRANSPARENT_TILE, RadarFrame, encode_png, sample_classes, tile_lonlat
+from app.radar_grid import METROPOLE, TRANSPARENT_TILE, RadarFrame, _tile_lonlat_1d, encode_png, sample_classes
 
 # Les classes d'OPERA sont abaissées de tant (la classe 1 devient 0 : sèche). Voir l'en-tête.
 OPERA_SHIFT = 1
@@ -101,11 +101,12 @@ class FranceCoverage:
     def sample(self, lon_grid: np.ndarray, lat_grid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """(poids de 0 à 1, couvert) aux points donnés ; 0 et faux hors de la grille de la lame d'eau."""
         px, py = METROPOLE.project(lat_grid, lon_grid)
+        target_shape = np.broadcast_shapes(lat_grid.shape, lon_grid.shape)
         col = np.floor(px / COVERAGE_CELL_M).astype(np.int64)
         row = np.floor((METROPOLE.top_m - py) / COVERAGE_CELL_M).astype(np.int64)
         inside = (col >= 0) & (col < self.weight.shape[1]) & (row >= 0) & (row < self.weight.shape[0])
-        weight = np.zeros(lon_grid.shape, dtype=np.float32)
-        covered = np.zeros(lon_grid.shape, dtype=bool)
+        weight = np.zeros(target_shape, dtype=np.float32)
+        covered = np.zeros(target_shape, dtype=bool)
         weight[inside] = self.weight[row[inside], col[inside]] / 255.0
         covered[inside] = self.covered[row[inside], col[inside]]
         return weight, covered
@@ -115,7 +116,7 @@ def merged_classes(
     europe: RadarFrame, france: RadarFrame | None, coverage: FranceCoverage | None, z: int, x: int, y: int
 ) -> tuple[np.ndarray, bool]:
     """Les classes de la tuile fusionnée (256 x 256) et si la tuile touche une des grilles."""
-    lon_grid, lat_grid = tile_lonlat(z, x, y)
+    lon_grid, lat_grid = _tile_lonlat_1d(z, x, y)
     opera, inside = sample_classes(europe, z, lon_grid, lat_grid)
     if coverage is None:
         return opera, bool(inside.any())  # sans couverture connue : OPERA brut, comme avant la fusion

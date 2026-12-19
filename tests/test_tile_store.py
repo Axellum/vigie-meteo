@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import threading
+import zlib
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
@@ -19,8 +20,8 @@ import app.main as main_module
 from app.collectors.meteofrance import PiafRun
 from app.piaf_grid import grid_bounds, piaf_tile_png
 from app.piaf_store import _try_lock, _unlock
-from app.radar_grid import METROPOLE, TRANSPARENT_TILE, RadarFrame, tile_png
-from app.tile_store import DONE, STYLE_ID, Prerenderer, TileStore, tile_range
+from app.radar_grid import METROPOLE, PALETTE, THRESHOLDS_MM_H, TRANSPARENT_TILE, RadarFrame, tile_png
+from app.tile_store import DONE, STYLE_ID, STYLE_VERSION, Prerenderer, TileStore, tile_range
 from tests.radar_h5 import make_h5
 from tests.test_piaf_tiles import PARIS, RUN_TIME, api_client, make_piaf_grid, make_wcs_handler, read_png
 from tests.test_piaf_tiles import place_in_tile as piaf_place
@@ -58,6 +59,8 @@ def test_a_transparent_tile_is_an_empty_file_and_reads_back_as_the_transparent_p
     store = TileStore(tmp_path)
     path = store.piaf_tile(1000, 1300, 8, 130, 90)
     assert path is not None and STYLE_ID and f"style-{STYLE_ID:08x}" in str(path)
+    legacy_style_id = zlib.crc32(repr((PALETTE, THRESHOLDS_MM_H)).encode()) & 0xFFFFFFFF
+    assert STYLE_VERSION >= 2 and STYLE_ID != legacy_style_id
     assert store.read(path) is None
     store.write(path, TRANSPARENT_TILE)
     assert path.stat().st_size == 0 and store.read(path) == TRANSPARENT_TILE

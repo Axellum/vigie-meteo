@@ -207,6 +207,74 @@ def test_png_is_small_and_valid() -> None:
     assert png != TRANSPARENT_TILE and len(png) < 20_000
 
 
+def _png_chunks(png: bytes) -> dict[bytes, bytes]:
+    chunks: dict[bytes, bytes] = {}
+    pos = 8
+    while pos < len(png):
+        (length,) = struct.unpack(">I", png[pos : pos + 4])
+        kind, body = png[pos + 4 : pos + 8], png[pos + 8 : pos + 8 + length]
+        chunks[kind] = body
+        pos += 12 + length
+    return chunks
+
+
+@pytest.mark.parametrize("zoom", [6, 7, 8, 10])
+def test_radar_tile_preserves_exact_palette_and_transparency_chunks(zoom: int) -> None:
+    from app.radar_grid import PALETTE
+
+    frame = frame_with_rain_at(*PARIS, cls=5, half=20)
+    x, y, _, _ = place_in_tile(*PARIS, zoom)
+    chunks = _png_chunks(tile_png(frame, zoom, x, y))
+    assert chunks[b"PLTE"] == b"".join(bytes(c[:3]) for c in PALETTE)
+    assert chunks[b"tRNS"] == bytes(c[3] for c in PALETTE)
+
+
+def test_radar_pool_factor_aligns_z6_and_z7_to_mercator_pixel_footprint() -> None:
+    assert pool_factor(6) == 4
+    assert pool_factor(7) == 2
+    assert pool_factor(8) == 1
+    assert pool_factor(10) == 1
+
+
+@pytest.mark.parametrize("zoom", [8, 10])
+def test_radar_tile_bilinear_smooths_sharp_step_at_fine_zooms(zoom: int) -> None:
+    classes = np.zeros((SIZE, SIZE), dtype=np.uint8)
+    x, y = project(*PARIS)
+    col, row = int(x // PIXEL_M), int((TOP_M - y) // PIXEL_M)
+    classes[row - 16 : row + 17, col : col + 20] = 7
+    frame = RadarFrame(end=END, classes=classes)
+    tx, ty, _, _ = place_in_tile(*PARIS, zoom)
+    image = read_png(tile_png(frame, zoom, tx, ty))
+    unique = set(np.unique(image).tolist())
+    assert 7 in unique
+    assert unique & {1, 2, 3, 4, 5, 6}, f"expected intermediate interpolated classes at z={zoom}, got {unique}"
+
+
+@pytest.mark.parametrize("zoom", [6, 7])
+def test_radar_tile_broad_zooms_use_pooled_blocks_without_interpolation(zoom: int) -> None:
+    classes = np.zeros((SIZE, SIZE), dtype=np.uint8)
+    x, y = project(*PARIS)
+    col, row = int(x // PIXEL_M), int((TOP_M - y) // PIXEL_M)
+    classes[row - 16 : row + 17, col : col + 20] = 7
+    frame = RadarFrame(end=END, classes=classes)
+    tx, ty, _, _ = place_in_tile(*PARIS, zoom)
+    image = read_png(tile_png(frame, zoom, tx, ty))
+    assert set(np.unique(image).tolist()) == {0, 7}
+
+
+@pytest.mark.parametrize("zoom", [6, 8, 10])
+def test_radar_tile_handles_grid_corners_cleanly(zoom: int) -> None:
+    classes = np.zeros((SIZE, SIZE), dtype=np.uint8)
+    classes[0:6, 0:6] = 5
+    classes[-6:, -6:] = 5
+    frame = RadarFrame(end=END, classes=classes)
+    for lat, lon in ((53.67, -9.965), (37.45745953865351, 11.976054526221487)):
+        tx, ty, _, _ = place_in_tile(lat, lon, zoom)
+        image = read_png(tile_png(frame, zoom, tx, ty))
+        assert image.shape == (TILE, TILE)
+        assert (image == 5).any()
+
+
 # ------------------------------------------------------------------------------------------------ images gardées
 
 

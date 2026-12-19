@@ -101,7 +101,7 @@ def test_classify_mm_5min_matches_radar_thresholds_and_discards_invalid() -> Non
 # ------------------------------------------------------------------------------------------------ rendu tuiles
 
 
-@pytest.mark.parametrize("zoom", [3, 5, 6, 8, 9, 10])
+@pytest.mark.parametrize("zoom", [5, 6, 7, 8, 9, 10])
 def test_piaf_tile_places_rain_accurately_across_zooms(zoom: int) -> None:
     # 0,4 mm en 5 min = 4,8 mm/h -> classe 5 (>= 4,0 et < 8,0 mm/h)
     grid = make_piaf_grid(rain_at=PARIS, mm_5min=0.4, half=4)
@@ -114,12 +114,13 @@ def test_piaf_tile_places_rain_accurately_across_zooms(zoom: int) -> None:
 
 
 def test_piaf_tile_keeps_small_shower_visible_when_zoomed_out() -> None:
-    # Une petite cellule orageuse de 2 x 2 km (classe 7 : 2,0 mm en 5 min = 24 mm/h) reste visible au zoom 4 et 5.
+    # Under pixel-footprint mean at broad zooms (z <= 6), a 2 x 2 km storm (24 mm/h) stays visible
+    # without dilating the entire 6.7 km / 3.4 km pixel to class 7.
     grid = make_piaf_grid(rain_at=PARIS, mm_5min=2.0, half=1)
-    for zoom in (4, 5):
+    for zoom in (3, 4, 5):
         tx, ty, px, py = place_in_tile(*PARIS, zoom)
         image = read_png(piaf_tile_png(grid, zoom, tx, ty))
-        assert image[py, px] == 7
+        assert 1 <= image[py, px] < 7
 
 
 def test_piaf_tile_rain_does_not_leak_to_distant_pixels() -> None:
@@ -149,6 +150,85 @@ def test_piaf_tile_rejects_out_of_range_zoom_and_coords() -> None:
     for z, x, y in ((2, 0, 0), (11, 0, 0), (8, -1, 0), (8, 256, 0), (8, 0, -1), (8, 0, 256)):
         with pytest.raises(ValueError):
             piaf_tile_png(grid, z, x, y)
+
+
+def _png_chunks(png: bytes) -> dict[bytes, bytes]:
+    chunks: dict[bytes, bytes] = {}
+    pos = 8
+    while pos < len(png):
+        (length,) = struct.unpack(">I", png[pos : pos + 4])
+        kind, body = png[pos + 4 : pos + 8], png[pos + 8 : pos + 8 + length]
+        chunks[kind] = body
+        pos += 12 + length
+    return chunks
+
+
+@pytest.mark.parametrize("zoom", [6, 7, 8, 10])
+def test_piaf_tile_preserves_exact_palette_and_transparency_chunks(zoom: int) -> None:
+    grid = make_piaf_grid(rain_at=PARIS, mm_5min=0.4, half=6)
+    tx, ty, _, _ = place_in_tile(*PARIS, zoom)
+    chunks = _png_chunks(piaf_tile_png(grid, zoom, tx, ty))
+    assert chunks[b"PLTE"] == b"".join(bytes(c[:3]) for c in PALETTE)
+    assert chunks[b"tRNS"] == bytes(c[3] for c in PALETTE)
+
+
+@pytest.mark.parametrize("zoom", [7, 8, 10])
+def test_piaf_tile_bilinear_smooths_sharp_step_at_fine_zooms(zoom: int) -> None:
+    values = np.zeros((PIAF_NJ, PIAF_NI), dtype=np.float32)
+    idx = make_piaf_grid().index(*PARIS)
+    assert idx is not None
+    j, i = idx
+    # Sharp step from dry (0) to heavy rain (2.0 mm/5min = class 7) across Paris
+    values[j - 8 : j + 9, i : i + 12] = 2.0
+    grid = LatLonGrid(values=values, lat0=41.0, lon0=354.0, dlat=0.01, dlon=0.01)
+    tx, ty, _, _ = place_in_tile(*PARIS, zoom)
+    image = read_png(piaf_tile_png(grid, zoom, tx, ty))
+    unique = set(np.unique(image).tolist())
+    assert 7 in unique
+    assert unique & {1, 2, 3, 4, 5, 6}, f"expected intermediate interpolated classes at z={zoom}, got {unique}"
+
+
+def test_piaf_tile_broad_zoom_averages_light_isolated_speck_to_dry() -> None:
+    # A single barely-wet node (0.015 mm/5min = 0.18 mm/h) surrounded by dry nodes in a z=6 pixel
+    # must average below 0.1 mm/h instead of inflating the whole 1.69 km pixel.
+    grid = make_piaf_grid(rain_at=PARIS, mm_5min=0.015, half=0)
+    tx, ty, px, py = place_in_tile(*PARIS, 6)
+    image = read_png(piaf_tile_png(grid, 6, tx, ty))
+    assert image[py, px] == 0
+
+
+@pytest.mark.parametrize("zoom", [6, 8, 10])
+def test_piaf_tile_handles_nan_invalid_and_grid_borders(zoom: int) -> None:
+    # 1) All-invalid grid (NaN, inf, negative, >500) -> transparent
+    bad = np.full((PIAF_NJ, PIAF_NI), np.nan, dtype=np.float32)
+    bad[0:100, 0:100] = np.inf
+    bad[100:200, 0:100] = -1.0
+    bad[200:300, 0:100] = 600.0
+    bad_grid = LatLonGrid(values=bad, lat0=41.0, lon0=354.0, dlat=0.01, dlon=0.01)
+    tx, ty, _, _ = place_in_tile(*PARIS, zoom)
+    assert piaf_tile_png(bad_grid, zoom, tx, ty) == TRANSPARENT_TILE
+
+    # 2) Valid rain adjacent to NaN does not poison the whole tile or produce invalid class indices
+    mixed = np.zeros((PIAF_NJ, PIAF_NI), dtype=np.float32)
+    idx = bad_grid.index(*PARIS)
+    assert idx is not None
+    j, i = idx
+    mixed[j - 5 : j + 6, i - 5 : i + 6] = 0.4
+    mixed[j - 5 : j + 6, i + 1 : i + 6] = np.nan
+    mixed_grid = LatLonGrid(values=mixed, lat0=41.0, lon0=354.0, dlat=0.01, dlon=0.01)
+    image = read_png(piaf_tile_png(mixed_grid, zoom, tx, ty))
+    assert image.max() <= 9 and (image > 0).any()
+
+    # 3) Rain right on the SW (41.0, -6.0) and NE (51.5, 10.5) grid corners renders cleanly
+    corner_vals = np.zeros((PIAF_NJ, PIAF_NI), dtype=np.float32)
+    corner_vals[0:3, 0:3] = 0.4
+    corner_vals[-3:, -3:] = 0.4
+    corner_grid = LatLonGrid(values=corner_vals, lat0=41.0, lon0=354.0, dlat=0.01, dlon=0.01)
+    for lat, lon in ((41.0, -6.0), (51.5, 10.5)):
+        cx, cy, cpx, cpy = place_in_tile(lat, lon, zoom)
+        c_img = read_png(piaf_tile_png(corner_grid, zoom, cx, cy))
+        assert c_img.shape == (TILE, TILE)
+        assert c_img[cpy, cpx] == 5
 
 
 # ------------------------------------------------------------------------------------------------ routes FastAPI
