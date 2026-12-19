@@ -7,7 +7,7 @@ d'écriture des 634 cartes gardées dans `partial/`, journaux de la passerelle d
   entre la 41e et la 56e 1 à 10 fois sur 100 ; aucune carte n'est arrivée après la 38e seconde ; l'accès que le refus annonce est
   toujours la minute suivante (médiane + 0,1 min) ;
 - nos requêtes partaient à toute seconde puis attendaient 30 s à 5 min : 76 % refusées le 19/12 (~39 requêtes par heure pour les
-  deux produits), et les runs lus à 82-99 cartes sur 119 (PE-AROME) ou 101-110 sur 140 (PE-ARPEGE) étaient abandonnés pour le run
+  deux produits), et les runs lus à 81-98 cartes sur 119 (PE-AROME) ou 101-110 sur 140 (PE-ARPEGE) étaient abandonnés pour le run
   suivant : aucun run complet depuis le 17/12.
 
 Ici, le vrai limiteur commun (`SharedQuota`) et les vrais lecteurs tournent sur une horloge simulée : une journée dure quelques

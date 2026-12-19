@@ -28,7 +28,7 @@ relevé du 17 au 19/12/2026 sur Oracle (compteurs du limiteur toutes les 15 s, h
 les requêtes d'ensemble par minute pleine. Une requête partie entre la 11e et la 26e seconde d'une minute passe 60 à 82 fois sur
 100, entre la 41e et la 56e 1 à 10 fois sur 100, et aucune carte n'est arrivée après la 38e seconde ; l'accès qu'annonce le refus
 est toujours la minute suivante. Nos requêtes partaient à toute seconde, puis attendaient 30 s à 5 min (`app/quota.py`) : 76 %
-refusées, ~39 requêtes par heure pour les deux produits, et des runs lus à 82-99 cartes sur 119 abandonnés pour le run suivant.
+refusées, ~39 requêtes par heure pour les deux produits, et des runs lus à 81-98 cartes sur 119 abandonnés pour le run suivant.
 Donc, après un premier refus, les requêtes ne partent plus que dans les `MINUTE_OPEN_S` premières secondes d'une minute, une à la
 fois, au rythme réglé ; un refus fait réessayer à la minute ouverte suivante (après l'attente du limiteur) ; et un run lu au moins
 à moitié est fini avant d'en commencer un plus récent, tant qu'il est frais (`*_MAX_AGE_MINUTES`).
@@ -438,7 +438,7 @@ class _EnsembleCollector:
 
     def _unfinished(self, now: float, latest: int) -> datetime | None:
         """Le run commencé le plus avancé, s'il a au moins la moitié de ses cartes et qu'il est encore frais : on le finit avant d'en
-        commencer un plus récent (le 18/12/2026, trois runs PE-AROME lus à 82, 91 et 99 cartes sur 119 ont été abandonnés)."""
+        commencer un plus récent (le 18/12/2026, trois runs PE-AROME lus à 98, 81 et 90 cartes sur 119 ont été abandonnés)."""
         best: tuple[int, int] | None = None
         for epoch, count in self.store.partial_counts().items():
             if epoch <= latest or 2 * count < self.maps_per_run or now - epoch > self._fresh_s:
