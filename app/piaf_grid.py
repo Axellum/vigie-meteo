@@ -27,6 +27,8 @@ _MAX_VALID_MM_5MIN = 500.0
 _MIN_WET_MM_5MIN = np.float32(0.0083)
 # Échelle log1p(mm/h / 0,1) de l'interpolation bilinéaire des zooms fins (la pluie varie plutôt en rapport qu'en écart).
 _LOG_THRESHOLDS = np.log1p(np.asarray(THRESHOLDS_MM_H, dtype=np.float32) * np.float32(10.0))
+# Rayon (en mailles) autour du centre d'un pic local isolé où l'on garde au moins la classe du pic.
+_PEAK_CORE_RADIUS_SQ = np.float32(0.35 * 0.35)
 
 
 def grid_bounds(grid: LatLonGrid) -> tuple[float, float, float, float]:
@@ -126,6 +128,46 @@ def piaf_tile_png(grid: LatLonGrid, z: int, x: int, y: int) -> bytes:
         horiz = h_left + wx * (log_sub[:, li1] - h_left)
         v_top = horiz[lj0]
         bilin_log = v_top + wy * (horiz[lj1] - v_top)
+
+        # Garde le cœur des pics locaux isolés (nœud 1x1 ou noyau 1x2) sans recréer d'escalier sur les bords ni les plateaux.
+        # On teste d'abord `is_peak` sur le petit sous-tableau pour ne rien payer sur les tuiles sans pic local.
+        pa, pb = max(0, ja - 1), min(nj, jb + 1)
+        qa, qb = max(0, ia - 1), min(ni, ib + 1)
+        raw_pad = grid.values[pa:pb, qa:qb]
+        valid_pad = np.isfinite(raw_pad) & (raw_pad >= 0.0) & (raw_pad <= _MAX_VALID_MM_5MIN)
+        mm_h_pad = np.where(valid_pad, raw_pad.astype(np.float32) * np.float32(MM_5MIN_TO_MM_H), np.float32(0.0))
+        log_pad = np.log1p(mm_h_pad * np.float32(10.0))
+        log_pad = np.pad(
+            log_pad,
+            ((1 if ja == pa else 0, 1 if pb == jb else 0), (1 if ia == qa else 0, 1 if qb == ib else 0)),
+            mode="constant",
+        )
+        bh, bw = jb - ja, ib - ia
+        center = log_pad[1 : 1 + bh, 1 : 1 + bw]
+        up = log_pad[0:bh, 1 : 1 + bw]
+        down = log_pad[2 : 2 + bh, 1 : 1 + bw]
+        left = log_pad[1 : 1 + bh, 0:bw]
+        right = log_pad[1 : 1 + bh, 2 : 2 + bw]
+        is_peak = (
+            (center > _LOG_THRESHOLDS[0])
+            & (center >= up)
+            & (center >= down)
+            & (center >= left)
+            & (center >= right)
+            & (((center > up).astype(np.uint8) + (center > down) + (center > left) + (center > right)) >= 3)
+        )
+        if is_peak.any():
+            jn = np.clip(np.rint(fj_sub).astype(np.int64), 0, nj - 1)
+            in_ = np.clip(np.rint(fi_sub).astype(np.int64), 0, ni - 1)
+            ljn = jn - ja
+            lin = in_ - ia
+            peak_hit = is_peak[np.ix_(ljn, lin)]
+            if peak_hit.any():
+                d2 = (fj_sub - jn).astype(np.float32)[:, None] ** 2 + (fi_sub - in_).astype(np.float32)[None, :] ** 2
+                peak_mask = peak_hit & (d2 <= _PEAK_CORE_RADIUS_SQ)
+                if peak_mask.any():
+                    nn_vals = center[np.ix_(ljn, lin)]
+                    bilin_log = np.where(peak_mask, np.maximum(bilin_log, nn_vals), bilin_log)
 
         classes_sub = np.searchsorted(_LOG_THRESHOLDS, bilin_log, side="right").astype(np.uint8)
         if not classes_sub.any():

@@ -47,6 +47,8 @@ THRESHOLDS_MM_H = (0.1, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0)
 _CLASS_TO_MM_H = np.array([0.0, 0.25, 0.72, 1.45, 2.85, 5.70, 11.3, 22.6, 45.2, 80.0], dtype=np.float32)
 _CLASS_TO_LOG = np.log1p(_CLASS_TO_MM_H * np.float32(10.0))
 _LOG_THRESHOLDS = np.log1p(np.asarray(THRESHOLDS_MM_H, dtype=np.float32) * np.float32(10.0))
+# Rayon (en mailles) autour du centre d'un pic local isolé où l'on garde au moins la classe du pic.
+_PEAK_CORE_RADIUS_SQ = np.float32(0.35 * 0.35)
 # Une couleur (R, V, B, A) par classe 1..9 ; la classe 0 est transparente.
 PALETTE = (
     (0, 0, 0, 0),
@@ -408,6 +410,46 @@ def _sample_bilinear(classes: np.ndarray, area: RadarArea, px: np.ndarray, py: n
     h0 = v00 + wx * (v01 - v00)
     h1 = v10 + wx * (v11 - v10)
     val = h0 + wy * (h1 - h0)
+
+    # Garde le cœur des pics locaux isolés (cellule 1x1 ou noyau 1x2) sans recréer d'escalier sur les bords ni les plateaux.
+    # On teste d'abord `is_peak` sur le petit sous-tableau pour ne rien payer sur les tuiles sans pic local.
+    pa, pb = max(0, ra - 1), min(rows, rb + 1)
+    qa, qb = max(0, ca - 1), min(cols, cb + 1)
+    pad_sub = np.pad(
+        classes[pa:pb, qa:qb],
+        ((1 if ra == pa else 0, 1 if pb == rb else 0), (1 if ca == qa else 0, 1 if qb == cb else 0)),
+        mode="constant",
+    )
+    bh, bw = rb - ra, cb - ca
+    center = pad_sub[1 : 1 + bh, 1 : 1 + bw]
+    up = pad_sub[0:bh, 1 : 1 + bw]
+    down = pad_sub[2 : 2 + bh, 1 : 1 + bw]
+    left = pad_sub[1 : 1 + bh, 0:bw]
+    right = pad_sub[1 : 1 + bh, 2 : 2 + bw]
+    is_peak = (
+        (center > 0)
+        & (center >= up)
+        & (center >= down)
+        & (center >= left)
+        & (center >= right)
+        & (((center > up).astype(np.uint8) + (center > down) + (center > left) + (center > right)) >= 3)
+    )
+    if is_peak.any():
+        fx_in = (fx_raw if all_in else fx_raw[inside]).ravel()
+        fy_in = (fy_raw if all_in else fy_raw[inside]).ravel()
+        cn = np.clip(np.floor(fx_in).astype(np.int32), 0, cols - 1)
+        rn = np.clip(np.floor(fy_in).astype(np.int32), 0, rows - 1)
+        peak_hit = is_peak[rn - ra, cn - ca]
+        if peak_hit.any():
+            hit_idx = np.flatnonzero(peak_hit)
+            dx = fx_in[hit_idx] - (cn[hit_idx].astype(np.float32) + np.float32(0.5))
+            dy = fy_in[hit_idx] - (rn[hit_idx].astype(np.float32) + np.float32(0.5))
+            in_core = (dx * dx + dy * dy) <= _PEAK_CORE_RADIUS_SQ
+            if in_core.any():
+                core_idx = hit_idx[in_core]
+                cls_nn = np.minimum(center[rn[core_idx] - ra, cn[core_idx] - ca], 9)
+                val[core_idx] = np.maximum(val[core_idx], _CLASS_TO_LOG[cls_nn])
+
     out = np.searchsorted(_LOG_THRESHOLDS, val, side="right").astype(np.uint8)
     if all_in:
         return out.reshape(px.shape), inside

@@ -557,3 +557,25 @@ def test_routes_serve_the_overseas_areas_and_keep_the_old_ones(tmp_path: Path) -
         assert sources["meteofrance-radar-antilles"]["status"] in ("fresh", "stale")
         for name in ("meteofrance-radar", "meteofrance-radar-reunion", "meteofrance-radar-new-caledonia"):
             assert sources[name]["status"] == "unavailable"
+
+
+def test_isolated_class_9_cell_preserves_peak_at_z10_without_affecting_edges() -> None:
+    classes = np.zeros((SIZE, SIZE), dtype=np.uint8)
+    x, y = project(*PARIS)
+    col, row = int(x // PIXEL_M), int((TOP_M - y) // PIXEL_M)
+    classes[row, col] = 9
+    frame = RadarFrame(end=END, classes=classes)
+    tx, ty, _, _ = place_in_tile(*PARIS, 10)
+    image = read_png(tile_png(frame, 10, tx, ty))
+    # Core keeps class 9 while the outer halo stays smoothly interpolated and bounded by 9.
+    assert int((image == 9).sum()) >= 4
+    assert int(image.max()) == 9
+    assert int((image == 1).sum()) > 0
+
+    # A straight step edge (0 | 7) is not a local peak: interpolation stays smooth (no class-7 plateau snap inside the edge).
+    edge = np.zeros((SIZE, SIZE), dtype=np.uint8)
+    edge[:, col:] = 7
+    edge_frame = RadarFrame(end=END, classes=edge)
+    edge_img = read_png(tile_png(edge_frame, 10, tx, ty))
+    assert set(np.unique(edge_img).tolist()) >= {1, 2, 3, 4, 5, 6, 7}
+    assert int(edge_img.max()) == 7

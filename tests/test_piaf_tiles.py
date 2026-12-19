@@ -448,3 +448,20 @@ def test_rain_nowcast_frames_and_tiles_routes(tmp_path: Path) -> None:
 
         # Échéance alignée postérieure au run chargé : tente un rafraîchissement, échoue en amont -> repli 404 propre
         assert client.get(f"/v1/rain-nowcast/tiles/{wet_epoch + 7200}/8/{tx}/{ty}.png").status_code == 404
+
+
+def test_isolated_class_9_piaf_node_preserves_peak_at_z10_and_never_creates_rain() -> None:
+    values = np.zeros((PIAF_NJ, PIAF_NI), dtype=np.float32)
+    j = round((PARIS[0] - 41.0) / 0.01)
+    i = round((PARIS[1] - (-6.0)) / 0.01)
+    values[j, i] = np.float32(80.0 / 12.0)  # 80 mm/h -> class 9
+    grid = LatLonGrid(values=values, lat0=41.0, lon0=354.0, dlat=0.01, dlon=0.01)
+    tx, ty, _, _ = place_in_tile(*PARIS, 10)
+    image = read_png(piaf_tile_png(grid, 10, tx, ty))
+    assert int((image == 9).sum()) >= 10
+    assert int(image.max()) == 9
+    assert int((image == 1).sum()) > 0
+
+    # Dry grid stays completely transparent.
+    dry = LatLonGrid(values=np.zeros((PIAF_NJ, PIAF_NI), dtype=np.float32), lat0=41.0, lon0=354.0, dlat=0.01, dlon=0.01)
+    assert piaf_tile_png(dry, 10, tx, ty) == TRANSPARENT_TILE
