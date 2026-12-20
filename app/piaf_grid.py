@@ -150,14 +150,20 @@ def piaf_tile_png(grid: LatLonGrid, z: int, x: int, y: int) -> bytes:
             )
             is_peak = _isolated_peak_mask(cls_pad, 2, 2 + bh, 2, 2 + bw)
             if is_peak is not None:
-                p00 = is_peak[np.ix_(lj0, li0)]
-                p01 = is_peak[np.ix_(lj0, li1)]
-                p10 = is_peak[np.ix_(lj1, li0)]
-                p11 = is_peak[np.ix_(lj1, li1)]
-                wet_mask = bilin_log >= _LOG_THRESHOLDS[0]
+                # Les pics sont rares : seules les lignes et les colonnes de pixels qui en touchent un lisent le masque.
+                peak_rows = is_peak.any(axis=1)
+                peak_cols = is_peak.any(axis=0)
+                near_y = np.flatnonzero(peak_rows[lj0] | peak_rows[lj1])
+                near_x = np.flatnonzero(peak_cols[li0] | peak_cols[li1])
+                p00 = is_peak[np.ix_(lj0[near_y], li0[near_x])]
+                p01 = is_peak[np.ix_(lj0[near_y], li1[near_x])]
+                p10 = is_peak[np.ix_(lj1[near_y], li0[near_x])]
+                p11 = is_peak[np.ix_(lj1[near_y], li1[near_x])]
+                wet_mask = bilin_log[np.ix_(near_y, near_x)] >= _LOG_THRESHOLDS[0]
                 any_peak = (p00 | p01 | p10 | p11) & wet_mask
                 if any_peak.any():
-                    hy, hx = np.nonzero(any_peak)
+                    hit_y, hit_x = np.nonzero(any_peak)
+                    hy, hx = near_y[hit_y], near_x[hit_x]
                     r_core = float(np.sqrt(float(_PEAK_CORE_RADIUS_SQ)))
                     r_cone = max(_PEAK_CONE_RADIUS, r_core + 1e-6)
                     sx = float(px_dlon / grid.dlon)
@@ -173,7 +179,7 @@ def piaf_tile_png(grid: LatLonGrid, z: int, x: int, y: int) -> bytes:
                         (p10, j1, lj1, i0, li0),
                         (p11, j1, lj1, i1, li1),
                     ):
-                        m_sub = pm[hy, hx]
+                        m_sub = pm[hit_y, hit_x]
                         if not m_sub.any():
                             continue
                         # Unclipped distance (fj_raw, fi_raw) so border clamping never widens the cone outside the grid.

@@ -519,13 +519,17 @@ def _sample_bilinear(
     if preserve_peaks:
         is_peak = _isolated_peak_mask(classes, ra, rb, ca, cb)
         if is_peak is not None:
-            p00 = is_peak[rn0, lc0]
-            p01 = is_peak[rn0, lc1]
-            p10 = is_peak[rn1, lc0]
-            p11 = is_peak[rn1, lc1]
+            # Les pics sont rares : seuls les points dont une des deux lignes de mailles porte un pic lisent le masque.
+            peak_rows = is_peak.any(axis=1)
+            near = np.flatnonzero(peak_rows[rn0] | peak_rows[rn1])
+            p00 = is_peak[rn0[near], lc0[near]]
+            p01 = is_peak[rn0[near], lc1[near]]
+            p10 = is_peak[rn1[near], lc0[near]]
+            p11 = is_peak[rn1[near], lc1[near]]
             any_peak = p00 | p01 | p10 | p11
             if any_peak.any():
-                hit_idx = np.flatnonzero(any_peak)
+                hit_near = np.flatnonzero(any_peak)
+                hit_idx = near[hit_near]
                 fx_in = (fx_raw if all_in else fx_raw[inside]).ravel()[hit_idx]
                 fy_in = (fy_raw if all_in else fy_raw[inside]).ravel()[hit_idx]
                 # La boîte du pixel se teste dans les axes du pixel, pas dans ceux de la grille : (a, b) est la position du
@@ -544,7 +548,7 @@ def _sample_bilinear(
                 wet_h = base_h >= _LOG_THRESHOLDS[0]
                 best_h = base_h.copy()
                 for pm, rr, cc in ((p00, rn0, lc0), (p01, rn0, lc1), (p10, rn1, lc0), (p11, rn1, lc1)):
-                    m_sub = pm[hit_idx]
+                    m_sub = pm[hit_near]
                     if not m_sub.any():
                         continue
                     dx = (cc[hit_idx].astype(np.float64) + (ca + 0.5)) - fx_in
