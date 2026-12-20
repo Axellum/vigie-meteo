@@ -49,7 +49,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import IO, Any, TypeVar
 
 import httpx
 import numpy as np
@@ -313,6 +313,34 @@ def _exclusive(directory: Path) -> Iterator[bool]:
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+READER_LOCK = ".reader"  # le verrou du processus lecteur d'un dossier ; `.lock` reste celui d'un essai
+_reader_handles: dict[str, IO[str]] = {}  # les dossiers dont ce processus est le lecteur : verrous gardés tant qu'il vit
+_reader_guard = threading.Lock()
+
+
+def elect_reader(directory: Path) -> bool:
+    """Vrai si ce processus est le lecteur de ce dossier : le premier qui prend le verrou le garde tant qu'il vit.
+
+    Sans attente. Le verrou n'est jamais rendu par le code : le système le rend à la mort du processus, même tué, et l'autre
+    processus le prend à sa vérification suivante. Deux lecteurs du même dossier dans un même processus (un redémarrage rejoué
+    en test) sont lecteurs tous les deux."""
+    if fcntl is None:
+        return True
+    key = os.path.abspath(directory)
+    with _reader_guard:
+        if key in _reader_handles:
+            return True
+        directory.mkdir(parents=True, exist_ok=True)
+        handle = open(directory / READER_LOCK, "w")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            return False
+        _reader_handles[key] = handle
+        return True
+
+
 class _EnsembleCollector:
     """Ce que les deux lecteurs partagent : requêtes espacées, 400 intermittents rejoués, décodage un à la fois, tâche de fond."""
 
@@ -354,6 +382,9 @@ class _EnsembleCollector:
         self._open_at = 0.0  # pas de requête avant cette heure en début de minute (attente du limiteur, rythme réglé)
         self._refused_now = False
         self._served_now = False
+        # Un seul processus lit ce produit tant qu'il vit ; l'autre n'envoie rien et sert les runs écrits sur disque.
+        self._elect: Callable[[Path], bool] = elect_reader
+        self._reader: bool | None = None  # ce que l'élection a répondu la dernière fois, pour ne journaliser qu'un changement
 
     def enabled(self) -> bool:
         raise NotImplementedError
@@ -495,6 +526,18 @@ class _EnsembleCollector:
             return True
         return False
 
+    async def _reads(self) -> bool:
+        """Vrai si ce processus est le lecteur de ce produit. Redemandé à chaque vérification : si le lecteur meurt, l'autre
+        processus prend sa place dans la minute et reprend le run en cours depuis les cartes gardées sur disque."""
+        mine = await asyncio.to_thread(self._elect, self.store.directory)
+        if mine != self._reader:
+            self._reader = mine
+            if mine:
+                log.info("%s : ce processus (%d) lit les runs", self.name, os.getpid())
+            else:
+                log.info("%s : un autre processus lit les runs, celui-ci (%d) sert ceux qu'il écrit", self.name, os.getpid())
+        return mine
+
     def due(self, now: float) -> bool:
         if now < self._retry_at:
             return False
@@ -505,7 +548,7 @@ class _EnsembleCollector:
     async def refresh(self, now: float | None = None) -> bool:
         """Télécharge le dernier run publié s'il est plus récent que le dernier gardé. Vrai si un run a été écrit."""
         now = self._now() if now is None else now
-        if not self.enabled() or not await asyncio.to_thread(self.due, now):
+        if not self.enabled() or not await self._reads() or not await asyncio.to_thread(self.due, now):
             return False
         self._retry_at = now + RETRY_EVERY_S
         async with _aexclusive(self.store.directory) as mine:
