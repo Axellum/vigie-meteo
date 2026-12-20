@@ -16,8 +16,8 @@ des 35 membres qui les dépassent. **Piège** : le WCS répond de temps en temps
 valable (la même requête repasse une seconde plus tard) : ces 400 sont rejoués.
 
 Quota du portail : 50 requêtes par minute pour toute la clé (PIAF, AROME-PI et le radar en prennent aussi) : chaque lecteur espace ses requêtes,
-et un seul processus télécharge (verrou de fichier). Les cartes sont réduites aussitôt (`app/ensemble_grid.py`) : un run tient en quelques Mo.
-Un run incomplet n'est jamais servi.
+et un seul processus télécharge (voir « Un seul processus lecteur »). Les cartes sont réduites aussitôt (`app/ensemble_grid.py`) : un run tient
+en quelques Mo. Un run incomplet n'est jamais servi.
 
 Chaque carte déjà lue d'un run en cours est gardée sur disque (`partial/<run>/`, un `.npy` de 70 Ko par carte réduite) : un
 redémarrage de la passerelle reprend où il en était au lieu de redemander les 119 (ou 140) cartes. Le 25/11/2026, deux
@@ -33,6 +33,15 @@ Donc, après un premier refus, les requêtes ne partent plus que dans les `MINUT
 fois, au rythme réglé ; un refus fait réessayer à la minute ouverte suivante (après l'attente du limiteur) ; et un run lu au moins
 à moitié est fini avant d'en commencer un plus récent, tant qu'il est frais (`*_MAX_AGE_MINUTES`). Si une de ses cartes n'est pas
 publiée alors qu'un run plus récent est dû, elle ne viendra plus : ce run est laissé et le plus récent est lu au même essai.
+
+**Un seul processus lecteur** : la passerelle tourne à deux processus (`uvicorn --workers 2`), chacun avec ses lecteurs. Le premier
+qui prend le verrou `.reader` du dossier d'un produit le garde tant qu'il vit et demande seul ce produit ; l'autre n'envoie aucune
+requête et sert les runs écrits sur disque. Le système rend le verrou à la mort du processus, même tué : l'autre le prend à sa
+vérification suivante, dans la minute, et reprend le run en cours depuis les cartes gardées. Avant, les deux se relayaient d'un essai
+à l'autre (le verrou `.lock`, pris le temps d'un essai) : chacun gardait en mémoire sa copie du run en cours et redemandait les
+cartes que l'autre avait rangées, et chacun avait son propre état « début de minute ». Sur les trois journées simulées de
+`tests/test_ensemble_refused.py` jouées à deux processus : PE-ARPEGE 8 à 9 runs complets sur 15 et PE-AROME 11 à 12, avec 107 à 163
+requêtes parties après la 21e seconde ; avec un seul lecteur, 14 et 12, comme à un seul processus, et 3 requêtes tardives.
 """
 
 from __future__ import annotations

@@ -131,7 +131,7 @@ async def test_each_product_has_its_own_reader(tmp_path: Path) -> None:
 class FakeFcntl:
     """`fcntl.flock` comme le noyau : le verrou d'un fichier est à qui l'a ouvert, et fermer le fichier (ou mourir) le rend."""
 
-    LOCK_EX, LOCK_NB, LOCK_UN = 2, 4, 8
+    LOCK_SH, LOCK_EX, LOCK_NB, LOCK_UN = 1, 2, 4, 8
 
     def __init__(self) -> None:
         self.owner: dict[str, IO[str]] = {}
