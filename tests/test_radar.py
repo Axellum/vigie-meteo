@@ -28,6 +28,7 @@ from app.radar_grid import (
     TILE,
     TOP_M,
     TRANSPARENT_TILE,
+    RadarArea,
     RadarFrame,
     classify,
     decode_hdf5,
@@ -677,6 +678,29 @@ def test_isolated_class_9_cell_preserves_peak_with_conical_profile_and_8_neighbo
     assert np.array_equal(read_png(tile_png(RadarFrame(end=END, classes=plateau), 10, tx, ty)), plat_base)
 
 
+def _pixel_centres_in_cells(area: RadarArea, zoom: int, tx: int, ty: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """The centres of the 256 x 256 pixels of a tile: in metres of the grid (`px`, `py`) and in cells of the grid (`fx`, `fy`)."""
+    from app.radar_grid import tile_lonlat
+
+    lon_grid, lat_grid = tile_lonlat(zoom, tx, ty)
+    px, py = area.project(lat_grid, lon_grid)
+    return px, py, px / area.pixel_m, (area.top_m - py) / area.pixel_m
+
+
+def _isolated_cells_at(fx: np.ndarray, fy: np.ndarray, wanted: np.ndarray, apart: int = 12) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Among the points `wanted` (a mask over `fx`, `fy`), those that sit within 0.02 cell of the centre of a cell, kept far
+    enough from one another for their cells to stay isolated: the cells (row, column) and the points (index in the mask)."""
+    on_a_centre = wanted & (np.abs(fx % 1.0 - 0.5) < 0.02) & (np.abs(fy % 1.0 - 0.5) < 0.02)
+    cells: list[tuple[int, int]] = []
+    points: list[tuple[int, int]] = []
+    for i, j in np.argwhere(on_a_centre):
+        row, col = int(fy[i, j]), int(fx[i, j])
+        if all(max(abs(row - r), abs(col - c)) >= apart for r, c in cells):
+            cells.append((row, col))
+            points.append((int(i), int(j)))
+    return cells, points
+
+
 @pytest.mark.parametrize(
     ("area_name", "place"),
     [("france", (48.58, 7.75)), ("europe", (48.39, -4.49))],
@@ -688,33 +712,109 @@ def test_an_isolated_peak_keeps_its_core_where_the_grid_is_turned_away_from_nort
 ) -> None:
     """The radar grid is turned away from north as soon as one leaves its central meridian: by about 8 degrees at Strasbourg
     on the French mosaic, 12 degrees at Brest on the European one. A core box tested along the axes of the grid then leaves
-    holes between the screen pixels, at the corner shared by four of them. An isolated cell whose centre sits on such a
-    corner must still give one pixel of its own class: otherwise it loses its core from one frame to the next as it moves."""
-    from app.radar_grid import tile_lonlat
+    holes between the screen pixels, at the corner shared by four of them. An isolated cell must give one pixel of its own
+    class wherever its centre falls: otherwise it loses its core from one frame to the next as it moves."""
     from app.radar_world import EUROPE
 
     area = METROPOLE if area_name == "france" else EUROPE
     tx, ty, _, _ = place_in_tile(*place, zoom)
-    lon_grid, lat_grid = tile_lonlat(zoom, tx, ty)
-    px, py = area.project(lat_grid, lon_grid)
-    fx, fy = px / area.pixel_m, (area.top_m - py) / area.pixel_m
-    # Where the four pixels (i, j), (i, j + 1), (i + 1, j) and (i + 1, j + 1) meet, in cells of the radar grid.
+    _, _, fx, fy = _pixel_centres_in_cells(area, zoom, tx, ty)
+
+    # 1. The worst place: a cell whose centre sits where four pixels meet.
     cx = (fx[:-1, :-1] + fx[:-1, 1:] + fx[1:, :-1] + fx[1:, 1:]) / 4.0
     cy = (fy[:-1, :-1] + fy[:-1, 1:] + fy[1:, :-1] + fy[1:, 1:]) / 4.0
-    on_a_cell_centre = (np.abs(cx % 1.0 - 0.5) < 0.02) & (np.abs(cy % 1.0 - 0.5) < 0.02)
-    on_a_cell_centre[:8, :] = on_a_cell_centre[-8:, :] = on_a_cell_centre[:, :8] = on_a_cell_centre[:, -8:] = False
-
-    classes = np.zeros((area.rows, area.cols), dtype=np.uint8)
-    corners: list[tuple[int, int]] = []
-    cells: list[tuple[int, int]] = []
-    for i, j in np.argwhere(on_a_cell_centre):
-        row, col = int(cy[i, j]), int(cx[i, j])
-        if all(max(abs(row - r), abs(col - c)) >= 12 for r, c in cells):  # far enough from the others to stay isolated
-            cells.append((row, col))
-            corners.append((int(i), int(j)))
-            classes[row, col] = 9
+    inner = np.zeros(cx.shape, dtype=bool)
+    inner[8:-8, 8:-8] = True
+    cells, corners = _isolated_cells_at(cx, cy, inner)
     assert len(cells) >= 5, f"only {len(cells)} cells sit on a pixel corner: the tile no longer tests anything"
-
+    classes = np.zeros((area.rows, area.cols), dtype=np.uint8)
+    for row, col in cells:
+        classes[row, col] = 9
     image = read_png(tile_png(RadarFrame(end=END, classes=classes, area=area), zoom, tx, ty))
-    kept = [int(image[i : i + 2, j : j + 2].max()) for i, j in corners]
-    assert kept == [9] * len(cells)
+    assert [int(image[i : i + 2, j : j + 2].max()) for i, j in corners] == [9] * len(cells)
+
+    # 2. Anywhere: every cell of a lattice of isolated cells keeps its class next to the pixel nearest to its centre.
+    step = {7: 24, 8: 12, 9: 6}[zoom]
+    row_lo, row_hi = max(3, int(fy.min()) + 2), min(area.rows - 3, int(fy.max()) - 2)
+    col_lo, col_hi = max(3, int(fx.min()) + 2), min(area.cols - 3, int(fx.max()) - 2)
+    lattice = np.zeros((area.rows, area.cols), dtype=np.uint8)
+    lattice[row_lo:row_hi:step, col_lo:col_hi:step] = 9
+    image = read_png(tile_png(RadarFrame(end=END, classes=lattice, area=area), zoom, tx, ty))
+    seen = lost = 0
+    for row in range(row_lo, row_hi, step):
+        for col in range(col_lo, col_hi, step):
+            i, j = np.unravel_index(np.argmin((fx - (col + 0.5)) ** 2 + (fy - (row + 0.5)) ** 2), fx.shape)
+            if 3 <= i <= TILE - 4 and 3 <= j <= TILE - 4:
+                seen += 1
+                lost += int(image[i - 1 : i + 2, j - 1 : j + 2].max()) != 9
+    assert seen >= 40, f"only {seen} cells of the lattice fall in the tile"
+    assert lost == 0, f"{lost} isolated cells out of {seen} lost their core at zoom {zoom}"
+
+
+@pytest.mark.parametrize("zoom", [7, 8])
+def test_an_isolated_peak_keeps_its_core_in_the_pixels_of_the_edge_of_a_tile(zoom: int) -> None:
+    """A pixel of the first or last row or column of a tile has a neighbour on one side only: its size is read on that
+    side, and its box is the same as that of a pixel in the middle of the tile."""
+    tx, ty, _, _ = place_in_tile(48.58, 7.75, zoom)
+    _, _, fx, fy = _pixel_centres_in_cells(METROPOLE, zoom, tx, ty)
+    last = TILE - 1
+    edges = {
+        "left": [(k, 0) for k in range(8, last - 7)],
+        "right": [(k, last) for k in range(8, last - 7)],
+        "top": [(0, k) for k in range(8, last - 7)],
+        "bottom": [(last, k) for k in range(8, last - 7)],
+    }
+    cells: list[tuple[int, int]] = []
+    pixels: list[tuple[int, int]] = []
+    for side, edge in edges.items():
+        found = 0
+        for i, j in edge:
+            # The two steps of the pixel, east and south, read on the side where it has a neighbour.
+            jn, im = (j + 1 if j < last else j - 1), (i + 1 if i < last else i - 1)
+            ux, uy = (fx[i, jn] - fx[i, j]) * (jn - j), (fy[i, jn] - fy[i, j]) * (jn - j)
+            vx, vy = (fx[im, j] - fx[i, j]) * (im - i), (fy[im, j] - fy[i, j]) * (im - i)
+            det = ux * vy - uy * vx
+            for row in range(int(fy[i, j]) - 1, int(fy[i, j]) + 2):
+                for col in range(int(fx[i, j]) - 1, int(fx[i, j]) + 2):
+                    dx, dy = col + 0.5 - fx[i, j], row + 0.5 - fy[i, j]
+                    a, b = (dx * vy - dy * vx) / det, (dy * ux - dx * uy) / det  # the centre of the cell, in pixels
+                    # Inside the box of the pixel, and far enough from its centre for the cone alone not to reach the class.
+                    inside_only_the_box = 0.30 <= abs(a) <= 0.47 and 0.30 <= abs(b) <= 0.47
+                    if inside_only_the_box and all(max(abs(row - r), abs(col - c)) >= 12 for r, c in cells):
+                        cells.append((row, col))
+                        pixels.append((i, j))
+                        found += 1
+            if found >= 4:
+                break
+        assert found >= 4, f"only {found} cells to test on the {side} edge of the tile"
+    classes = np.zeros((SIZE, SIZE), dtype=np.uint8)
+    for row, col in cells:
+        classes[row, col] = 9
+    image = read_png(tile_png(RadarFrame(end=END, classes=classes), zoom, tx, ty))
+    assert [int(image[i, j]) for i, j in pixels] == [9] * len(pixels)
+
+
+@pytest.mark.parametrize("zoom", [8, 9, 10])
+def test_a_weak_isolated_cell_never_wets_a_dry_pixel_smaller_than_a_cell(zoom: int) -> None:
+    """Rain is never drawn where none is measured: when a pixel is smaller than a cell, an isolated cell of a low class whose
+    centre sits where four dry pixels meet stays invisible, as it does without the peak rule."""
+    from app.radar_grid import _sample_bilinear
+
+    place = (42.70, 2.90)  # far south: at zoom 8 a pixel is nearly as wide as a cell
+    tx, ty, _, _ = place_in_tile(*place, zoom)
+    px, py, fx, fy = _pixel_centres_in_cells(METROPOLE, zoom, tx, ty)
+    cx = (fx[:-1, :-1] + fx[:-1, 1:] + fx[1:, :-1] + fx[1:, 1:]) / 4.0
+    cy = (fy[:-1, :-1] + fy[:-1, 1:] + fy[1:, :-1] + fy[1:, 1:]) / 4.0
+    inner = np.zeros(cx.shape, dtype=bool)
+    inner[8:-8, 8:-8] = True
+    cells, corners = _isolated_cells_at(cx, cy, inner)
+    assert len(cells) >= 5
+    for cls in (2, 3, 5):
+        classes = np.zeros((SIZE, SIZE), dtype=np.uint8)
+        for row, col in cells:
+            classes[row, col] = cls
+        plain, _ = _sample_bilinear(classes, METROPOLE, px, py, preserve_peaks=False)
+        image = read_png(tile_png(RadarFrame(end=END, classes=classes), zoom, tx, ty))
+        assert np.array_equal(image > 0, plain > 0), f"the wet surface of class {cls} cells changed at zoom {zoom}"
+        if zoom == 8 and cls == 2:  # the case that tests something: the four pixels around the cell are dry
+            assert all(int(plain[i : i + 2, j : j + 2].max()) == 0 for i, j in corners)

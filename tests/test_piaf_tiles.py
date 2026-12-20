@@ -577,3 +577,20 @@ def test_isolated_class_9_piaf_node_preserves_peak_with_conical_profile_and_8_ne
     # 6. Dry grid stays completely transparent.
     dry = LatLonGrid(values=np.zeros((PIAF_NJ, PIAF_NI), dtype=np.float32), lat0=41.0, lon0=354.0, dlat=0.01, dlon=0.01)
     assert piaf_tile_png(dry, 10, tx, ty) == TRANSPARENT_TILE
+
+
+@pytest.mark.parametrize("zoom", [7, 8, 9, 10])
+def test_a_weak_isolated_piaf_node_never_wets_a_dry_pixel(zoom: int) -> None:
+    """Rain is never drawn where none is forecast: the cone around an isolated node raises the pixels that are already wet,
+    and leaves the dry ones dry, whatever the class of the node."""
+    for mm_h in (0.72, 1.45, 5.7):  # classes 2, 3 and 5
+        values = np.zeros((PIAF_NJ, PIAF_NI), dtype=np.float32)
+        j = round((PARIS[0] - 41.0) / 0.01)
+        i = round((PARIS[1] - (-6.0)) / 0.01)
+        values[j : j + 60 : 6, i : i + 90 : 6] = np.float32(mm_h / 12.0)  # isolated nodes, at every offset from the pixels
+        grid = LatLonGrid(values=values, lat0=41.0, lon0=354.0, dlat=0.01, dlon=0.01)
+        tx, ty, _, _ = place_in_tile(41.0 + (j + 30) * 0.01, -6.0 + (i + 45) * 0.01, zoom)
+        image = read_png(piaf_tile_png(grid, zoom, tx, ty))
+        plain = _pure_bilinear_piaf_tile(grid, zoom, tx, ty)
+        assert int((plain > 0).sum()) > 0
+        assert np.array_equal(image > 0, plain > 0), f"the wet surface of {mm_h} mm/h nodes changed at zoom {zoom}"
