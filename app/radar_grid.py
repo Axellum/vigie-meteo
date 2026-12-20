@@ -534,6 +534,9 @@ def _sample_bilinear(
                 fy_in = (fy_raw if all_in else fy_raw[inside]).ravel()[hit_idx]
                 # La boîte du pixel se teste dans les axes du pixel, pas dans ceux de la grille : (a, b) est la position du
                 # centre du pic dans le pixel, en pixels, et le pixel le contient si |a| et |b| valent 0,5 au plus.
+                # Limite connue : au zoom 7, au sud de 43,5° N et loin du méridien central (la Corse), un pixel dépasse une
+                # maille et il est tourné ; le pic peut alors ne pas être une des quatre mailles voisines du pixel qui le
+                # contient, et 1 % environ des pics isolés y perdent encore leur cœur.
                 axes = None
                 super_cell_px: np.ndarray | bool = False
                 if pixel_grid and px.ndim == 2 and px.shape[0] > 1 and px.shape[1] > 1:
