@@ -437,15 +437,23 @@ def _isolated_peak_mask(classes: np.ndarray, ra: int, rb: int, ca: int, cb: int)
     return single if single.any() else None
 
 
-def _pixel_step_cells(area: RadarArea, z: int, lat_grid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Pas local `(sx, sy)` d'un pixel Web Mercator au zoom `z` exprimé en mailles de `area` (ne dépend que de `(lat, z)`)."""
-    dlon = 360.0 / (TILE * (2**z))
-    dlat = dlon * np.cos(np.radians(lat_grid))
-    ref_lon = 0.5 * (area.bounds[0] + area.bounds[2])
-    x0, y0 = area.project(lat_grid, ref_lon)
-    x1, y1 = area.project(lat_grid, ref_lon + dlon)
-    x2, y2 = area.project(lat_grid - dlat, ref_lon)
-    return np.hypot(x1 - x0, y1 - y0) / area.pixel_m, np.hypot(x2 - x0, y2 - y0) / area.pixel_m
+def _pixel_axes_cells(
+    fx: np.ndarray, fy: np.ndarray, flat_idx: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Les deux pas d'un pixel d'écran, vers l'est `(ux, uy)` et vers le sud `(vx, vy)`, en mailles, aux points `flat_idx`
+    d'une grille de pixels dont `fx` et `fy` donnent la position dans la grille du radar.
+
+    Ce sont les différences finies des positions déjà projetées : elles portent la taille du pixel **et** son orientation.
+    La grille tourne par rapport au nord dès qu'on s'éloigne de son méridien central (8° à Strasbourg pour la lame d'eau,
+    12° à Brest pour OPERA) : une boîte du pixel alignée sur les axes de la grille laisse alors des trous entre les pixels, et
+    un pic isolé qui tombe dans un trou perd son cœur d'une image à l'autre."""
+    rows, cols = fx.shape
+    i, j = np.divmod(flat_idx, cols)
+    j0, j1 = np.maximum(j - 1, 0), np.minimum(j + 1, cols - 1)
+    i0, i1 = np.maximum(i - 1, 0), np.minimum(i + 1, rows - 1)
+    dj = (j1 - j0).astype(np.float64)
+    di = (i1 - i0).astype(np.float64)
+    return (fx[i, j1] - fx[i, j0]) / dj, (fy[i, j1] - fy[i, j0]) / dj, (fx[i1, j] - fx[i0, j]) / di, (fy[i1, j] - fy[i0, j]) / di
 
 
 def _sample_bilinear(
@@ -455,13 +463,15 @@ def _sample_bilinear(
     py: np.ndarray,
     *,
     preserve_peaks: bool = True,
-    pixel_step_x: np.ndarray | None = None,
-    pixel_step_y: np.ndarray | None = None,
+    pixel_grid: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Les classes aux points donnés, interpolées entre les centres des mailles (en log1p(mm/h / 0,1)) puis reclassées.
 
     Utilisée là où l'image n'est pas réduite (`pool_factor` = 1). Hors couverture, une maille vaut 0 (sec) : l'interpolation
-    ne dépasse jamais la plus forte des quatre mailles voisines, donc ne crée pas de pluie là où aucune n'est mesurée."""
+    ne dépasse jamais la plus forte des quatre mailles voisines, donc ne crée pas de pluie là où aucune n'est mesurée.
+
+    `pixel_grid` : les points sont les centres d'une grille de pixels d'écran (lignes x colonnes). Le pixel qui contient le
+    centre d'un pic isolé prend alors sa classe, où que la carte soit par rapport à la grille du radar."""
     cell = area.pixel_m
     rows, cols = classes.shape
     fx_raw = px / cell
@@ -518,34 +528,32 @@ def _sample_bilinear(
                 hit_idx = np.flatnonzero(any_peak)
                 fx_in = (fx_raw if all_in else fx_raw[inside]).ravel()[hit_idx]
                 fy_in = (fy_raw if all_in else fy_raw[inside]).ravel()[hit_idx]
-                if pixel_step_x is None:
-                    sx_h: np.ndarray | float = 0.0
-                elif all_in and px.ndim == 2 and pixel_step_x.ndim == 2 and pixel_step_x.shape[1] == 1:
-                    sx_h = pixel_step_x[hit_idx // px.shape[1], 0]
-                else:
-                    sx_bp = np.broadcast_to(pixel_step_x, px.shape)
-                    sx_h = (sx_bp if all_in else sx_bp[inside]).ravel()[hit_idx]
-                if pixel_step_y is None:
-                    sy_h: np.ndarray | float = 0.0
-                elif all_in and px.ndim == 2 and pixel_step_y.ndim == 2 and pixel_step_y.shape[1] == 1:
-                    sy_h = pixel_step_y[hit_idx // px.shape[1], 0]
-                else:
-                    sy_bp = np.broadcast_to(pixel_step_y, px.shape)
-                    sy_h = (sy_bp if all_in else sy_bp[inside]).ravel()[hit_idx]
+                # La boîte du pixel se teste dans les axes du pixel, pas dans ceux de la grille : (a, b) est la position du
+                # centre du pic dans le pixel, en pixels, et le pixel le contient si |a| et |b| valent 0,5 au plus.
+                axes = None
+                super_cell_px: np.ndarray | bool = False
+                if pixel_grid and px.ndim == 2 and px.shape[0] > 1 and px.shape[1] > 1:
+                    ux, uy, vx, vy = _pixel_axes_cells(fx_raw, fy_raw, hit_idx if all_in else np.flatnonzero(inside)[hit_idx])
+                    det = ux * vy - uy * vx
+                    if det.all():
+                        axes = (ux / det, uy / det, vx / det, vy / det)
+                        super_cell_px = (np.hypot(ux, uy) > 1.0) | (np.hypot(vx, vy) > 1.0)
                 r_core = float(np.sqrt(float(_PEAK_CORE_RADIUS_SQ)))
                 r_cone = max(_PEAK_CONE_RADIUS, r_core + 1e-6)
                 base_h = val[hit_idx].copy()
                 wet_h = base_h >= _LOG_THRESHOLDS[0]
-                super_cell_px = (sx_h > 1.0) | (sy_h > 1.0)
                 best_h = base_h.copy()
                 for pm, rr, cc in ((p00, rn0, lc0), (p01, rn0, lc1), (p10, rn1, lc0), (p11, rn1, lc1)):
                     m_sub = pm[hit_idx]
                     if not m_sub.any():
                         continue
-                    dx = np.abs(fx_in - (cc[hit_idx].astype(np.float64) + (ca + 0.5)))
-                    dy = np.abs(fy_in - (rr[hit_idx].astype(np.float64) + (ra + 0.5)))
+                    dx = (cc[hit_idx].astype(np.float64) + (ca + 0.5)) - fx_in
+                    dy = (rr[hit_idx].astype(np.float64) + (ra + 0.5)) - fy_in
                     dist = np.hypot(dx, dy)
-                    in_px_box = (dx <= 0.505 * sx_h) & (dy <= 0.505 * sy_h)
+                    if axes is None:
+                        in_px_box = dist == 0.0
+                    else:
+                        in_px_box = (np.abs(dx * axes[3] - dy * axes[2]) <= 0.505) & (np.abs(dy * axes[0] - dx * axes[1]) <= 0.505)
                     allow = m_sub & (wet_h | (in_px_box & super_cell_px))
                     if not allow.any():
                         continue
@@ -578,19 +586,7 @@ def sample_classes(frame: RadarFrame, z: int, lon_grid: np.ndarray, lat_grid: np
         )
     factor = pool_factor(z, area.ref_lat, area.pixel_m)
     if factor == 1:
-        sx_step: np.ndarray | None = None
-        sy_step: np.ndarray | None = None
-        if z >= 7:
-            sx_step, sy_step = _pixel_step_cells(area, z, lat_grid)
-        return _sample_bilinear(
-            frame.classes,
-            area,
-            px,
-            py,
-            preserve_peaks=z >= 7,
-            pixel_step_x=sx_step,
-            pixel_step_y=sy_step,
-        )
+        return _sample_bilinear(frame.classes, area, px, py, preserve_peaks=z >= 7, pixel_grid=z >= 7)
     cell = area.pixel_m * factor
     col = np.floor(px / cell).astype(np.int64)
     row = np.floor((area.top_m - py) / cell).astype(np.int64)

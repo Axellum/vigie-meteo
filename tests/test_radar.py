@@ -675,3 +675,46 @@ def test_isolated_class_9_cell_preserves_peak_with_conical_profile_and_8_neighbo
     plateau[row - 2 : row + 3, col - 2 : col + 3] = 9
     plat_base, _ = _sample_bilinear(plateau, METROPOLE, px, py, preserve_peaks=False)
     assert np.array_equal(read_png(tile_png(RadarFrame(end=END, classes=plateau), 10, tx, ty)), plat_base)
+
+
+@pytest.mark.parametrize(
+    ("area_name", "place"),
+    [("france", (48.58, 7.75)), ("europe", (48.39, -4.49))],
+    ids=["french-mosaic-at-strasbourg", "european-mosaic-at-brest"],
+)
+@pytest.mark.parametrize("zoom", [7, 8, 9])
+def test_an_isolated_peak_keeps_its_core_where_the_grid_is_turned_away_from_north(
+    area_name: str, place: tuple[float, float], zoom: int
+) -> None:
+    """The radar grid is turned away from north as soon as one leaves its central meridian: by about 8 degrees at Strasbourg
+    on the French mosaic, 12 degrees at Brest on the European one. A core box tested along the axes of the grid then leaves
+    holes between the screen pixels, at the corner shared by four of them. An isolated cell whose centre sits on such a
+    corner must still give one pixel of its own class: otherwise it loses its core from one frame to the next as it moves."""
+    from app.radar_grid import tile_lonlat
+    from app.radar_world import EUROPE
+
+    area = METROPOLE if area_name == "france" else EUROPE
+    tx, ty, _, _ = place_in_tile(*place, zoom)
+    lon_grid, lat_grid = tile_lonlat(zoom, tx, ty)
+    px, py = area.project(lat_grid, lon_grid)
+    fx, fy = px / area.pixel_m, (area.top_m - py) / area.pixel_m
+    # Where the four pixels (i, j), (i, j + 1), (i + 1, j) and (i + 1, j + 1) meet, in cells of the radar grid.
+    cx = (fx[:-1, :-1] + fx[:-1, 1:] + fx[1:, :-1] + fx[1:, 1:]) / 4.0
+    cy = (fy[:-1, :-1] + fy[:-1, 1:] + fy[1:, :-1] + fy[1:, 1:]) / 4.0
+    on_a_cell_centre = (np.abs(cx % 1.0 - 0.5) < 0.02) & (np.abs(cy % 1.0 - 0.5) < 0.02)
+    on_a_cell_centre[:8, :] = on_a_cell_centre[-8:, :] = on_a_cell_centre[:, :8] = on_a_cell_centre[:, -8:] = False
+
+    classes = np.zeros((area.rows, area.cols), dtype=np.uint8)
+    corners: list[tuple[int, int]] = []
+    cells: list[tuple[int, int]] = []
+    for i, j in np.argwhere(on_a_cell_centre):
+        row, col = int(cy[i, j]), int(cx[i, j])
+        if all(max(abs(row - r), abs(col - c)) >= 12 for r, c in cells):  # far enough from the others to stay isolated
+            cells.append((row, col))
+            corners.append((int(i), int(j)))
+            classes[row, col] = 9
+    assert len(cells) >= 5, f"only {len(cells)} cells sit on a pixel corner: the tile no longer tests anything"
+
+    image = read_png(tile_png(RadarFrame(end=END, classes=classes, area=area), zoom, tx, ty))
+    kept = [int(image[i : i + 2, j : j + 2].max()) for i, j in corners]
+    assert kept == [9] * len(cells)
