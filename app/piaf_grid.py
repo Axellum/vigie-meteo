@@ -19,6 +19,7 @@ from app.radar_grid import (
     THRESHOLDS_MM_H,
     TILE,
     TRANSPARENT_TILE,
+    _isolated_peak_mask,
     encode_png,
 )
 
@@ -27,6 +28,9 @@ _MAX_VALID_MM_5MIN = 500.0
 _MIN_WET_MM_5MIN = np.float32(0.0083)
 # Échelle log1p(mm/h / 0,1) de l'interpolation bilinéaire des zooms fins (la pluie varie plutôt en rapport qu'en écart).
 _LOG_THRESHOLDS = np.log1p(np.asarray(THRESHOLDS_MM_H, dtype=np.float32) * np.float32(10.0))
+# Cœur (en mailles) et rayon extérieur du cône amorti autour d'un nœud local isolé aux zooms fins (z >= 7).
+_PEAK_CORE_RADIUS_SQ = np.float32(0.18 * 0.18)
+_PEAK_CONE_RADIUS = 0.65
 
 
 def grid_bounds(grid: LatLonGrid) -> tuple[float, float, float, float]:
@@ -85,9 +89,9 @@ def piaf_tile_png(grid: LatLonGrid, z: int, x: int, y: int) -> bytes:
     px_dlat = (tile_north - tile_south) / TILE
     px_dlon = (tile_east - tile_west) / TILE
 
-    # Zooms fins (pixel jusqu'à 1,5 maille, z >= 7) : interpolation bilinéaire entre les nœuds, en log1p(mm/h / 0,1), puis classes.
+    # Zooms fins (z >= 7, pixel jusqu'à 1,5 maille) : interpolation bilinéaire entre les nœuds, en log1p(mm/h / 0,1), puis classes.
     # Un nœud invalide (NaN, négatif, > 500 mm) compte comme sec ; la valeur ne dépasse jamais le plus fort des quatre nœuds voisins.
-    if px_dlat <= 1.5 * grid.dlat and px_dlon <= 1.5 * grid.dlon:
+    if z >= 7 and px_dlat <= 1.5 * grid.dlat and px_dlon <= 1.5 * grid.dlon:
         fj = (lat - grid.lat0) / grid.dlat
         fi = (lon - grid_west) / grid.dlon
         valid_j = (fj >= -0.5) & (fj <= nj - 0.5)
@@ -97,8 +101,10 @@ def piaf_tile_png(grid: LatLonGrid, z: int, x: int, y: int) -> bytes:
 
         rj = np.flatnonzero(valid_j)
         ci = np.flatnonzero(valid_i)
-        fj_sub = np.clip(fj[rj], 0.0, nj - 1.0)
-        fi_sub = np.clip(fi[ci], 0.0, ni - 1.0)
+        fj_raw = fj[rj]
+        fi_raw = fi[ci]
+        fj_sub = np.clip(fj_raw, 0.0, nj - 1.0)
+        fi_sub = np.clip(fi_raw, 0.0, ni - 1.0)
         j0 = np.floor(fj_sub).astype(np.int64)
         j1 = np.minimum(j0 + 1, nj - 1)
         i0 = np.floor(fi_sub).astype(np.int64)
@@ -126,6 +132,67 @@ def piaf_tile_png(grid: LatLonGrid, z: int, x: int, y: int) -> bytes:
         horiz = h_left + wx * (log_sub[:, li1] - h_left)
         v_top = horiz[lj0]
         bilin_log = v_top + wy * (horiz[lj1] - v_top)
+
+        # Garde le cœur des pics isolés (1x1 ou doublet 8-connexe, classe native >= 2) avec un profil conique amorti
+        # vers le bilinéaire (anneaux 6-7-8 autour du 9) et une boîte cœur calée sur le pas pixel à z=7/8, uniquement
+        # sur les pixels déjà humides (`bilin_log >= _LOG_THRESHOLDS[0]`) et avant écrêtage des coordonnées.
+        pa, pb = max(0, ja - 2), min(nj, jb + 2)
+        qa, qb = max(0, ia - 2), min(ni, ib + 2)
+        cls_ext = classify_mm_5min(grid.values[pa:pb, qa:qb])
+        bh, bw = jb - ja, ib - ia
+        if int(cls_ext.max()) >= 2:
+            pad_top, pad_bottom = 2 - (ja - pa), 2 - (pb - jb)
+            pad_left, pad_right = 2 - (ia - qa), 2 - (qb - ib)
+            cls_pad = (
+                np.pad(cls_ext, ((pad_top, pad_bottom), (pad_left, pad_right)), mode="constant")
+                if (pad_top or pad_bottom or pad_left or pad_right)
+                else cls_ext
+            )
+            is_peak = _isolated_peak_mask(cls_pad, 2, 2 + bh, 2, 2 + bw)
+            if is_peak is not None:
+                # Les pics sont rares : seules les lignes et les colonnes de pixels qui en touchent un lisent le masque.
+                peak_rows = is_peak.any(axis=1)
+                peak_cols = is_peak.any(axis=0)
+                near_y = np.flatnonzero(peak_rows[lj0] | peak_rows[lj1])
+                near_x = np.flatnonzero(peak_cols[li0] | peak_cols[li1])
+                p00 = is_peak[np.ix_(lj0[near_y], li0[near_x])]
+                p01 = is_peak[np.ix_(lj0[near_y], li1[near_x])]
+                p10 = is_peak[np.ix_(lj1[near_y], li0[near_x])]
+                p11 = is_peak[np.ix_(lj1[near_y], li1[near_x])]
+                wet_mask = bilin_log[np.ix_(near_y, near_x)] >= _LOG_THRESHOLDS[0]
+                any_peak = (p00 | p01 | p10 | p11) & wet_mask
+                if any_peak.any():
+                    hit_y, hit_x = np.nonzero(any_peak)
+                    hy, hx = near_y[hit_y], near_x[hit_x]
+                    r_core = float(np.sqrt(float(_PEAK_CORE_RADIUS_SQ)))
+                    r_cone = max(_PEAK_CONE_RADIUS, r_core + 1e-6)
+                    sx = float(px_dlon / grid.dlon)
+                    sy_all = np.abs(lat_edges[rj] - lat_edges[rj + 1]) / grid.dlat
+                    sy_h = sy_all[hy]
+                    fj_h = fj_raw[hy]
+                    fi_h = fi_raw[hx]
+                    base_h = bilin_log[hy, hx]
+                    best_h = base_h.copy()
+                    for pm, r_idx, lj_c, c_idx, li_c in (
+                        (p00, j0, lj0, i0, li0),
+                        (p01, j0, lj0, i1, li1),
+                        (p10, j1, lj1, i0, li0),
+                        (p11, j1, lj1, i1, li1),
+                    ):
+                        m_sub = pm[hit_y, hit_x]
+                        if not m_sub.any():
+                            continue
+                        # Unclipped distance (fj_raw, fi_raw) so border clamping never widens the cone outside the grid.
+                        dy = np.abs(fj_h - r_idx[hy])
+                        dx = np.abs(fi_h - c_idx[hx])
+                        dist = np.hypot(dx, dy)
+                        in_px_box = (dx <= 0.505 * sx) & (dy <= 0.505 * sy_h)
+                        w = np.clip((r_cone - dist) / (r_cone - r_core), 0.0, 1.0)
+                        w = np.where(in_px_box, 1.0, w).astype(np.float32)
+                        peak_vals = log_sub[lj_c[hy], li_c[hx]]
+                        cand = base_h + w * (peak_vals - base_h)
+                        best_h = np.where(m_sub, np.maximum(best_h, cand), best_h)
+                    bilin_log[hy, hx] = best_h
 
         classes_sub = np.searchsorted(_LOG_THRESHOLDS, bilin_log, side="right").astype(np.uint8)
         if not classes_sub.any():

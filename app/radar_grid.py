@@ -47,6 +47,9 @@ THRESHOLDS_MM_H = (0.1, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0)
 _CLASS_TO_MM_H = np.array([0.0, 0.25, 0.72, 1.45, 2.85, 5.70, 11.3, 22.6, 45.2, 80.0], dtype=np.float32)
 _CLASS_TO_LOG = np.log1p(_CLASS_TO_MM_H * np.float32(10.0))
 _LOG_THRESHOLDS = np.log1p(np.asarray(THRESHOLDS_MM_H, dtype=np.float32) * np.float32(10.0))
+# Cœur (en mailles) et rayon extérieur du cône amorti autour d'un pic local isolé aux zooms fins (z >= 7).
+_PEAK_CORE_RADIUS_SQ = np.float32(0.18 * 0.18)
+_PEAK_CONE_RADIUS = 0.65
 # Une couleur (R, V, B, A) par classe 1..9 ; la classe 0 est transparente.
 PALETTE = (
     (0, 0, 0, 0),
@@ -364,11 +367,111 @@ def tile_lonlat(z: int, x: int, y: int) -> tuple[np.ndarray, np.ndarray]:
     return lon_grid, lat_grid
 
 
-def _sample_bilinear(classes: np.ndarray, area: RadarArea, px: np.ndarray, py: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _isolated_peak_mask(classes: np.ndarray, ra: int, rb: int, ca: int, cb: int) -> np.ndarray | None:
+    """Masque `(rb - ra, cb - ca)` des sommets locaux isolés (`1x1` ou doublet de 2 mailles en 8-voisinage, classe >= 2).
+
+    Utilise le 8-voisinage complet avec une marge de 2 mailles (complétée par 0 hors de la grille) afin de vérifier aussi
+    les 8 voisins du second sommet d'un doublet : toute crête cardinale ou diagonale (`1x3`, `1x10` à 0°/45°/90°/135°),
+    tout coude en L, escalier, marche ou plateau est exclu, et le résultat reste invariant aux frontières de tuile.
+    Retourne `None` s'il n'y a aucun pic.
+    """
+    rows, cols = classes.shape
+    bh, bw = rb - ra, cb - ca
+    pa, pb = max(0, ra - 2), min(rows, rb + 2)
+    qa, qb = max(0, ca - 2), min(cols, cb + 2)
+    pad_top, pad_bottom = 2 - (ra - pa), 2 - (pb - rb)
+    pad_left, pad_right = 2 - (ca - qa), 2 - (qb - cb)
+    sub_ext = classes[pa:pb, qa:qb]
+    if int(sub_ext.max()) < 2:
+        return None
+    if pad_top or pad_bottom or pad_left or pad_right:
+        pad_sub = np.pad(sub_ext, ((pad_top, pad_bottom), (pad_left, pad_right)), mode="constant")
+    else:
+        pad_sub = sub_ext
+
+    c1 = pad_sub[1 : bh + 3, 1 : bw + 3]
+    neighbors = (
+        pad_sub[0 : bh + 2, 0 : bw + 2],
+        pad_sub[0 : bh + 2, 1 : bw + 3],
+        pad_sub[0 : bh + 2, 2 : bw + 4],
+        pad_sub[1 : bh + 3, 0 : bw + 2],
+        pad_sub[1 : bh + 3, 2 : bw + 4],
+        pad_sub[2 : bh + 4, 0 : bw + 2],
+        pad_sub[2 : bh + 4, 1 : bw + 3],
+        pad_sub[2 : bh + 4, 2 : bw + 4],
+    )
+    top8 = c1 >= 2
+    for nb in neighbors:
+        top8 = top8 & (c1 >= nb)
+    if not top8[1 : 1 + bh, 1 : 1 + bw].any():
+        return None
+
+    tr, tc = np.nonzero(top8)
+    c_top = c1[tr, tc]
+    strict_top = np.zeros(len(tr), dtype=np.uint8)
+    for nb in neighbors:
+        strict_top += c_top > nb[tr, tc]
+
+    single8 = np.zeros((bh + 2, bw + 2), dtype=bool)
+    sel8 = strict_top == 8
+    if sel8.any():
+        single8[tr[sel8], tc[sel8]] = True
+    single = single8[1 : 1 + bh, 1 : 1 + bw]
+
+    sel7 = strict_top == 7
+    if sel7.any():
+        end8 = np.zeros((bh + 2, bw + 2), dtype=bool)
+        er, ec = tr[sel7], tc[sel7]
+        end8[er, ec] = True
+        in_box = (er >= 1) & (er <= bh) & (ec >= 1) & (ec <= bw)
+        if in_box.any():
+            er_c, ec_c = er[in_box], ec[in_box]
+            val_c = c1[er_c, ec_c]
+            paired = np.zeros(len(er_c), dtype=bool)
+            for dr, dc in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)):
+                paired |= end8[er_c + dr, ec_c + dc] & (c1[er_c + dr, ec_c + dc] == val_c)
+            if paired.any():
+                mask = single.copy()
+                mask[er_c[paired] - 1, ec_c[paired] - 1] = True
+                return mask if mask.any() else None
+    return single if single.any() else None
+
+
+def _pixel_axes_cells(
+    fx: np.ndarray, fy: np.ndarray, flat_idx: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Les deux pas d'un pixel d'écran, vers l'est `(ux, uy)` et vers le sud `(vx, vy)`, en mailles, aux points `flat_idx`
+    d'une grille de pixels dont `fx` et `fy` donnent la position dans la grille du radar.
+
+    Ce sont les différences finies des positions déjà projetées : elles portent la taille du pixel **et** son orientation.
+    La grille tourne par rapport au nord dès qu'on s'éloigne de son méridien central (8° à Strasbourg pour la lame d'eau,
+    12° à Brest pour OPERA) : une boîte du pixel alignée sur les axes de la grille laisse alors des trous entre les pixels, et
+    un pic isolé qui tombe dans un trou perd son cœur d'une image à l'autre."""
+    rows, cols = fx.shape
+    i, j = np.divmod(flat_idx, cols)
+    j0, j1 = np.maximum(j - 1, 0), np.minimum(j + 1, cols - 1)
+    i0, i1 = np.maximum(i - 1, 0), np.minimum(i + 1, rows - 1)
+    dj = (j1 - j0).astype(np.float64)
+    di = (i1 - i0).astype(np.float64)
+    return (fx[i, j1] - fx[i, j0]) / dj, (fy[i, j1] - fy[i, j0]) / dj, (fx[i1, j] - fx[i0, j]) / di, (fy[i1, j] - fy[i0, j]) / di
+
+
+def _sample_bilinear(
+    classes: np.ndarray,
+    area: RadarArea,
+    px: np.ndarray,
+    py: np.ndarray,
+    *,
+    preserve_peaks: bool = True,
+    pixel_grid: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
     """Les classes aux points donnés, interpolées entre les centres des mailles (en log1p(mm/h / 0,1)) puis reclassées.
 
     Utilisée là où l'image n'est pas réduite (`pool_factor` = 1). Hors couverture, une maille vaut 0 (sec) : l'interpolation
-    ne dépasse jamais la plus forte des quatre mailles voisines, donc ne crée pas de pluie là où aucune n'est mesurée."""
+    ne dépasse jamais la plus forte des quatre mailles voisines, donc ne crée pas de pluie là où aucune n'est mesurée.
+
+    `pixel_grid` : les points sont les centres d'une grille de pixels d'écran (lignes x colonnes). Le pixel qui contient le
+    centre d'un pic isolé prend alors sa classe, où que la carte soit par rapport à la grille du radar."""
     cell = area.pixel_m
     rows, cols = classes.shape
     fx_raw = px / cell
@@ -393,8 +496,10 @@ def _sample_bilinear(classes: np.ndarray, area: RadarArea, px: np.ndarray, py: n
         return np.zeros(px.shape, dtype=np.uint8), inside
 
     sw = cb - ca
-    lr0 = (r0 - ra) * sw
-    lr1 = (r1 - ra) * sw
+    rn0 = r0 - ra
+    rn1 = r1 - ra
+    lr0 = rn0 * sw
+    lr1 = rn1 * sw
     lc0 = c0 - ca
     lc1 = c1 - ca
     sub_flat = _CLASS_TO_LOG[np.minimum(sub, 9)].ravel()
@@ -408,6 +513,65 @@ def _sample_bilinear(classes: np.ndarray, area: RadarArea, px: np.ndarray, py: n
     h0 = v00 + wx * (v01 - v00)
     h1 = v10 + wx * (v11 - v10)
     val = h0 + wy * (h1 - h0)
+
+    # Aux zooms fins (z >= 7), préserve la classe au cœur des pics isolés (1x1 ou doublet 8-connexe) avec un profil
+    # conique amorti vers le bilinéaire (anneaux 6-7-8 autour du 9) et une boîte cœur calée sur le pas pixel à z=7/8.
+    if preserve_peaks:
+        is_peak = _isolated_peak_mask(classes, ra, rb, ca, cb)
+        if is_peak is not None:
+            # Les pics sont rares : seuls les points dont une des deux lignes de mailles porte un pic lisent le masque.
+            peak_rows = is_peak.any(axis=1)
+            near = np.flatnonzero(peak_rows[rn0] | peak_rows[rn1])
+            p00 = is_peak[rn0[near], lc0[near]]
+            p01 = is_peak[rn0[near], lc1[near]]
+            p10 = is_peak[rn1[near], lc0[near]]
+            p11 = is_peak[rn1[near], lc1[near]]
+            any_peak = p00 | p01 | p10 | p11
+            if any_peak.any():
+                hit_near = np.flatnonzero(any_peak)
+                hit_idx = near[hit_near]
+                fx_in = (fx_raw if all_in else fx_raw[inside]).ravel()[hit_idx]
+                fy_in = (fy_raw if all_in else fy_raw[inside]).ravel()[hit_idx]
+                # La boîte du pixel se teste dans les axes du pixel, pas dans ceux de la grille : (a, b) est la position du
+                # centre du pic dans le pixel, en pixels, et le pixel le contient si |a| et |b| valent 0,5 au plus.
+                # Limite connue : au zoom 7, au sud de 43,5° N et loin du méridien central (la Corse), un pixel dépasse une
+                # maille et il est tourné ; le pic peut alors ne pas être une des quatre mailles voisines du pixel qui le
+                # contient, et 1 % environ des pics isolés y perdent encore leur cœur.
+                axes = None
+                super_cell_px: np.ndarray | bool = False
+                if pixel_grid and px.ndim == 2 and px.shape[0] > 1 and px.shape[1] > 1:
+                    ux, uy, vx, vy = _pixel_axes_cells(fx_raw, fy_raw, hit_idx if all_in else np.flatnonzero(inside)[hit_idx])
+                    det = ux * vy - uy * vx
+                    if det.all():
+                        axes = (ux / det, uy / det, vx / det, vy / det)
+                        super_cell_px = (np.hypot(ux, uy) > 1.0) | (np.hypot(vx, vy) > 1.0)
+                r_core = float(np.sqrt(float(_PEAK_CORE_RADIUS_SQ)))
+                r_cone = max(_PEAK_CONE_RADIUS, r_core + 1e-6)
+                base_h = val[hit_idx].copy()
+                wet_h = base_h >= _LOG_THRESHOLDS[0]
+                best_h = base_h.copy()
+                for pm, rr, cc in ((p00, rn0, lc0), (p01, rn0, lc1), (p10, rn1, lc0), (p11, rn1, lc1)):
+                    m_sub = pm[hit_near]
+                    if not m_sub.any():
+                        continue
+                    dx = (cc[hit_idx].astype(np.float64) + (ca + 0.5)) - fx_in
+                    dy = (rr[hit_idx].astype(np.float64) + (ra + 0.5)) - fy_in
+                    dist = np.hypot(dx, dy)
+                    if axes is None:
+                        in_px_box = dist == 0.0
+                    else:
+                        in_px_box = (np.abs(dx * axes[3] - dy * axes[2]) <= 0.505) & (np.abs(dy * axes[0] - dx * axes[1]) <= 0.505)
+                    allow = m_sub & (wet_h | (in_px_box & super_cell_px))
+                    if not allow.any():
+                        continue
+                    w = np.clip((r_cone - dist) / (r_cone - r_core), 0.0, 1.0)
+                    w = np.where(in_px_box, 1.0, w).astype(np.float32)
+                    cls_nn = np.minimum(sub[rr[hit_idx], cc[hit_idx]], 9)
+                    peak_log = _CLASS_TO_LOG[cls_nn]
+                    cand = base_h + w * (peak_log - base_h)
+                    best_h = np.where(allow, np.maximum(best_h, cand), best_h)
+                val[hit_idx] = best_h
+
     out = np.searchsorted(_LOG_THRESHOLDS, val, side="right").astype(np.uint8)
     if all_in:
         return out.reshape(px.shape), inside
@@ -429,7 +593,7 @@ def sample_classes(frame: RadarFrame, z: int, lon_grid: np.ndarray, lat_grid: np
         )
     factor = pool_factor(z, area.ref_lat, area.pixel_m)
     if factor == 1:
-        return _sample_bilinear(frame.classes, area, px, py)
+        return _sample_bilinear(frame.classes, area, px, py, preserve_peaks=z >= 7, pixel_grid=z >= 7)
     cell = area.pixel_m * factor
     col = np.floor(px / cell).astype(np.int64)
     row = np.floor((area.top_m - py) / cell).astype(np.int64)
