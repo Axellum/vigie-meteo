@@ -146,3 +146,26 @@ def test_nowcast_store_interpolate_1min_and_dense_forecast_with_fft_fallback(tmp
     store_dry.add(T0, dry, now=T0 + 60)
     fb_dry = store_dry.forecast_dense(*MARTINIQUE, now=T0 + 60)
     assert fb_dry is not None and fb_dry.state == "none" and fb_dry.rates_mm_h == [0.0] * 6
+
+
+
+def test_dense_forecast_keeps_the_rigid_one_when_the_flows_disagree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A dense flow fits any two frames, even unrelated ones (it then moved rain ~15 px a step): without the rigid measure
+    # behind it, the calibrated rigid forecast is served.
+    import app.radar_nowcast as nowcast
+
+    store = NowcastStore(tmp_path)
+    fill(store, T0)
+    rigid = store.forecast(*MARTINIQUE, now=T0 + 60)
+    assert rigid is not None and rigid.state == "measured"
+    agreeing = store.forecast_dense(*MARTINIQUE, now=T0 + 60)
+    assert agreeing is not None and agreeing.state == "optflow_dense"
+
+    def wild_flow(field0: np.ndarray, field1: np.ndarray, **_: object) -> tuple[np.ndarray, np.ndarray]:
+        return np.full(field0.shape, 15.0, dtype=np.float32), np.full(field0.shape, -15.0, dtype=np.float32)
+
+    monkeypatch.setattr(nowcast, "dense_flow", wild_flow)
+    kept = store.forecast_dense(*MARTINIQUE, now=T0 + 60)
+    assert kept is not None
+    assert kept.state == "measured"
+    assert kept.rates_mm_h == rigid.rates_mm_h

@@ -48,6 +48,9 @@ KEEP_S = 45 * 60  # les images en mm gardées : t-30 min (± 5) et une marge
 
 HALF_WINDOW_KM = 160  # la fenêtre en mm : 160 km autour du centre de chaque île (le carré du mouvement fait 256 km)
 SQUARE_KM = 256
+# forecast_dense: largest gap (px of 1 km a minute; 0.3 = 18 km/h) between its wet-mean vector and the rigid one, or half
+# the rigid speed when that is more.
+DENSE_AGREE_PX_MIN = 0.3
 MARGIN_DEG = 0.05  # les points servis : la boîte de l'île du banc, élargie de 5 km
 
 WET_LOG = math.log10(0.5 / 0.1)  # 0,5 mm/h dans le champ du mouvement
@@ -399,15 +402,23 @@ class NowcastStore:
         Uses consecutive 5-minute frames `(latest - STEP_S, latest)` inside the island's `SQUARE_KM`
         window; if the previous frame is missing or optical flow cannot be estimated safely, falls
         back seamlessly to `self.forecast(lat, lon, now)`.
+
+        The dense flow only refines a motion the calibrated rigid measure also sees: without a rigid vector measured
+        now (state `measured`, correlation >= 0.2), or with a wet-mean dense vector more than `DENSE_AGREE_PX_MIN`
+        (or half the rigid speed) away from it, the rigid forecast is returned. A dense flow fits any two frames, even
+        unrelated ones (it then moved rain ~15 px a step), so its own residual cannot judge it.
         """
         island = self.island_of(lat, lon)
         epoch = self.latest(now)
         if epoch is None:
             return None
+        rigid = self.forecast(lat, lon, now)
+        if rigid is None or rigid.state != "measured":
+            return rigid
         w_cur = self.load(epoch)
         w_prev = self.load(epoch - STEP_S)
         if w_cur is None or w_prev is None:
-            return self.forecast(lat, lon, now)
+            return rigid
         mm_prev, valid_prev = acrr_1km_mm_h(w_prev)
         mm_cur, valid_cur = acrr_1km_mm_h(w_cur)
         n = SQUARE_KM
@@ -420,11 +431,17 @@ class NowcastStore:
         v_prev = valid_prev[y0 : y0 + n, x0 : x0 + n]
         v_cur = valid_cur[y0 : y0 + n, x0 : x0 + n]
         if float(v_cur.mean()) < 0.5 or float(v_prev.mean()) < 0.5:
-            return self.forecast(lat, lon, now)
+            return rigid
         flow = dense_flow(np.log1p(patch_prev), np.log1p(patch_cur), wet_threshold=math.log1p(MIN_MM_H))
         if flow is None:
-            return self.forecast(lat, lon, now)
+            return rigid
         vy, vx = flow
+        wet_mask = patch_cur >= MIN_MM_H
+        mean_vy = float(vy[wet_mask].mean() if wet_mask.any() else vy.mean()) / 5.0
+        mean_vx = float(vx[wet_mask].mean() if wet_mask.any() else vx.mean()) / 5.0
+        gap = math.hypot(mean_vy - rigid.vec[0], mean_vx - rigid.vec[1])
+        if gap > max(DENSE_AGREE_PX_MIN, 0.5 * math.hypot(rigid.vec[0], rigid.vec[1])):
+            return rigid
         r0, _, c0, _ = self.window
         r_500, c_500 = pixel(self.area, lat, lon)
         ry = int(np.clip(round((r_500 - r0) / 2.0) - y0, 0, n - 1))
@@ -442,9 +459,6 @@ class NowcastStore:
             else:
                 rate = float(blk_val[blk_ok].mean())
                 rates.append(round(rate, 2) if rate >= MIN_MM_H else 0.0)
-        wet_mask = patch_cur >= MIN_MM_H
-        mean_vy = float(vy[wet_mask].mean() if wet_mask.any() else vy.mean()) / 5.0
-        mean_vx = float(vx[wet_mask].mean() if wet_mask.any() else vx.mean()) / 5.0
         return PointForecast(island.name, epoch, rates, "optflow_dense", [mean_vy, mean_vx])
 
 
