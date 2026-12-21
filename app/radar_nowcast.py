@@ -32,6 +32,8 @@ from pathlib import Path
 import numpy as np
 
 from app.radar_grid import ANTILLES, NODATA, PIXEL_M, UNDETECT, RadarArea
+from app.radar_optflow import advect_field, dense_flow
+from app.radar_optflow import interpolate_1min as morph_interpolate_1min
 
 SOURCE_MODEL = "vigie-radar-extrapolation"
 ATTRIBUTION = (
@@ -369,6 +371,97 @@ class NowcastStore:
             r, c = r - vr * 5.0, c - vc * 5.0  # trajectoire remontée : la pluie de t + L vient de x - v L
             rates.append(mean_3x3(window, r, c))
         return PointForecast(island.name, epoch, rates, moved[island.name]["state"], list(vec))
+
+    def interpolate_1min(
+        self, epoch0: int, epoch1: int, steps: int = 5
+    ) -> list[tuple[int, np.ndarray, str]] | None:
+        """Interpolate intermediate 1 km rain-rate frames (mm/h) between `epoch0` and `epoch1`.
+
+        Uses bidirectional pyramidal optical flow (`app.radar_optflow.interpolate_1min`) with
+        automatic fallback to linear blending when wet coverage is too low or flow is unavailable.
+        Returns `None` if `epoch1 <= epoch0`, `steps <= 1`, or either window cannot be loaded.
+        """
+        if epoch1 <= epoch0 or steps <= 1:
+            return None
+        w0, w1 = self.load(epoch0), self.load(epoch1)
+        if w0 is None or w1 is None:
+            return None
+        mm0, valid0 = acrr_1km_mm_h(w0)
+        mm1, valid1 = acrr_1km_mm_h(w1)
+        frames = morph_interpolate_1min(mm0, mm1, steps=steps, valid0=valid0, valid1=valid1)
+        span = epoch1 - epoch0
+        return [(epoch0 + round(k * span / steps), frame, method) for k, (frame, method) in enumerate(frames, 1)]
+
+    def forecast_dense(self, lat: float, lon: float, now: float) -> PointForecast | None:
+        """Experimental 30-minute point nowcast via dense optical flow on 1 km fields, with automatic
+        fallback to the calibrated 2-pass FFT rigid forecast (`self.forecast`).
+
+        Uses consecutive 5-minute frames `(latest - STEP_S, latest)` inside the island's `SQUARE_KM`
+        window; if the previous frame is missing or optical flow cannot be estimated safely, falls
+        back seamlessly to `self.forecast(lat, lon, now)`.
+        """
+        island = self.island_of(lat, lon)
+        epoch = self.latest(now)
+        if epoch is None:
+            return None
+        w_cur = self.load(epoch)
+        w_prev = self.load(epoch - STEP_S)
+        if w_cur is None or w_prev is None:
+            return self.forecast(lat, lon, now)
+        mm_prev, valid_prev = acrr_1km_mm_h(w_prev)
+        mm_cur, valid_cur = acrr_1km_mm_h(w_cur)
+        n = SQUARE_KM
+        half = n // 2
+        cy, cx = self.centres_1km[island.name]
+        y0 = int(np.clip(cy - half, 0, mm_cur.shape[0] - n))
+        x0 = int(np.clip(cx - half, 0, mm_cur.shape[1] - n))
+        patch_prev = mm_prev[y0 : y0 + n, x0 : x0 + n]
+        patch_cur = mm_cur[y0 : y0 + n, x0 : x0 + n]
+        v_prev = valid_prev[y0 : y0 + n, x0 : x0 + n]
+        v_cur = valid_cur[y0 : y0 + n, x0 : x0 + n]
+        if float(v_cur.mean()) < 0.5 or float(v_prev.mean()) < 0.5:
+            return self.forecast(lat, lon, now)
+        flow = dense_flow(np.log1p(patch_prev), np.log1p(patch_cur), wet_threshold=math.log1p(MIN_MM_H))
+        if flow is None:
+            return self.forecast(lat, lon, now)
+        vy, vx = flow
+        r0, _, c0, _ = self.window
+        r_500, c_500 = pixel(self.area, lat, lon)
+        ry = int(np.clip(round((r_500 - r0) / 2.0) - y0, 0, n - 1))
+        cx_p = int(np.clip(round((c_500 - c0) / 2.0) - x0, 0, n - 1))
+        rates: list[float | None] = []
+        for step in range(1, STEPS + 1):
+            adv_mm = advect_field(patch_cur, vy, vx, float(step), valid_mask=v_cur)
+            adv_valid = advect_field(v_cur.astype(np.float32), vy, vx, float(step)) >= 0.5
+            y_lo, y_hi = max(0, ry - 1), min(n, ry + 2)
+            x_lo, x_hi = max(0, cx_p - 1), min(n, cx_p + 2)
+            blk_val = adv_mm[y_lo:y_hi, x_lo:x_hi]
+            blk_ok = adv_valid[y_lo:y_hi, x_lo:x_hi]
+            if int(blk_ok.sum()) < max(1, blk_ok.size // 2):
+                rates.append(None)
+            else:
+                rate = float(blk_val[blk_ok].mean())
+                rates.append(round(rate, 2) if rate >= MIN_MM_H else 0.0)
+        wet_mask = patch_cur >= MIN_MM_H
+        mean_vy = float(vy[wet_mask].mean() if wet_mask.any() else vy.mean()) / 5.0
+        mean_vx = float(vx[wet_mask].mean() if wet_mask.any() else vx.mean()) / 5.0
+        return PointForecast(island.name, epoch, rates, "optflow_dense", [mean_vy, mean_vx])
+
+
+def acrr_to_mm_h(window: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Convert raw `ACRR` (`uint16` in 0.01 mm / 5 min) into `(mm_h_float32, valid_mask)`."""
+    valid = window != NODATA
+    clean = np.where(window >= UNDETECT, 0, window).astype(np.float32) * 0.12
+    return clean, valid
+
+
+def acrr_1km_mm_h(window: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Downsample a 500 m `ACRR` window by 2x2 into `(1 km mm/h, valid_mask)`."""
+    mm_h, valid = acrr_to_mm_h(window)
+    h, w = (mm_h.shape[0] // 2) * 2, (mm_h.shape[1] // 2) * 2
+    mm_1km = mm_h[:h, :w].reshape(h // 2, 2, w // 2, 2).mean(axis=(1, 3)).astype(np.float32)
+    valid_1km = valid[:h, :w].reshape(h // 2, 2, w // 2, 2).all(axis=(1, 3))
+    return mm_1km, valid_1km
 
 
 def mean_3x3(window: np.ndarray, r: float, c: float) -> float | None:
