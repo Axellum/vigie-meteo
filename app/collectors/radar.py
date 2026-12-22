@@ -29,7 +29,7 @@ import httpx
 import numpy as np
 
 from app.config import Settings, redact_secret
-from app.radar_grid import METROPOLE, NODATA, RadarArea, RadarFrame, classify, read_hdf5
+from app.radar_grid import METROPOLE, NODATA, RadarArea, RadarFrame, encode_acrr, read_hdf5
 from app.radar_merge import COVERAGE_FILE, save_covered
 from app.radar_nowcast import NowcastStore
 
@@ -48,9 +48,12 @@ FIRST_TRY_AFTER_S = INTERVAL_S + 60
 RETRY_EVERY_S = 45
 FRESH_WITHIN_S = 900
 
+# Au début d'un fichier d'image (décompressé) : ses octets sont des codes de `app/radar_scale.py`, pas des classes.
+CODES_MAGIC = b"codes-1\0"
+
 
 class RadarStore:
-    """Les images sur disque (une par fin de cumul, en classes d'intensité compressées) et les dernières en mémoire."""
+    """Les images sur disque (une par fin de cumul, en codes d'intensité compressés) et les dernières en mémoire."""
 
     def __init__(self, directory: str | Path, keep_seconds: int, memory_frames: int = 2, area: RadarArea = METROPOLE) -> None:
         self.directory = Path(directory)
@@ -102,7 +105,7 @@ class RadarStore:
         target = self._path(frame.epoch)
         tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
-            tmp.write_bytes(zlib.compress(frame.classes.tobytes(), 1))
+            tmp.write_bytes(zlib.compress(CODES_MAGIC + frame.codes.tobytes(), 1))
             os.replace(tmp, target)
             sig = self._stat_sig(frame.epoch)
             if sig is not None:
@@ -139,16 +142,24 @@ class RadarStore:
                 self._memory.pop(epoch, None)
                 self._valid[epoch] = (sig[0], sig[1], False)
             return None
-        if len(raw) != self.area.rows * self.area.cols:
+        pixels = self.area.rows * self.area.cols
+        coded = raw.startswith(CODES_MAGIC) and len(raw) == len(CODES_MAGIC) + pixels
+        if not coded and len(raw) != pixels:
             with self._lock:
                 self._memory.pop(epoch, None)
                 self._valid[epoch] = (sig[0], sig[1], False)
             return None
-        frame = RadarFrame(
-            end=datetime.fromtimestamp(epoch, tz=UTC),
-            classes=np.frombuffer(raw, dtype=np.uint8).reshape(self.area.rows, self.area.cols),
-            area=self.area,
-        )
+        end = datetime.fromtimestamp(epoch, tz=UTC)
+        image = np.frombuffer(raw, dtype=np.uint8, offset=len(CODES_MAGIC) if coded else 0).reshape(self.area.rows, self.area.cols)
+        if coded:
+            frame = RadarFrame(end=end, codes=image, area=self.area)
+        elif int(image.max()) <= 9:  # un fichier d'avant les codes : des classes 0..9, sans entête
+            frame = RadarFrame(end=end, classes=image, area=self.area)
+        else:
+            with self._lock:
+                self._memory.pop(epoch, None)
+                self._valid[epoch] = (sig[0], sig[1], False)
+            return None
         with self._lock:
             self._valid[epoch] = (sig[0], sig[1], True)
             existing = self._memory.get(epoch)
@@ -325,8 +336,8 @@ class RadarCollector:
         resp.raise_for_status()
         async with self._decode_lock:
             end, data = await asyncio.to_thread(read_hdf5, resp.content, self.area)
-            classes = await asyncio.to_thread(classify, data)
-        frame = RadarFrame(end=end, classes=classes, area=self.area)
+            codes = await asyncio.to_thread(encode_acrr, data)
+        frame = RadarFrame(end=end, codes=codes, area=self.area)
         if self.area is METROPOLE:
             # Où la lame d'eau a une mesure : la fusion avec OPERA (`app/radar_merge.py`) ne la croit que là, avant d'écrire l'image.
             await asyncio.to_thread(save_covered, self.store.directory / COVERAGE_FILE, data != NODATA)

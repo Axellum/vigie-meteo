@@ -286,9 +286,9 @@ async def test_radar_fr_hdf5_and_nowcast_fft_are_offloaded(
     entered = threading.Event()
     release = threading.Event()
     nowcast_tids: list[int] = []
-    classify_tids: list[int] = []
+    encode_tids: list[int] = []
 
-    from app.radar_grid import classify as orig_classify
+    from app.radar_grid import encode_acrr as orig_encode
     from app.radar_grid import read_hdf5 as orig_read_hdf5
 
     def spy_read_hdf5(content: bytes, area: Any = METROPOLE) -> tuple[datetime, np.ndarray]:
@@ -297,12 +297,12 @@ async def test_radar_fr_hdf5_and_nowcast_fft_are_offloaded(
         assert release.wait(timeout=3.0)
         return orig_read_hdf5(content, area)
 
-    def spy_classify(values: np.ndarray) -> np.ndarray:
-        classify_tids.append(threading.get_ident())
-        return orig_classify(values)
+    def spy_encode(values: np.ndarray) -> np.ndarray:
+        encode_tids.append(threading.get_ident())
+        return orig_encode(values)
 
     monkeypatch.setattr("app.collectors.radar.read_hdf5", spy_read_hdf5)
-    monkeypatch.setattr("app.collectors.radar.classify", spy_classify)
+    monkeypatch.setattr("app.collectors.radar.encode_acrr", spy_encode)
 
     end = datetime(2026, 11, 18, 8, 25, tzinfo=UTC)
     h5_bytes = make_h5(
@@ -332,7 +332,7 @@ async def test_radar_fr_hdf5_and_nowcast_fft_are_offloaded(
         collector = RadarCollector(client, store, settings, area=ANTILLES, nowcast=nowcast)
         ok = await _assert_non_blocking(collector.refresh(now=end.timestamp() + 400), entered, release)
         assert ok is True
-        assert classify_tids and classify_tids[0] != loop_tid
+        assert encode_tids and encode_tids[0] != loop_tid
         assert nowcast_tids and nowcast_tids[0] != loop_tid
 
 

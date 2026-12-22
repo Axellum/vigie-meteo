@@ -43,7 +43,17 @@ from typing import Any
 
 import numpy as np
 
-from app.radar_grid import METROPOLE, TRANSPARENT_TILE, RadarFrame, _tile_lonlat_1d, encode_png, sample_classes
+from app.radar_grid import (
+    METROPOLE,
+    TRANSPARENT_TILE,
+    RadarFrame,
+    SmoothSample,
+    _tile_lonlat_1d,
+    encode_png,
+    sample_classes,
+    sample_smooth,
+)
+from app.radar_scale import CLASS_START, CODES, EDGE_FULL, TileStyle
 
 # Les classes d'OPERA sont abaissées de tant (la classe 1 devient 0 : sèche). Voir l'en-tête.
 OPERA_SHIFT = 1
@@ -65,6 +75,23 @@ def shift_opera(classes: np.ndarray) -> np.ndarray:
     out = classes.astype(np.int16) - OPERA_SHIFT
     out[(classes == 0) | (out < 0)] = 0
     return out.astype(np.uint8)
+
+
+def _shifted_codes() -> np.ndarray:
+    """`shift_opera` sur l'échelle fine : chaque code descend d'une classe en gardant sa place dans celle-ci."""
+    starts = [int(v) for v in CLASS_START] + [CODES]
+    table = np.zeros(CODES, dtype=np.uint8)
+    for cls in range(OPERA_SHIFT + 1, 10):
+        low, high = starts[cls], starts[cls + 1]
+        to_low, to_high = starts[cls - OPERA_SHIFT], starts[cls - OPERA_SHIFT + 1]
+        table[low:high] = to_low + np.arange(high - low) * (to_high - to_low) // (high - low)
+    return table
+
+
+_SHIFTED_CODES = _shifted_codes()
+# Le bord adouci d'OPERA abaissé : sa classe 1 est devenue sèche, le bord est donc celui de la classe d'au-dessus. L'opacité
+# monte sur les premiers codes au-dessus du seuil (de 0,1 à 0,15 mm/h).
+_SHIFTED_EDGE = np.minimum(np.maximum(np.arange(CODES) - 1, 0) // 3, EDGE_FULL).astype(np.uint8)
 
 
 def _window_sum(a: np.ndarray, size: int, axis: int) -> np.ndarray:
@@ -138,10 +165,56 @@ def merged_classes(
     return mixed, bool(inside.any() or in_france.any())
 
 
-def merged_tile_png(
+def merged_smooth(
     europe: RadarFrame | None, france: RadarFrame | None, coverage: FranceCoverage | None, z: int, x: int, y: int
+) -> SmoothSample:
+    """La tuile fusionnée du rendu continu : le même mélange que `merged_classes`, sur les codes, et les mêmes pixels mouillés."""
+    lon_grid, lat_grid = _tile_lonlat_1d(z, x, y)
+    single = france if europe is None else europe
+    if single is None:
+        return SmoothSample(np.zeros((256, 256), dtype=np.uint8), None, np.zeros((256, 256), dtype=bool))
+    if europe is None or coverage is None:
+        return sample_smooth(single, z, lon_grid, lat_grid)
+    classes, _ = merged_classes(europe, france, coverage, z, x, y)
+    wet = classes > 0
+    if not wet.any():
+        return SmoothSample(np.zeros_like(classes), None, wet)
+    opera = sample_smooth(europe, z, lon_grid, lat_grid)
+    codes = _SHIFTED_CODES[opera.codes]
+    edge = None if opera.edge is None else _SHIFTED_EDGE[codes]
+    inside = opera.inside
+    if france is not None:
+        weight, covered = coverage.sample(lon_grid, lat_grid)
+        if weight.any():
+            mesure = sample_smooth(france, z, lon_grid, lat_grid)
+            use = covered & mesure.inside
+            source = np.where(use, mesure.codes, codes).astype(np.float32)
+            codes = np.rint(weight * source + (1.0 - weight) * codes.astype(np.float32)).astype(np.uint8)
+            edge = _merged_edge(np.where(use, weight, 0.0), mesure.edge, edge)
+            inside = inside | mesure.inside
+    return SmoothSample(np.where(wet, np.maximum(codes, 1), 0).astype(np.uint8), edge, inside)
+
+
+def _merged_edge(weight: np.ndarray, mesure: np.ndarray | None, opera: np.ndarray | None) -> np.ndarray | None:
+    """Le bord de la source qui pèse le plus ; une source réduite à ce zoom n'a pas de bord adouci."""
+    if mesure is None and opera is None:
+        return None
+    full = np.uint8(EDGE_FULL)
+    return np.where(weight >= 0.5, full if mesure is None else mesure, full if opera is None else opera)
+
+
+def merged_tile_png(
+    europe: RadarFrame | None,
+    france: RadarFrame | None,
+    coverage: FranceCoverage | None,
+    z: int,
+    x: int,
+    y: int,
+    style: TileStyle = "classes",
 ) -> bytes:
     """La tuile (z, x, y) de la mosaïque d'Europe fusionnée : PNG de 256 px, transparent où il ne pleut pas."""
+    if style == "smooth":
+        return merged_smooth(europe, france, coverage, z, x, y).png()
     image, touches = merged_classes(europe, france, coverage, z, x, y)
     if not touches or not image.any():
         return TRANSPARENT_TILE
@@ -165,8 +238,8 @@ class MergedFrame:
     france: RadarFrame | None
     coverage: FranceCoverage | None
 
-    def tile(self, z: int, x: int, y: int) -> bytes:
-        return merged_tile_png(self.europe, self.france, self.coverage, z, x, y)
+    def tile(self, z: int, x: int, y: int, style: TileStyle = "classes") -> bytes:
+        return merged_tile_png(self.europe, self.france, self.coverage, z, x, y, style)
 
 
 class MergedEurope:

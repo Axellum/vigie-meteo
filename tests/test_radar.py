@@ -30,13 +30,14 @@ from app.radar_grid import (
     TRANSPARENT_TILE,
     RadarArea,
     RadarFrame,
-    classify,
     decode_hdf5,
+    encode_acrr,
     pool_factor,
     project,
     projection_matches,
     tile_png,
 )
+from app.radar_scale import CODE_TO_CLASS
 from tests.radar_h5 import PROJDEF, PROJDEFS, make_h5
 
 END = datetime(2026, 11, 18, 8, 25, tzinfo=UTC)
@@ -107,7 +108,7 @@ def test_north_is_up_and_east_is_right() -> None:
 def test_classify_thresholds_nodata_and_dry() -> None:
     # une unité = 0,01 mm en 5 min = 0,12 mm/h
     raw = np.array([[0, 1, 4, 5, 9, 17, 34, 5334, 65534, 65535]], dtype=np.uint16)
-    assert classify(raw).tolist() == [[0, 1, 1, 2, 3, 4, 5, 9, 0, 0]]
+    assert CODE_TO_CLASS[encode_acrr(raw)].tolist() == [[0, 1, 1, 2, 3, 4, 5, 9, 0, 0]]
 
 
 # `where/projdef` des quatre mosaïques lus dans les fichiers du 14/12/2026 : Météo-France y a écrit les fausses origines en simple
@@ -159,8 +160,8 @@ def test_pooling_keeps_the_strongest_class_of_each_block() -> None:
     classes = np.zeros((SIZE, SIZE), dtype=np.uint8)
     classes[3, 5] = 7
     frame = RadarFrame(end=END, classes=classes)
-    assert frame.pooled(4)[0, 1] == 7 and frame.pooled(4).shape == (SIZE // 4, SIZE // 4)
-    assert frame.pooled(1) is classes
+    assert CODE_TO_CLASS[frame.pooled(4)[0, 1]] == 7 and frame.pooled(4).shape == (SIZE // 4, SIZE // 4)
+    assert frame.pooled(1) is frame.codes and np.array_equal(frame.classes, classes)
     with pytest.raises(ValueError):
         frame.pooled(3)
 
@@ -494,7 +495,7 @@ def test_a_grid_that_is_not_a_multiple_of_the_pooling_factor_keeps_its_edge() ->
     classes[0, 0] = 3
     frame = RadarFrame(end=END, classes=classes, area=area)
     for factor in (2, 4, 8):
-        pooled = frame.pooled(factor)
+        pooled = CODE_TO_CLASS[frame.pooled(factor)]
         assert pooled.shape == (-(-area.rows // factor), -(-area.cols // factor))
         assert pooled[-1, -1] == 7 and pooled[0, 0] == 3
 

@@ -20,8 +20,9 @@ from app.collectors.radar_world import GeoMetCollector, OperaCollector, geomet_l
 from app.config import Settings
 from app.main import create_app
 from app.radar_grid import TILE, RadarFrame, pool_factor, tile_png
+from app.radar_scale import CLASS_START, CODE_TO_CLASS
 from app.radar_world import (
-    DBZ_THRESHOLDS,
+    DBZ_LEVELS,
     EUROPE,
     GEOMET_COLORS,
     MIN_DBZ,
@@ -30,9 +31,9 @@ from app.radar_world import (
     NA_ROWS,
     NORTH_AMERICA,
     WORLD_AREAS,
-    classify_dbzh,
     decode_geomet,
     decode_opera,
+    encode_dbzh,
     laea,
     mm_h_from_dbzh,
 )
@@ -90,9 +91,9 @@ def test_every_city_asked_is_inside_the_grid_and_its_box() -> None:
 
 
 def test_classes_follow_marshall_palmer_above_the_floor() -> None:
-    assert [round(v, 1) for v in DBZ_THRESHOLDS] == [7.0, 18.2, 23.0, 27.8, 32.6, 37.5, 42.3, 47.1, 51.9]
+    assert [round(v, 1) for v in DBZ_LEVELS[CLASS_START[1:] - 1]] == [7.0, 18.2, 23.0, 27.8, 32.6, 37.5, 42.3, 47.1, 51.9]
     values = np.array([-9999000.0, -8888000.0, np.nan, 14.9, MIN_DBZ, 18.3, 23.1, 51.9, 60.0])
-    assert classify_dbzh(values).tolist() == [0, 0, 0, 0, 1, 2, 3, 8, 9]
+    assert CODE_TO_CLASS[encode_dbzh(values)].tolist() == [0, 0, 0, 0, 1, 2, 3, 8, 9]
 
 
 def test_rain_rate_of_a_reflectivity() -> None:

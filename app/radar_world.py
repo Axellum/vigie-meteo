@@ -31,7 +31,8 @@ from typing import Any
 
 import numpy as np
 
-from app.radar_grid import _H5_LOCK, THRESHOLDS_MM_H, RadarArea, RadarFrame
+from app.radar_grid import _H5_LOCK, RadarArea, RadarFrame
+from app.radar_scale import CODE_LEVELS_MM_H, THRESHOLDS_MM_H, codes_from_mm_h
 
 # ------------------------------------------------------------------------------------------------ OPERA (Europe)
 
@@ -45,8 +46,8 @@ ZR_A = 200.0
 ZR_B = 1.6
 # Sous ce seuil, rien n'est dessiné (mesure du 30/11/2026 contre le `RATE` d'OPERA, voir plus haut).
 MIN_DBZ = 15.0
-# Les seuils des classes de `radar_grid` (mm/h) en dBZ.
-DBZ_THRESHOLDS = tuple(10.0 * math.log10(ZR_A * rate**ZR_B) for rate in THRESHOLDS_MM_H)
+# Le début des paliers de `radar_scale` (mm/h) en dBZ.
+DBZ_LEVELS = 10.0 * np.log10(ZR_A * CODE_LEVELS_MM_H**ZR_B)
 # Lignes lues à la fois (la hauteur d'un bloc compressé du fichier) : 760 x 3 800 réels = 23 Mo au plus, pas 134 Mo d'un coup.
 OPERA_BAND_ROWS = 760
 
@@ -103,11 +104,12 @@ EUROPE = RadarArea(
 )
 
 
-def classify_dbzh(values: np.ndarray) -> np.ndarray:
-    """Classes d'intensité (octet) de réflectivités en dBZ : 0 sous `MIN_DBZ`, sans mesure ou hors couverture."""
-    classes = np.searchsorted(np.asarray(DBZ_THRESHOLDS, dtype=np.float64), values, side="right").astype(np.uint8)
-    classes[~(values >= MIN_DBZ)] = 0  # `nodata`, `undetect` et NaN compris
-    return classes
+def encode_dbzh(values: np.ndarray) -> np.ndarray:
+    """Codes d'intensité (octet) de réflectivités en dBZ : 0 sous `MIN_DBZ`, sans mesure ou hors couverture."""
+    codes = np.zeros(values.shape, dtype=np.uint8)
+    wet = values >= MIN_DBZ  # `nodata`, `undetect` et NaN exclus
+    codes[wet] = np.searchsorted(DBZ_LEVELS, values[wet], side="right")
+    return codes
 
 
 def mm_h_from_dbzh(values: np.ndarray) -> np.ndarray:
@@ -168,12 +170,12 @@ def decode_opera(content: bytes) -> RadarFrame:
                 data = f["dataset1/data1/data"]
                 if data.shape != (OPERA_ROWS, OPERA_COLS):
                     raise ValueError("image inattendue")
-                classes = np.empty((OPERA_ROWS, OPERA_COLS), dtype=np.uint8)
+                codes = np.empty((OPERA_ROWS, OPERA_COLS), dtype=np.uint8)
                 for start in range(0, OPERA_ROWS, OPERA_BAND_ROWS):
-                    classes[start : start + OPERA_BAND_ROWS] = classify_dbzh(data[start : start + OPERA_BAND_ROWS])
+                    codes[start : start + OPERA_BAND_ROWS] = encode_dbzh(data[start : start + OPERA_BAND_ROWS])
             except KeyError as exc:
                 raise ValueError(f"champ absent du fichier : {exc}") from exc
-    return RadarFrame(end=end, classes=classes, area=EUROPE)
+    return RadarFrame(end=end, codes=codes, area=EUROPE)
 
 
 # ------------------------------------------------------------------------------------------------ GeoMet (Amérique du Nord)
@@ -261,20 +263,33 @@ def _rgb_key(rgb: np.ndarray) -> np.ndarray:
 
 
 _KEYS = np.array([(r << 16) | (g << 8) | b for (r, g, b), _ in GEOMET_COLORS], dtype=np.uint32)
-_CLASSES = np.searchsorted(np.asarray(THRESHOLDS_MM_H), [minimum for _, minimum in GEOMET_COLORS], side="right").astype(np.uint8)
+
+
+def _geomet_codes() -> np.ndarray:
+    """Le code de chaque couleur : le milieu (géométrique) de sa tranche, arrêté au premier seuil de notre légende qu'elle
+    contient (la tranche 50 à 64 finit au nôtre ; 0,1 à 1 contient notre seuil 0,5 et reste dans la classe de son minimum)."""
+    minimums = sorted({minimum for _, minimum in GEOMET_COLORS})
+    out = []
+    for _, low in GEOMET_COLORS:
+        above = [value for value in (*minimums, *THRESHOLDS_MM_H) if value > low]
+        out.append(math.sqrt(low * min(above)) if above else low)
+    return codes_from_mm_h(np.asarray(out, dtype=np.float32))
+
+
+_CODES = _geomet_codes()
 _ORDER = np.argsort(_KEYS)
 _SORTED_KEYS = _KEYS[_ORDER]
-_SORTED_CLASSES = _CLASSES[_ORDER]
+_SORTED_CODES = _CODES[_ORDER]
 
 
-def classify_geomet(rgba: np.ndarray) -> tuple[np.ndarray, int, int]:
-    """Classes d'une image RGBA du style discret ; rend aussi le nombre de pixels colorés et celui de couleur inconnue."""
+def encode_geomet(rgba: np.ndarray) -> tuple[np.ndarray, int, int]:
+    """Codes d'une image RGBA du style discret ; rend aussi le nombre de pixels colorés et celui de couleur inconnue."""
     opaque = rgba[..., 3] > 0
     keys = _rgb_key(rgba[..., :3])
     at = np.clip(np.searchsorted(_SORTED_KEYS, keys), 0, len(_SORTED_KEYS) - 1)
     known = _SORTED_KEYS[at] == keys
-    classes = np.where(opaque & known, _SORTED_CLASSES[at], 0).astype(np.uint8)
-    return classes, int(opaque.sum()), int((opaque & ~known).sum())
+    codes = np.where(opaque & known, _SORTED_CODES[at], 0).astype(np.uint8)
+    return codes, int(opaque.sum()), int((opaque & ~known).sum())
 
 
 def decode_geomet(content: bytes, end: datetime) -> RadarFrame:
@@ -288,16 +303,16 @@ def decode_geomet(content: bytes, end: datetime) -> RadarFrame:
         raise ValueError(f"PNG illisible : {exc}") from exc
     if rgba.ndim != 3 or rgba.shape[0] != NA_ROWS or rgba.shape[1] != NA_COLS or rgba.shape[2] != 4 or rgba.dtype != np.uint8:
         raise ValueError(f"image inattendue : {rgba.shape} {rgba.dtype}")
-    classes = np.empty((NA_ROWS, NA_COLS), dtype=np.uint8)
+    codes = np.empty((NA_ROWS, NA_COLS), dtype=np.uint8)
     coloured = unknown = 0
     for start in range(0, NA_ROWS, 512):  # par bandes : les clés de couleur d'un bloc prendraient 74 Mo de plus
-        band, opaque, odd = classify_geomet(rgba[start : start + 512])
-        classes[start : start + 512] = band
+        band, opaque, odd = encode_geomet(rgba[start : start + 512])
+        codes[start : start + 512] = band
         coloured += opaque
         unknown += odd
     if coloured and unknown > GEOMET_MAX_UNKNOWN * coloured:
         raise ValueError(f"palette inattendue : {unknown} pixels de couleur inconnue sur {coloured}")
-    return RadarFrame(end=end, classes=classes, area=NORTH_AMERICA)
+    return RadarFrame(end=end, codes=codes, area=NORTH_AMERICA)
 
 
 WORLD_AREAS: dict[str, RadarArea] = {a.slug: a for a in (EUROPE, NORTH_AMERICA)}

@@ -22,7 +22,7 @@ C'est la source météo interne de [Vigie](https://github.com/Axellum/vigie-api)
 | `GET /v1/compact?lat=48.85&lon=2.35` | Payload condensé (< 4 Ko) pour ESP32 / LVGL / écrans domotiques |
 | `GET /v1/rain-nowcast?lat=48.85&lon=2.35` | Pluie dans l'heure PIAF (tranches de 5 min datées de leur fin ; repli AROME HD 15 min) : lue par Vigie |
 | `GET /v1/rain-nowcast/frames` | Échéances (+5 à +60 min, pas de 5 min) du run PIAF déjà en mémoire : heure du run, boîte France, légende et chemin des tuiles (503 sans run chargé) |
-| `GET /v1/rain-nowcast/tiles/{epoch}/{z}/{x}/{y}.png` | Tuile PNG 256 px (Web Mercator, zooms 3 à 10) d'une échéance PIAF en mémoire, même palette que le radar, transparente sans pluie ; `?run=` (le run lu dans `tile_path`) : immuable seulement si c'est le run qui l'a dessinée, sinon gardée 60 s, run dessiné dans `X-Piaf-Run` ; 404 hors run ou hors zooms, 503 sans run chargé |
+| `GET /v1/rain-nowcast/tiles/{epoch}/{z}/{x}/{y}.png` | Tuile PNG 256 px (Web Mercator, zooms 3 à 10) d'une échéance PIAF en mémoire, même palette que le radar (et même `?style=smooth`), transparente sans pluie ; `?run=` (le run lu dans `tile_path`) : immuable seulement si c'est le run qui l'a dessinée, sinon gardée 60 s, run dessiné dans `X-Piaf-Run` ; 404 hors run ou hors zooms, 503 sans run chargé |
 | `GET /v1/forecast?...` | Proxy 100 % compatible avec la signature Open-Meteo ; avec `models=meteofrance_seamless` : AROME HD, AROME 2,5 km puis ARPEGE Europe, variable par variable (lu par Vigie pour la météo de la France) ; en-têtes `X-Cache-Status` (`fresh`, ou `stale` seulement si `METEO_PROXY_FORECAST_TTL_SECONDS` > 0), `X-Cache-Age` et `Cache-Control` (temps restant du cache ; `public, max-age=0` sans cache) |
 | `GET /v1/shortterm?lat=48.85&lon=2.35` | Grêle, rafales, visibilité, type et cumul (mm) de précipitation des prochaines heures (jusqu'à 6 h, pas de 15 min) du modèle AROME-PI de Météo-France : une carte de la France par run en mémoire, 404 hors de la métropole et de la Corse, 503 sans run récent : lue par Vigie |
 | `GET /v1/shortterm/grid?run=<secondes Unix>&step=1..24` | La pluie des 15 min d'une échéance AROME-PI sur toute la grille de la métropole et de la Corse (blocs de 0,04°, moyenne du bloc, mm), flottants de 16 bits du sud au nord compressés (zlib + base64), la grille déjà gardée pour `/v1/shortterm` ; sans `run`, le plus récent ; en-tête `X-Aromepi-Runs` (runs gardés), aussi sur le 404 d'un run pas encore lu ; réponse immuable : lue par la carte de la pluie au quart d'heure de Vigie, qui ne redemande plus le run au portail |
@@ -32,7 +32,7 @@ C'est la source météo interne de [Vigie](https://github.com/Axellum/vigie-api)
 | `GET /v1/probabilities?lat=48.85&lon=2.35` | Probabilités des prévisions d'ensemble de Météo-France : PE-AROME (tranches de 3 h jusqu'à +51 h : pluie ≥ 1 et 5 mm, neige, rafales, grêle, orage) et PE-ARPEGE (24 h jusqu'à +96 h : pluie ≥ 1, 5, 10 et 20 mm), les cartes du dernier run en mémoire ; un run plus vieux que son âge de fraîcheur est encore servi, marqué `stale`, jusqu'à `METEO_PEAROME_SERVE_MAX_AGE_MINUTES` (36 h) et `METEO_PEARP_SERVE_MAX_AGE_MINUTES` (48 h) ; 404 hors de la métropole et de la Corse, 503 sans run assez récent des deux |
 | `GET /v1/radar/frames` | Images de la mosaïque radar Météo-France (lame d'eau, métropole, une toutes les 5 min, 3 h gardées) : dates, zone couverte, modèle de chemin des tuiles (= `/v1/radar/france/frames`) |
 | `GET /v1/radar/{area}/frames` | La même chose pour une zone : `france`, `antilles`, `reunion` ou `new-caledonia` (Météo-France), `europe` (composite OPERA d'EUMETNET, 5 min, 1 h gardée) ou `north-america` (mosaïque d'ECCC, 6 min, 1 h gardée) ; 404 sinon, 503 sans image |
-| `GET /v1/radar/tiles/{epoch}/{z}/{x}/{y}.png` | Tuile PNG 256 px (Web Mercator, zooms 3 à 10) d'une image radar de la métropole, classes d'intensité en couleurs, transparente sans pluie ; l'adresse porte la date de l'image : réponse immuable |
+| `GET /v1/radar/tiles/{epoch}/{z}/{x}/{y}.png` | Tuile PNG 256 px (Web Mercator, zooms 3 à 10) d'une image radar de la métropole, classes d'intensité en couleurs, transparente sans pluie ; `?style=smooth` : couleurs interpolées entre les classes (voir « Rendu continu ») ; l'adresse porte la date de l'image : réponse immuable |
 | `GET /v1/radar/{area}/tiles/{epoch}/{z}/{x}/{y}.png` | La même chose pour une autre zone (outre-mer, `europe`, `north-america`, ou `france`) |
 | `GET /v1/radar/antilles/nowcast?lat=&lon=` | Pluie des 30 prochaines minutes en un point de la Martinique ou de l'archipel de la Guadeloupe : la dernière image radar prolongée par le mouvement des averses, 6 pas de 5 min en mm/h (0 sous 0,5 mm/h, null hors couverture des radars), mouvement mesuré (`measured`, `kept`, `none`) ; 404 hors des îles servies, 503 sans image de moins de 15 min. Rien au-delà de 30 min |
 | `GET /v1/health` | État de la base SQLite et des circuits breakers |
@@ -65,7 +65,7 @@ le défaut), `/v1/forecast` répond `X-Cache-Status: fresh`, `X-Cache-Age: 0` et
 
 `DPRadar/v1` (mosaïques `METROPOLE`, `ANTILLES`, `REUNION` et `NOUVELLE-CALEDONIE`, observation `LAME_D_EAU`, maille 500 m, HDF5) ne rend que la dernière image de chaque zone : une tâche de fond la lit
 dès qu'une nouvelle est publiée (date lue dans un petit document JSON avant le fichier de 2 Mo), la range sur disque (`radar/` à côté
-de la base, ~230 Ko par image, `METEO_RADAR_KEEP_MINUTES`, 180 par défaut) et les tuiles sont pré-rendues jusqu'au zoom 7 puis calculées à la demande (voir « Tuiles sur disque »)
+de la base, ~150 à 600 Ko par image selon la pluie, `METEO_RADAR_KEEP_MINUTES`, 180 par défaut) et les tuiles sont pré-rendues jusqu'au zoom 7 puis calculées à la demande (voir « Tuiles sur disque »)
 (`app/radar_grid.py` : projection stéréographique polaire de la métropole et Mercator des trois zones d'outre-mer, écrites en numpy, pas de pyproj ; une zone a son dossier `radar/<zone>/`, la métropole garde `radar/`). Deux requêtes toutes les 5 minutes par zone, soit 8 pour les quatre. `METEO_RADAR_ENABLED=0` coupe les tâches, `METEO_RADAR_AREAS` (défaut `france,antilles,reunion,new-caledonia`) choisit les zones lues.
 Source : Météo-France, Licence Ouverte 2.0 (jeu « Package Radar » de data.gouv.fr) ; crédit dans `/v1/radar/frames`.
 
@@ -82,7 +82,7 @@ stations). Aucune requête de plus à Météo-France. `METEO_RADAR_NOWCAST_AREAS
 
 ### Radar hors de France (OPERA, GeoMet)
 
-Deux zones de plus, dans la même chaîne (images gardées en classes d'intensité, mêmes palette et légende, tuiles pré-rendues
+Deux zones de plus, dans la même chaîne (images gardées en codes d'intensité, mêmes palette et légende, tuiles pré-rendues
 jusqu'au zoom 7), sans clé, dans `app/radar_world.py` et `app/collectors/radar_world.py` :
 
 - **`europe`** : le composite européen **OPERA** d'EUMETNET (CC BY 4.0), lu par l'API Open Radar Data de MeteoGate en anonyme
@@ -182,14 +182,29 @@ crochet httpx sur toute requête vers `meteofrance.fr` (les rythmes propres à c
 
 Le fichier survit à un redémarrage du conteneur (le quota déjà consommé reste compté). Le limiteur ne voit pas un autre programme qui utiliserait la même clé : c'est la raison de la marge.
 
+### Rendu continu (`?style=smooth`)
+
+Une image radar est gardée sur une échelle fine d'un octet par pixel (`app/radar_scale.py` : 240 paliers logarithmiques d'environ 3 %, dont
+les seuils de la légende), et plus seulement en neuf classes. Les tuiles existent alors en deux rendus :
+
+- **`classes`** (le défaut) : une couleur par classe, au bit près les tuiles d'avant. `vigie-api` relit ces couleurs pour « il pleut maintenant » ;
+- **`smooth`**, pour les cartes : la couleur est interpolée entre les seuils, et vaut celle de la légende à chaque seuil. Rien n'est
+  dessiné sous 0,1 mm/h et les pixels colorés sont exactement ceux de `classes`. Aux zooms interpolés, l'opacité descend sur le bord de la pluie faible, à
+  l'intérieur de la zone mouillée. Aux zooms larges (image réduite : moins de 7 pour la métropole, 6 pour OPERA, 5 pour l'Amérique du Nord) chaque
+  pixel garde l'intensité maximale de son bloc : interpoler y étalerait la pluie ou affaiblirait les averses.
+
+Mesuré le 22/12/2026 (PC de développement, quatre images réelles du radar allemand DWD posées sur nos grilles) : même mémoire par image (12 Mo pour la
+métropole), 0,6 à 2,3 ms par tuile radar contre 0,6 à 1,6 ms ; une tuile pluvieuse pèse 1,2 à 3 fois plus (1 à 10 Ko contre 0,3 à 3,5 Ko), une image
+gardée sur disque 1,3 à 2,2 fois plus.
+
 ### Tuiles sur disque, pré-rendues (radar et PIAF)
 
 Les tuiles PNG sont gardées **sur disque** (`app/tile_store.py`, `tiles/` à côté de la base, `METEO_TILES_DIR`), partagées par les deux processus et
 toujours là après un redémarrage : `tiles/style-<palette>/piaf/<run>/<échéance>/<z>/<x>/<y>.png` et `tiles/style-<palette>/radar/<zone>/<image>-<date du fichier>/<z>/<x>/<y>.png`
-(une tuile sans pluie est un fichier vide). Tout ce qui décide de l'image est dans le chemin : un nouveau run ou une nouvelle image radar ne resert jamais une ancienne tuile.
+(une tuile sans pluie est un fichier vide ; les tuiles du rendu continu sont dans un sous-dossier `smooth/`). Tout ce qui décide de l'image est dans le chemin : un nouveau run ou une nouvelle image radar ne resert jamais une ancienne tuile.
 
-Juste après chaque nouveau run PIAF et chaque nouvelle image radar (les quatre zones), un fil de priorité basse dessine les zooms 3 à 7
-(`METEO_TILES_PRERENDER_MAX_ZOOM`) de toute la zone couverte, pour toutes les échéances ; les zooms 8 à 10 sont dessinés à la première demande puis
+Juste après chaque nouveau run PIAF et chaque nouvelle image radar (les quatre zones), un fil de priorité basse dessine, dans le rendu continu, les zooms 3 à 7
+(`METEO_TILES_PRERENDER_MAX_ZOOM`) de toute la zone couverte, pour toutes les échéances ; les zooms 8 à 10 et les tuiles en classes sont dessinés à la première demande puis
 gardés au même endroit. Un verrou de fichier fait travailler un seul des deux processus. Le dossier du run PIAF précédent est supprimé quand le
 suivant est complet ; celui d'une image radar quand l'image est purgée (3 h). Au démarrage, la dernière image de chaque zone est complétée si besoin.
 Une tuile PIAF demandée avec `?run=` est lue sur disque sans attendre le run en mémoire. Les adresses et les en-têtes de cache HTTP ne changent pas.

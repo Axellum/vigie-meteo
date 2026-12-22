@@ -34,14 +34,15 @@ from pathlib import Path
 
 from app.metrics import record_cache_request, record_prerender
 from app.piaf_store import _try_lock, _unlock
-from app.radar_grid import MIN_ZOOM, PALETTE, THRESHOLDS_MM_H, TRANSPARENT_TILE
+from app.radar_grid import MIN_ZOOM, TRANSPARENT_TILE
+from app.radar_scale import PALETTE, SMOOTH_PALETTE, THRESHOLDS_MM_H, TileStyle
 
 log = logging.getLogger(__name__)
 
 # Version du rendu : à incrémenter quand la réduction ou l'interpolation des tuiles change (les tuiles déjà dessinées sont jetées).
-STYLE_VERSION = 3
-# Identifiant du style (version de rendu, palette et seuils d'intensité) : change si l'un d'eux change, le dossier des tuiles aussi.
-STYLE_ID = zlib.crc32(repr((STYLE_VERSION, PALETTE, THRESHOLDS_MM_H)).encode()) & 0xFFFFFFFF
+STYLE_VERSION = 4
+# Identifiant du style (version de rendu, palettes et seuils d'intensité) : change si l'un d'eux change, le dossier des tuiles aussi.
+STYLE_ID = zlib.crc32(repr((STYLE_VERSION, PALETTE, THRESHOLDS_MM_H, SMOOTH_PALETTE)).encode()) & 0xFFFFFFFF
 DONE = ".done"
 
 Bounds = tuple[float, float, float, float]
@@ -106,14 +107,19 @@ class TileStore:
         return self.root / "radar" / area / f"{epoch}-{stamp}"
 
     @staticmethod
+    def style_dir(base: Path, style: TileStyle) -> Path:
+        """Le dossier d'un rendu dans celui d'une image : les tuiles en classes à la racine, les autres à part (même ménage)."""
+        return base if style == "classes" else base / style
+
+    @staticmethod
     def tile_path(base: Path, z: int, x: int, y: int) -> Path:
         return base / str(z) / str(x) / f"{y}.png"
 
-    def piaf_tile(self, run: int, epoch: int, z: int, x: int, y: int) -> Path | None:
-        return self.tile_path(self.piaf_run_dir(run) / str(epoch), z, x, y) if self.enabled else None
+    def piaf_tile(self, run: int, epoch: int, z: int, x: int, y: int, style: TileStyle = "classes") -> Path | None:
+        return self.tile_path(self.style_dir(self.piaf_run_dir(run) / str(epoch), style), z, x, y) if self.enabled else None
 
-    def radar_tile(self, area: str, epoch: int, stamp: int, z: int, x: int, y: int) -> Path | None:
-        return self.tile_path(self.radar_frame_dir(area, epoch, stamp), z, x, y) if self.enabled else None
+    def radar_tile(self, area: str, epoch: int, stamp: int, z: int, x: int, y: int, style: TileStyle = "classes") -> Path | None:
+        return self.tile_path(self.style_dir(self.radar_frame_dir(area, epoch, stamp), style), z, x, y) if self.enabled else None
 
     # ------------------------------------------------------------------------------------------- lecture, écriture
 
@@ -306,7 +312,9 @@ class Prerenderer:
         with self._lock:
             return dict(self.last)
 
-    def piaf_run(self, run: int, steps: list[tuple[int, Callable[[int, int, int], bytes]]], bounds: Bounds) -> None:
+    def piaf_run(
+        self, run: int, steps: list[tuple[int, Callable[[int, int, int], bytes]]], bounds: Bounds, style: TileStyle = "classes"
+    ) -> None:
         """Après un nouveau run PIAF : ses échéances (époque, fonction de dessin), puis les runs plus anciens supprimés."""
         with self._lock:
             if self._piaf_seen is not None and run <= self._piaf_seen:
@@ -317,7 +325,7 @@ class Prerenderer:
         base = self.store.piaf_run_dir(run)
 
         def job() -> None:
-            layers = [(base / str(epoch), draw) for epoch, draw in steps]
+            layers = [(self.store.style_dir(base / str(epoch), style), draw) for epoch, draw in steps]
             self._report("piaf", str(run), self.store.prerender(base, layers, bounds, self._stop))
             if (base / DONE).exists():
                 self.store.drop_piaf_runs_before(run)
@@ -332,6 +340,7 @@ class Prerenderer:
         draw: Callable[[int, int, int], bytes],
         bounds: Bounds,
         keep: Callable[[int, int], bool],
+        style: TileStyle = "classes",
     ) -> None:
         """Après une nouvelle image radar : ses tuiles, puis celles des images purgées (ou réécrites) supprimées."""
         if not self.store.enabled:
@@ -339,7 +348,8 @@ class Prerenderer:
         base = self.store.radar_frame_dir(area, epoch, stamp)
 
         def job() -> None:
-            self._report(f"radar-{area}", str(epoch), self.store.prerender(base, [(base, draw)], bounds, self._stop))
+            layers = [(self.store.style_dir(base, style), draw)]
+            self._report(f"radar-{area}", str(epoch), self.store.prerender(base, layers, bounds, self._stop))
             self.store.drop_radar_frames(area, keep)
 
         self._submit(f"radar {area} {epoch}", job)
