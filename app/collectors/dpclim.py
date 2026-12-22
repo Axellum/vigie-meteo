@@ -159,7 +159,7 @@ class StationDailyCollector:
             },
         )
         if order.status_code in (400, 404):  # 400 documenté ; 404 relevé le 18/11/2026 pour un numéro qui n'existe pas
-            raise NoDataError(f"station {station} inconnue ou période refusée")
+            raise NoDataError("station inconnue ou période refusée")
         if order.status_code != 202:
             raise UpstreamError(f"commande refusée ({order.status_code})")
         try:
@@ -174,7 +174,7 @@ class StationDailyCollector:
                 await asyncio.sleep(POLL_EVERY_S)
                 continue
             if file.status_code in (404, 410, 500):
-                raise NoDataError(f"pas de fichier pour la station {station} ({file.status_code})")
+                raise NoDataError(f"pas de fichier pour la station ({file.status_code})")
             raise UpstreamError(f"fichier refusé ({file.status_code})")
         raise UpstreamError("commande pas prête après les interrogations prévues")
 
