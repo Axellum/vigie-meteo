@@ -339,6 +339,26 @@ def prepare_motion(prerenderer: Prerenderer, motions: MotionStore, radar: Any, a
     prerenderer.submit(f"mouvement {radar.area.slug}", job)
 
 
+def prepare_on_new_frames(
+    cfg: Settings, prerenderer: Prerenderer, motions: MotionStore, radars: dict[str, RadarCollector], merged: MergedEurope | None
+) -> None:
+    """Branche sur chaque collecteur radar ce qui se dessine à l'arrivée d'une de ses images."""
+    ahead = computed_ahead(cfg, merged)
+    for slug, radar in radars.items():
+        view: Any = radar
+        if slug == "europe" and merged is not None:
+            view = merged
+            radar.on_new_frame = lambda frame, _stamp, view=merged: prerender_merged(prerenderer, view, frame.epoch)
+        elif slug == METROPOLE.slug:
+            radar.on_new_frame = partial(prerender_france_frame, prerenderer, radar, merged)
+        else:
+            radar.on_new_frame = partial(prerender_radar, prerenderer, radar)
+        if cfg.radar_computed:
+            # Une image de la métropole complète aussi celle d'Europe : leur mouvement est préparé avec la leur.
+            targets = [view] + ([merged] if slug == METROPOLE.slug and merged is not None else [])
+            radar.on_new_frame = partial(after_new_frame, radar.on_new_frame, prerenderer, motions, targets, ahead)
+
+
 def after_new_frame(
     prerender: Callable[[RadarFrame, int], None] | None,
     prerenderer: Prerenderer,
@@ -456,18 +476,7 @@ def create_app(
 
         if own_client and tiles.enabled:
             now_collector.on_new_run = partial(prerender_piaf, prerenderer)
-            ahead = computed_ahead(cfg, merged)
-            for slug, radar in radars.items():
-                if radar is europe and merged is not None:
-                    radar.on_new_frame = lambda frame, _stamp, view=merged: prerender_merged(prerenderer, view, frame.epoch)
-                elif radar is france:
-                    radar.on_new_frame = partial(prerender_france_frame, prerenderer, radar, merged)
-                else:
-                    radar.on_new_frame = partial(prerender_radar, prerenderer, radar)
-                if cfg.radar_computed:
-                    # Une image de la métropole complète aussi celle d'Europe : leur mouvement est préparé avec la leur.
-                    targets = [views[slug]] + ([merged] if radar is france and merged is not None else [])
-                    radar.on_new_frame = partial(after_new_frame, radar.on_new_frame, prerenderer, motions, targets, ahead)
+            prepare_on_new_frames(cfg, prerenderer, motions, radars, merged)
             await run_in_threadpool(tiles.drop_other_styles)
             # Après un redémarrage : la dernière image de chaque zone, si ses tuiles ne sont pas déjà toutes sur disque.
             for radar in radars.values():

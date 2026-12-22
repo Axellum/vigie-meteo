@@ -279,7 +279,7 @@ class Prerenderer:
         self._lock = threading.Lock()
         self._piaf_seen: int | None = None
         self.pending: set[Future[None]] = set()
-        # Le dernier pré-rendu de chaque sorte (`piaf`, `radar-<zone>`) fait par ce processus.
+        # Le dernier pré-rendu de chaque sorte (`piaf`, `radar-<zone>`, `computed-<zone>`) fait par ce processus.
         self.last: dict[str, PrerenderStats] = {}
 
     def submit(self, name: str, job: Callable[[], None]) -> None:

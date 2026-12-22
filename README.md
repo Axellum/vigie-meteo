@@ -239,12 +239,12 @@ Juste après chaque nouveau run PIAF et chaque nouvelle image radar (les quatre 
 gardés au même endroit. Un verrou de fichier fait travailler un seul des deux processus. Le dossier du run PIAF précédent est supprimé quand le
 suivant est complet ; celui d'une image radar quand l'image est purgée (3 h). Au démarrage, la dernière image de chaque zone est complétée si besoin.
 Une tuile PIAF demandée avec `?run=` est lue sur disque sans attendre le run en mémoire. Les adresses et les en-têtes de cache HTTP ne changent pas.
-Le dernier pré-rendu de chaque sorte (`piaf`, `radar-<zone>` : tuiles, sans pluie, secondes, Ko) est dans `tile_prerender` de `/v1/health`, pour le
+Le dernier pré-rendu de chaque sorte (`piaf`, `radar-<zone>`, `computed-<zone>` : tuiles, sans pluie, secondes, Ko) est dans `tile_prerender` de `/v1/health`, pour le
 processus qui répond (informatif, sans effet sur `status`).
 
 Banc du 29/11/2026 sur la machine de production (arm64), vraies données du matin : un run PIAF de 12 échéances = 744 tuiles en 2,8 s et ~2,3 Mo
 (le run de 18 échéances en service : ~4,2 s et ~3,4 Mo, extrapolé) ; une image radar de la métropole = 146 tuiles en 1,1 s et ~0,23 Mo ; Antilles 30 tuiles
-en 0,24 s. Soit quelques secondes de calcul toutes les 5 minutes et une vingtaine de Mo sur disque pour les 3 h de radar. Jusqu'au zoom 8, le run PIAF
+en 0,24 s. Soit quelques secondes de calcul toutes les 5 minutes et une vingtaine de Mo sur disque pour les 3 h de radar, sans les tuiles calculées de la métropole (~50 Mo de plus, voir « Images calculées »). Jusqu'au zoom 8, le run PIAF
 de 12 échéances prenait 5,2 s et l'image de la métropole 3,4 s : le pré-rendu s'arrête à 7.
 
 ### Retard de la boucle d'événements de chaque processus (métriques Prometheus)

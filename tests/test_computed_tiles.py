@@ -355,6 +355,22 @@ def test_the_metropole_is_drawn_ahead_where_it_is_looked_at_unless_switched_off(
             assert main.computed_ahead(Settings(_env_file=None, **off), merged) is None
 
 
+@pytest.mark.parametrize("last", ["europe", "france"])
+def test_an_image_that_comes_has_its_computed_tiles_drawn_ahead(tmp_path: Path, last: str) -> None:
+    """Le branchement du démarrage, coupé dans les autres essais faute de client à lui : l'image d'Europe ou celle de la métropole
+    qui arrive en dernier suffit, et les réglages le coupent."""
+    with api_client(tmp_path) as client:
+        radars = europe_with_two_images(client)
+        state = client.app.state
+        frame = radars[last].store.load(EPOCH + STEP)
+        for env, drawn in (({"METEO_RADAR_COMPUTED": False}, False), ({}, False), ({"METEO_RADAR_COMPUTED_AHEAD_MAX_ZOOM": 4}, True)):
+            cfg = Settings(_env_file=None, **(env or {"METEO_RADAR_COMPUTED_AHEAD_MAX_ZOOM": 0}))
+            main.prepare_on_new_frames(cfg, state.prerenderer, state.radar_motions, radars, state.radar_views["europe"])
+            radars[last].on_new_frame(frame, radars[last].store.stamp(EPOCH + STEP))
+            state.prerenderer.wait()
+            assert bool(prepared(client)) is drawn
+
+
 def test_images_purged_before_their_tiles_are_drawn_ahead_do_not_stop_the_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with api_client(tmp_path) as client:
         merged, ahead = ahead_of(client, 4)

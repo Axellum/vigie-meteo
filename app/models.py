@@ -361,7 +361,7 @@ class CompactWeatherResponse(BaseModel):
 
 
 class TilePrerender(BaseModel):
-    """Le dernier pré-rendu de tuiles d'une sorte (`piaf`, `radar-<zone>`) fait par le processus qui répond."""
+    """Le dernier pré-rendu de tuiles d'une sorte (`piaf`, `radar-<zone>`, `computed-<zone>`) fait par le processus qui répond."""
 
     source: str  # le run PIAF ou l'image radar (époque UTC)
     finished_at: datetime
