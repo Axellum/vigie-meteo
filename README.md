@@ -156,6 +156,19 @@ matin de pluie (PC de développement) : 696 tuiles, 13 à 14 s de processeur et 
 gardée ; jusqu'au zoom 7, 212 tuiles, 4,5 s et ~1,4 Mo. Le pic de mémoire reste celui de la recherche du mouvement. Durée sur la machine de production :
 dans `tile_prerender` de `/v1/health` (`computed-europe`).
 
+### Pluie apprise aux pluviomètres (en ombre, rien n'est servi)
+
+Le radar mesure la pluie en l'air : une partie n'atteint pas le sol. `app/rain_model.py` calcule, à l'emplacement des 1 724 pluviomètres
+publics de Météo-France, la probabilité qu'il pleuve au sol maintenant et dans chacune des trois demi-heures qui suivent. **Ce sont des
+calculs, pas des mesures, et aucune route ne les rend** : ils sont rangés dans `rain-shadow/<jour>/<fin du cumul>.npz`, à côté de la base,
+avec ce que dit la règle « il pleut » de Vigie sur la même image, pour être comparés plus tard aux pluviomètres. Données, notes et limites
+du modèle : [`app/data/rain-model.md`](app/data/rain-model.md).
+
+Coupé par défaut ; `METEO_RAIN_MODEL_SHADOW=1` l'allume. Le calcul suit les tuiles de chaque image de la métropole, dans le même fil de
+priorité basse et dans un seul des deux processus. **Aucune requête de plus** vers le portail : il relit les images déjà gardées. Une image
+absente (t, t-5, t-10 ou t-15 min) : rien n'est écrit. Mesuré le 22/12/2026 sur une scène inventée (PC de développement) : 1,3 à 1,5 s de
+processeur et 81 Mo au pic par image, ~8 Mo gardés, ~10 Ko sur disque (~3 Mo par jour, `METEO_RAIN_MODEL_KEEP_DAYS`, 30 jours par défaut).
+
 ### Tuiles de la pluie prochaine (PIAF)
 
 Les routes `/v1/rain-nowcast/frames` et `/v1/rain-nowcast/tiles/{epoch}/{z}/{x}/{y}.png` réutilisent directement les grilles PIAF (`PiafRun`, pas de 5 min, `METEO_PIAF_STEPS` échéances) déjà gardées en mémoire pour `/v1/rain-nowcast` : aucune requête supplémentaire vers le portail Météo-France. Les deux processus de la passerelle (`uvicorn --workers 2`) ont chacun leur carte en mémoire mais **ne téléchargent un run qu'une fois** : un verrou de fichier fait télécharger l'un des deux, qui range le run dans `piaf/` à côté de la base (`app/piaf_store.py`, un `.npz` compressé par run, les 2 derniers gardés, `METEO_PIAF_DIR` et `METEO_PIAF_KEEP_RUNS`), et l'autre le relit. Si ce dossier est inutilisable, chaque processus télécharge de son côté, comme avant. Les tuiles PNG 256 px (Web Mercator, zooms 3 à 10) sont pré-rendues après chaque run jusqu'au zoom 7 et rendues à la demande au-delà, gardées sur disque (`app/piaf_grid.py`, voir « Tuiles sur disque ») avec la même échelle d'intensité et la même palette que la mosaïque radar ; les deux routes répondent `503` tant qu'aucun run PIAF n'a été chargé en mémoire (sauf une tuile demandée avec `?run=` déjà sur disque).
@@ -276,6 +289,8 @@ jusqu'au prochain démarrage du conteneur : pour une alerte, s'appuyer sur l'his
 | `METEO_TILES_PRERENDER_MAX_ZOOM` | `7` | Dernier zoom pré-rendu après chaque run PIAF et chaque image radar (à partir de 3) ; `0` à `2` coupent le pré-rendu |
 | `METEO_LOG_LEVEL` | `INFO` | Niveau du journal de la passerelle (`WARNING` : les pannes seulement) |
 | `METEO_RADAR_COMPUTED_AHEAD_MAX_ZOOM` | `8` | Dernier zoom des tuiles calculées de la métropole dessinées d'avance ; `0` : à la première demande, comme ailleurs |
+| `METEO_RAIN_MODEL_SHADOW` | `0` | `1` : pluie apprise calculée en ombre à chaque image radar de la métropole, rangée sans être servie |
+| `METEO_RAIN_MODEL_KEEP_DAYS` | `30` | Jours gardés de ce calcul (1 à 90) |
 | `METEOFRANCE_QUOTA_PER_MINUTE` | `45` | Requêtes par minute vers le portail Météo-France, tous produits et processus ; `0` coupe le limiteur |
 | `METEOFRANCE_QUOTA_RESERVE` | `15` | Places gardées à PIAF, au radar, à DPClim et aux forêts (les produits « en gros » n'ont que `limite - réserve`) |
 | `METEOFRANCE_QUOTA_MIN_GAP_MS` | `250` | Écart minimal entre deux requêtes vers le portail |

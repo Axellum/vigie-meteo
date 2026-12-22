@@ -87,6 +87,9 @@ class Settings(BaseSettings):
     # Celles de la métropole sont dessinées d'avance à l'arrivée d'une image, des zooms 3 à celui-ci (8 : un pixel y vaut ~400 m, moins
     # qu'une maille du radar). 0 = aucune, elles sont dessinées à la première demande.
     radar_computed_ahead_max_zoom: int = Field(default=8, ge=0, le=10, alias="METEO_RADAR_COMPUTED_AHEAD_MAX_ZOOM")
+    # Pluie apprise aux pluviomètres, calculée à chaque image de la métropole et rangée sans être servie (`app/rain_model.py`). 0 = coupé.
+    rain_model_shadow: bool = Field(default=False, alias="METEO_RAIN_MODEL_SHADOW")
+    rain_model_keep_days: int = Field(default=30, ge=1, le=90, alias="METEO_RAIN_MODEL_KEEP_DAYS")
     opera_api_url: str = Field(default="https://api.meteogate.eu/eu-eumetnet-weather-radar", alias="METEO_OPERA_API_URL")
     geomet_wms_url: str = Field(default="https://geo.weather.gc.ca/geomet", alias="METEO_GEOMET_WMS_URL")
 
