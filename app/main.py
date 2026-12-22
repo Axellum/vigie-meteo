@@ -346,7 +346,7 @@ def create_app(
             area = AREAS[slug]
             directory = radar_dir if area is METROPOLE else radar_dir / area.slug
             if slug in nowcast_areas:
-                nowcasts[slug] = NowcastStore(directory / "nowcast", area, blur=settings.radar_nowcast_blur)
+                nowcasts[slug] = NowcastStore(directory / "nowcast", area, blur=cfg.radar_nowcast_blur)
             radars[slug] = RadarCollector(
                 client, RadarStore(directory, keep_seconds=cfg.radar_keep_minutes * 60, area=area), cfg, area, nowcasts.get(slug)
             )
