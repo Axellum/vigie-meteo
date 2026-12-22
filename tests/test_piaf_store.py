@@ -88,6 +88,8 @@ async def test_no_newer_run_is_looked_for_by_one_worker_only(tmp_path: Path) -> 
     age_everything([first, second], tmp_path / "piaf", 1000)  # au-delà de 15 min : on attend le chargement
     later = NOW.replace(minute=7)  # candidats 20 h 55 puis 20 h 50 : seul le premier est demandé (404)
     await asyncio.gather(first.ensure_run(now=later), second.ensure_run(now=later))
+    # L'autre peut avoir lu ce constat juste avant que le fichier soit daté : sa carte se remet à l'heure à l'appel suivant.
+    await asyncio.gather(first.ensure_run(now=later), second.ensure_run(now=later))
     assert len(wcs.requests) == 1
     assert time.time() - first._run.loaded_at < 5 and time.time() - second._run.loaded_at < 5
 
