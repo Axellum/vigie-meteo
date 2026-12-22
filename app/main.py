@@ -59,6 +59,7 @@ from app.collectors.meteofrance import (
 from app.collectors.open_meteo import OpenMeteoCollector
 from app.collectors.radar import FRESH_WITHIN_S, RadarCollector, RadarStore
 from app.collectors.radar_world import WORLD_COLLECTORS
+from app.computed_tiles import MAX_WAIT_S, PairQueue
 from app.config import Settings, get_settings, redact_secret
 from app.metrics import (
     CONTENT_TYPE_LATEST,
@@ -99,7 +100,7 @@ from app.models import (
 )
 from app.piaf_grid import grid_bounds, piaf_tile_png
 from app.quota import SharedQuota
-from app.radar_grid import AREAS, MAX_ZOOM, METROPOLE, MIN_ZOOM, RadarFrame, legend, sample_smooth, tile_png
+from app.radar_grid import AREAS, MAX_ZOOM, METROPOLE, MIN_ZOOM, RadarFrame, legend, sample_both, tile_png
 from app.radar_merge import MAX_EPOCH_GAP_S, MergedEurope, MergedFrame
 from app.radar_motion import MAX_GAP_S, STEP_S, MotionField, MotionStore, computed_epochs, computed_tile_png
 from app.radar_nowcast import ATTRIBUTION as NOWCAST_ATTRIBUTION
@@ -249,10 +250,7 @@ def served_epochs(radar: Any) -> list[int]:
 
 def served_stamp(radar: Any, epoch: int) -> int | None:
     """Le tampon d'une image complète, la même clé que ses tuiles ; None si elle n'est plus là."""
-    if isinstance(radar, MergedEurope):
-        held = radar.resolve_served(epoch, 1)
-        return held.stamp if held is not None else None
-    return radar.store.stamp(epoch)
+    return radar.complete_stamp(epoch) if isinstance(radar, MergedEurope) else radar.store.stamp(epoch)
 
 
 def motion_between(tiles: TileStore, motions: MotionStore, radar: Any, start: tuple[int, int], end: tuple[int, int]) -> MotionField | None:
@@ -327,10 +325,10 @@ def create_app(
         # Le pré-rendu n'est branché qu'avec les tâches de fond (client HTTP à nous) : les tests l'appellent eux-mêmes.
         prerenderer = Prerenderer(tiles)
         app_instance.state.prerenderer = prerenderer
-        motions = MotionStore()
+        motions = MotionStore(lock_path=tiles.directory / "motion.lock" if tiles.directory is not None else None)
         app_instance.state.radar_motions = motions
-        # Une tuile calculée coûte plusieurs tuiles mesurées : deux à la fois par processus, sans occuper les fils des autres routes.
-        app_instance.state.radar_computing = asyncio.Semaphore(2)
+        computed_queue = PairQueue()
+        app_instance.state.radar_computing = computed_queue
         app_instance.state.cache = cache
         app_instance.state.om_collector = om_collector
         app_instance.state.now_collector = now_collector
@@ -451,6 +449,7 @@ def create_app(
                     await radar_task
             await stop_event_loop_lag_monitor(lag_task)
             prerenderer.close()
+            computed_queue.close()
             await cache.aclose()
             if own_client:
                 await client.aclose()
@@ -1287,41 +1286,48 @@ def create_app(
         if epoch not in computed_epochs(start, end):
             raise HTTPException(status_code=404, detail="Instant sans image calculée.")
 
-        def pair() -> tuple[tuple[int, int], tuple[int, int]] | None:
+        tiles: TileStore = request.app.state.tiles
+
+        def look() -> tuple[tuple[int, int], tuple[int, int], Path | None, bytes | None] | None:
             epochs = served_epochs(radar)
             if start not in epochs or end not in epochs or epochs.index(end) != epochs.index(start) + 1:
                 return None
-            first, last = served_stamp(radar, start), served_stamp(radar, end)
-            return ((start, first), (end, last)) if first is not None and last is not None else None
+            stamps = served_stamp(radar, start), served_stamp(radar, end)
+            if stamps[0] is None or stamps[1] is None:
+                return None
+            first, last = (start, stamps[0]), (end, stamps[1])
+            folder = tiles.radar_computed_dir(radar.area.slug, first, last)
+            path = tiles.tile_path(tiles.style_dir(folder / str(epoch), style), z, x, y) if folder is not None else None
+            return first, last, path, tiles.read(path)
 
-        found = await run_in_threadpool(pair)
+        found = await run_in_threadpool(look)
         if found is None:
             raise HTTPException(status_code=404, detail="Ces deux images ne se suivent pas, ou sont déjà purgées.")
-        tiles: TileStore = request.app.state.tiles
+        first, last, path, png = found
 
-        def sampler(at: int) -> Any:
-            held = radar.resolve_served(at, 1) if isinstance(radar, MergedEurope) else radar.store.load(at)
-            if held is None:
-                return None
-            return partial(held.sample, z) if isinstance(held, MergedFrame) else partial(sample_smooth, held, z)
+        def load() -> tuple[MotionField, Any, Any] | None:
+            motion = motion_between(tiles, request.app.state.radar_motions, radar, first, last)
+            held = [radar.resolve_served(at, 1) if isinstance(radar, MergedEurope) else radar.store.load(at) for at in (start, end)]
+            return (motion, held[0], held[1]) if motion is not None and held[0] is not None and held[1] is not None else None
 
-        def draw() -> bytes | None:
-            motion = motion_between(tiles, request.app.state.radar_motions, radar, *found)
-            first, last = sampler(start), sampler(end)
-            if motion is None or first is None or last is None:
-                return None
-            return computed_tile_png(motion, first, last, (epoch - start) / (end - start), z, x, y, style)
+        def sampler(held: Any) -> Any:
+            return partial(held.sample, z) if isinstance(held, MergedFrame) else lambda points: sample_both(held, z, points)[1]
 
-        folder = tiles.radar_computed_dir(radar.area.slug, *found)
-        path = tiles.tile_path(tiles.style_dir(folder / str(epoch), style), z, x, y) if folder is not None else None
-        png = await run_in_threadpool(tiles.read, path)
+        def draw(held: tuple[MotionField, Any, Any]) -> bytes:
+            motion, before, after = held
+            drawn = computed_tile_png(motion, sampler(before), sampler(after), (epoch - start) / (end - start), z, x, y, style)
+            if path is not None:
+                tiles.write(path, drawn)
+            return drawn
+
         if png is None:
-            async with request.app.state.radar_computing:
-                png = await run_in_threadpool(draw)
+            queue: PairQueue = request.app.state.radar_computing
+            try:
+                png = await asyncio.wait_for(asyncio.wrap_future(queue.submit((radar.area.slug, first, last), load, draw)), MAX_WAIT_S)
+            except TimeoutError as exc:
+                raise HTTPException(status_code=503, detail="Trop d'images calculées demandées à la fois.", headers={"Retry-After": "5"}) from exc
             if png is None:
                 raise HTTPException(status_code=404, detail="Image radar inconnue ou déjà purgée.")
-            if path is not None:
-                await run_in_threadpool(tiles.write, path, png)
         return Response(
             content=png,
             media_type="image/png",

@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from pathlib import Path
 
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from app.radar_grid import TRANSPARENT_TILE, RadarFrame, sample_smooth, tile_png
+from app.radar_grid import TRANSPARENT_TILE, Points, RadarFrame, SmoothSample, sample_both, tile_png
 from app.radar_merge import COVERAGE_FILE, save_covered
 from app.radar_motion import MAX_GAP_S, MotionField, MotionStore, computed_epochs, computed_tile_png
 from app.radar_world import EUROPE, project_opera
@@ -42,9 +42,13 @@ def pair() -> tuple[RadarFrame, RadarFrame, MotionField]:
     return first, last, MotionField.between(first, last)
 
 
+def reader(frame: RadarFrame, z: int = Z) -> Callable[[Points], SmoothSample]:
+    return lambda points: sample_both(frame, z, points)[1]
+
+
 def pixels(motion: MotionField, first: RadarFrame, last: RadarFrame, alpha: float, style: str = "classes") -> np.ndarray:
     x, y, _, _ = tile_of(*CENTRE, Z)
-    png = computed_tile_png(motion, partial(sample_smooth, first, Z), partial(sample_smooth, last, Z), alpha, Z, x, y, style)  # type: ignore[arg-type]
+    png = computed_tile_png(motion, reader(first), reader(last), alpha, Z, x, y, style)  # type: ignore[arg-type]
     return read_png(png)
 
 
@@ -93,8 +97,7 @@ def test_no_rain_is_made_up() -> None:
     motion = MotionField.between(dry(), dry(5))
     assert motion.forward is None
     x, y, _, _ = tile_of(*CENTRE, Z)
-    sampler = partial(sample_smooth, dry(), Z)
-    assert computed_tile_png(motion, sampler, sampler, 0.5, Z, x, y, "smooth") == TRANSPARENT_TILE
+    assert computed_tile_png(motion, reader(dry()), reader(dry()), 0.5, Z, x, y, "smooth") == TRANSPARENT_TILE
 
 
 def test_the_motion_is_searched_once_and_shared_by_file(tmp_path: Path, pair: tuple[RadarFrame, RadarFrame, MotionField]) -> None:

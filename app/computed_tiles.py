@@ -1,0 +1,90 @@
+"""La file des tuiles calculées entre deux images radar (`app/radar_motion.py`).
+
+Une animation demande d'un coup les tuiles de toutes ses images, dans le désordre. Dessinées ainsi, chaque tuile relisait deux ou
+quatre images de 12 à 19 millions de pixels et les réduisait : ~260 ms de processeur par tuile en Europe, pour ~20 ms de dessin.
+Ici un seul fil par processus, de priorité basse comme celui du pré-rendu, prend une paire d'images à la fois : il la lit une fois et
+dessine à la suite toutes les tuiles qui l'attendent. Les autres routes gardent leurs fils, et une seule paire est en mémoire.
+
+Celui qui n'attend plus sa tuile annule son `Future` : elle n'est pas dessinée, et une paire que plus personne n'attend n'est pas
+lue. Sous la charge, la file rattrape son retard au lieu de travailler pour des clients déjà partis.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Hashable
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Any
+
+from app.tile_store import _lower_priority
+
+log = logging.getLogger(__name__)
+
+# Sous les 8 s que Vigie laisse à une tuile (`TILE_TIMEOUT_S` de son collecteur radar) : elle reçoit la réponse au lieu d'abandonner.
+MAX_WAIT_S = 6.0
+
+
+@dataclass
+class _Tile:
+    draw: Callable[[Any], bytes | None]
+    done: Future[bytes | None] = field(default_factory=Future)
+
+
+@dataclass
+class _Batch:
+    load: Callable[[], Any]
+    tiles: list[_Tile] = field(default_factory=list)
+
+
+class PairQueue:
+    """Les tuiles qui attendent, rangées par paire d'images ; les paires sont servies dans l'ordre d'arrivée."""
+
+    def __init__(self) -> None:
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="computed", initializer=_lower_priority)
+        self._waiting: OrderedDict[Hashable, _Batch] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def submit(self, pair: Hashable, load: Callable[[], Any], draw: Callable[[Any], bytes | None]) -> Future[bytes | None]:
+        """Une tuile de cette paire : `draw` reçoit ce que `load` a lu, une fois pour toutes celles qui attendent ensemble.
+
+        Le résultat est None si `load` rend None (une image purgée)."""
+        tile = _Tile(draw)
+        with self._lock:
+            batch = self._waiting.get(pair)
+            if batch is None:
+                # Une tuile qui arrive pendant le dessin de sa paire repart à la fin de la file : aucune paire n'attend les autres sans fin.
+                self._executor.submit(self._next)
+                batch = self._waiting[pair] = _Batch(load)
+            batch.tiles.append(tile)
+        return tile.done
+
+    def _next(self) -> None:
+        with self._lock:
+            _, batch = self._waiting.popitem(last=False)
+        held: Any = None
+        loaded = False
+        for tile in batch.tiles:
+            if not tile.done.set_running_or_notify_cancel():
+                continue
+            try:
+                if not loaded:
+                    held, loaded = batch.load(), True
+                tile.done.set_result(tile.draw(held) if held is not None else None)
+            except Exception as exc:  # rendue à celui qui attend cette tuile ; les suivantes sont dessinées
+                log.exception("tuile calculée")
+                # Sans sa trace, qui garderait les images de la paire (~58 Mo) jusqu'au passage du ramasse-miettes.
+                tile.done.set_exception(exc.with_traceback(None))
+
+    def close(self) -> None:
+        self._executor.shutdown(wait=False, cancel_futures=True)
+        with self._lock:
+            waiting = [tile for batch in self._waiting.values() for tile in batch.tiles]
+            self._waiting.clear()
+        for tile in waiting:
+            tile.done.cancel()
+
+
+__all__ = ["MAX_WAIT_S", "PairQueue"]

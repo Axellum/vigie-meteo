@@ -136,8 +136,12 @@ aux calculées, part commune des pixels à 0,5 mm/h et plus : à 10 min d'écart
 en Amérique du Nord, à 12 min 0,58 (0,52), à 18 min 0,54 (0,49). C'est peu d'images : un ordre de grandeur, pas une garantie.
 
 Coût, même PC : 1,2 à 1,7 s par paire, préparé dans le fil de priorité basse à l'arrivée d'une image, ~2 Mo sur disque
-(`motion.npz`, dans le dossier des tuiles de la seconde image, supprimé avec elle) ; ensuite 6 à 24 ms par tuile, dessinée à la demande
-puis gardée, deux à la fois par processus. Aucune tuile calculée n'est pré-rendue. `METEO_RADAR_COMPUTED=0` coupe tout.
+(`motion.npz`, dans le dossier des tuiles de la seconde image, supprimé avec elle). Un seul mouvement est cherché à la fois, les deux
+processus confondus (`motion.lock` dans le dossier des tuiles) : il prend jusqu'à ~190 Mo. Une tuile est dessinée à la demande puis
+gardée : ~20 ms de processeur en Europe sur ce PC, vraies images (une tuile mesurée : ~7 ms). Un seul fil par processus les dessine, de
+priorité basse, une paire d'images à la fois (`app/computed_tiles.py`) : les tuiles d'une même paire partagent la lecture de ses images.
+Une tuile qui a attendu 6 s (Vigie abandonne à 8 s) répond 503 et n'est pas dessinée. Aucune tuile calculée n'est pré-rendue.
+`METEO_RADAR_COMPUTED=0` coupe tout.
 
 ### Tuiles pluie dans l'heure (PIAF +1 h)
 

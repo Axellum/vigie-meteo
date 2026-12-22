@@ -19,14 +19,26 @@ import io
 import logging
 import os
 import threading
+import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from app.radar_grid import TILE, RadarArea, RadarFrame, SmoothSample, _tile_lonlat_1d, encode_png
+from app.piaf_store import LOCK_POLL_SECONDS, _try_lock, _unlock
+from app.radar_grid import (
+    MIN_ZOOM,
+    TILE,
+    TRANSPARENT_TILE,
+    Points,
+    RadarArea,
+    RadarFrame,
+    SmoothSample,
+    _tile_lonlat_1d,
+    encode_png,
+)
 from app.radar_optflow import _bilinear_sample, _downsample2x, dense_flow
 from app.radar_scale import CODE_LOG_LEVELS, CODE_TO_CLASS, CODE_TO_LOG, EDGE_FULL, TileStyle
 
@@ -39,28 +51,40 @@ CELL_M = 4000.0  # la grille où le mouvement est cherché
 # Part de la grille où il doit pleuvoir pour chercher un mouvement : bien moins que le défaut, fait pour une fenêtre de la taille
 # d'un pays, car un continent sec à 99,9 % a encore des averses. Sous ce seuil, les deux images sont seulement fondues.
 MIN_WET = 1e-4
-# L'image à des points donnés (longitudes, latitudes), dans le rendu continu.
-Sampler = Callable[[np.ndarray, np.ndarray], SmoothSample]
+# L'attente du verrou entre les deux processus : bien plus qu'un mouvement (1 à 2 s sur un PC), et jamais sans fin.
+LOCK_TIMEOUT_S = 30.0
+# L'image à des points donnés, dans le rendu continu.
+Sampler = Callable[[Points], SmoothSample]
 
 # L'intensité (mm/h) de chaque code ; 0 pour le code sec.
 _RATE = np.where(np.arange(CODE_TO_LOG.size) > 0, 0.1 * np.expm1(CODE_TO_LOG), 0.0).astype(np.float32)
 
 
-# Le mouvement varie lentement : il est lu un pixel d'écran sur `_NODE_PX`, puis interpolé (`_SPREAD`, lignes x nœuds) sur la tuile.
+# Le mouvement varie lentement, et la position d'un pixel dans la grille du radar aussi : ils sont calculés un pixel d'écran sur
+# `_NODE_PX` (les nœuds), puis interpolés sur la tuile. Au zoom 3 l'erreur est de ~50 m pour un pixel de ~12 km.
 _NODE_PX = 4
-_NODES = np.arange(0, TILE + _NODE_PX, _NODE_PX)
+_LOW, _PART = np.divmod(np.arange(TILE), _NODE_PX)
+_PART = _PART / _NODE_PX
 
 
-def _spread() -> np.ndarray:
-    at = np.arange(TILE) / _NODE_PX
-    low = np.minimum(at.astype(np.int64), _NODES.size - 2)
-    table = np.zeros((TILE, _NODES.size))
-    table[np.arange(TILE), low] = 1.0 - (at - low)
-    table[np.arange(TILE), low + 1] = at - low
-    return table
+def _nodes(values: np.ndarray) -> np.ndarray:
+    """Les longitudes ou latitudes aux nœuds d'une tuile, le dernier juste après son bord."""
+    flat = values.ravel()
+    return np.append(flat[::_NODE_PX], 2 * flat[-1] - flat[-2])
 
 
-_SPREAD = _spread()
+def _spread(nodes: np.ndarray) -> np.ndarray:
+    """Les 256 x 256 valeurs d'une tuile depuis ses 65 x 65 nœuds."""
+    rows = nodes[_LOW] + _PART[:, None] * (nodes[_LOW + 1] - nodes[_LOW])
+    return rows[:, _LOW] + _PART * (rows[:, _LOW + 1] - rows[:, _LOW])
+
+
+class _NodePoints(Points):
+    """Les pixels d'une tuile, donnés par leurs nœuds."""
+
+    def _project(self, area: RadarArea) -> tuple[np.ndarray, np.ndarray]:
+        px, py = super()._project(area)
+        return _spread(px), _spread(py)
 
 
 def computed_epochs(start: int, end: int) -> list[int]:
@@ -105,18 +129,19 @@ class MotionField:
         halves = [np.stack([_downsample2x(v) * np.float32(cell) for v in flow]) for flow in (forward, backward)]
         return cls(area, 2 * cell, halves[0], halves[1])
 
-    def tile_shifts(self, lon: np.ndarray, lat: np.ndarray) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]] | None:
-        """`shifts` aux 256 x 256 pixels d'une tuile, de longitudes `(1, 256)` et latitudes `(256, 1)`."""
-
-        def nodes(values: np.ndarray) -> np.ndarray:
-            flat = values.ravel()
-            return np.append(flat[::_NODE_PX], 2 * flat[-1] - flat[-2])
-
-        found = self.shifts(nodes(lon)[None, :], nodes(lat)[:, None])
+    def tile_points(self, lon: np.ndarray, lat: np.ndarray, alpha: float) -> tuple[Points, Points]:
+        """Où lire la première et la dernière image pour les pixels d'une tuile (longitudes `(1, 256)`, latitudes `(256, 1)`) à la
+        fraction `alpha` du chemin : le pixel recule le long de l'aller, avance le long du retour."""
+        at_lon, at_lat = _nodes(lon)[None, :], _nodes(lat)[:, None]
+        found = self.shifts(at_lon, at_lat)
         if found is None:
-            return None
-        (a, b), (c, d) = ((_SPREAD @ east @ _SPREAD.T, _SPREAD @ north @ _SPREAD.T) for east, north in found)
-        return (a, b), (c, d)
+            still = Points(lon, lat)
+            return still, still
+        (east0, north0), (east1, north1) = found
+        return (
+            _NodePoints(at_lon - alpha * east0, at_lat - alpha * north0),
+            _NodePoints(at_lon - (1.0 - alpha) * east1, at_lat - (1.0 - alpha) * north1),
+        )
 
     def shifts(self, lon: np.ndarray, lat: np.ndarray) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]] | None:
         """Aux points donnés, le mouvement aller puis retour en degrés `(longitude, latitude)`."""
@@ -161,10 +186,13 @@ class MotionField:
 
 def _mix(first: SmoothSample, last: SmoothSample, alpha: float) -> SmoothSample:
     """Les deux images déplacées, mélangées en mm/h ; le bord adouci suit le même mélange."""
-    if not first.codes.any() and not last.codes.any():
+    wet = np.flatnonzero(first.codes | last.codes)
+    if not wet.size:
         return SmoothSample(first.codes, None, first.inside | last.inside)
-    log_rate = np.log1p(((1.0 - alpha) * _RATE[first.codes] + alpha * _RATE[last.codes]) / 0.1)
-    codes = np.searchsorted(CODE_LOG_LEVELS, log_rate, side="right").astype(np.uint8)
+    log_rate = np.log1p(((1.0 - alpha) * _RATE[first.codes.ravel()[wet]] + alpha * _RATE[last.codes.ravel()[wet]]) / 0.1)
+    codes = np.zeros(first.codes.size, dtype=np.uint8)
+    codes[wet] = np.searchsorted(CODE_LOG_LEVELS, log_rate, side="right")
+    codes = codes.reshape(first.codes.shape)
     edge = None
     if first.edge is not None or last.edge is not None:
         steps = [np.where(s.codes > 0, EDGE_FULL if s.edge is None else s.edge, 0).astype(np.float32) for s in (first, last)]
@@ -177,29 +205,30 @@ def computed_tile_png(
 ) -> bytes:
     """La tuile (z, x, y) à la fraction `alpha` (entre 0 et 1) du chemin de la première image à la dernière."""
     lon, lat = _tile_lonlat_1d(z, x, y)
-    shifts = motion.tile_shifts(lon, lat)
-    if shifts is None:
-        sample = _mix(first(lon, lat), last(lon, lat), alpha)
-    else:
-        (east0, north0), (east1, north1) = shifts
-        sample = _mix(
-            first(lon - alpha * east0, lat - alpha * north0),
-            last(lon - (1.0 - alpha) * east1, lat - (1.0 - alpha) * north1),
-            alpha,
-        )
+    west, south, east, north = motion.area.bounds
+    # Loin de la zone il n'y a rien à lire, et la projection d'OPERA n'est plus lisse à l'autre bout du monde. Un degré de marge : une
+    # grille dépasse un peu sa boîte. Sous le premier zoom servi une seule tuile irait de l'un à l'autre.
+    if z < MIN_ZOOM or lon[0, -1] < west - 1 or lon[0, 0] > east + 1 or lat[0, 0] < south - 1 or lat[-1, 0] > north + 1:
+        return TRANSPARENT_TILE
+    before, after = motion.tile_points(lon, lat, alpha)
+    sample = _mix(first(before), last(after), alpha)
     if style == "classes" and sample.codes.any():
         return encode_png(CODE_TO_CLASS[sample.codes])
     return sample.png()
 
 
 class MotionStore:
-    """Les mouvements déjà cherchés : les derniers en mémoire, et sur disque pour l'autre processus de la passerelle."""
+    """Les mouvements déjà cherchés : les derniers en mémoire, et sur disque pour l'autre processus de la passerelle.
 
-    def __init__(self, memory: int = 12) -> None:
+    Un seul est cherché à la fois, les deux processus confondus (verrou de fichier `lock_path`) : une recherche prend jusqu'à ~190 Mo,
+    et après un redémarrage une animation en demande une dizaine d'un coup."""
+
+    def __init__(self, memory: int = 12, lock_path: Path | None = None) -> None:
         self._memory = memory
         self._held: OrderedDict[tuple[object, ...], MotionField] = OrderedDict()
-        self._busy: dict[tuple[object, ...], threading.Lock] = {}
         self._lock = threading.Lock()
+        self._searching = threading.Lock()
+        self._lock_path = lock_path
 
     def _get(self, key: tuple[object, ...]) -> MotionField | None:
         with self._lock:
@@ -208,6 +237,13 @@ class MotionStore:
                 self._held.move_to_end(key)
             return found
 
+    def _keep(self, key: tuple[object, ...], motion: MotionField) -> MotionField:
+        with self._lock:
+            self._held[key] = motion
+            while len(self._held) > self._memory:
+                self._held.popitem(last=False)
+        return motion
+
     def fetch(
         self, key: tuple[object, ...], path: Path | None, area: RadarArea, load: Callable[[], tuple[RadarFrame, RadarFrame] | None]
     ) -> MotionField | None:
@@ -215,27 +251,42 @@ class MotionStore:
         found = self._get(key)
         if found is not None:
             return found
-        with self._lock:
-            busy = self._busy.setdefault(key, threading.Lock())
+        found = self._read(path, area)
+        if found is not None:
+            return self._keep(key, found)
+        with self._searching, self._alone():
+            found = self._get(key) or self._read(path, area)  # un autre fil, ou l'autre processus, vient peut-être de le trouver
+            if found is None:
+                frames = load()
+                if frames is None:
+                    return None
+                found = MotionField.between(*frames)
+                self._write(path, found)
+            return self._keep(key, found)
+
+    @contextlib.contextmanager
+    def _alone(self) -> Iterator[None]:
+        """Le verrou entre les processus ; sans lui (dossier inutilisable, attente trop longue) le mouvement est cherché quand même."""
+        if self._lock_path is None:
+            yield
+            return
+        handle = None
+        got = False
         try:
-            with busy:
-                found = self._get(key)
-                if found is None:
-                    found = self._read(path, area)
-                if found is None:
-                    frames = load()
-                    if frames is None:
-                        return None
-                    found = MotionField.between(*frames)
-                    self._write(path, found)
-                with self._lock:
-                    self._held[key] = found
-                    while len(self._held) > self._memory:
-                        self._held.popitem(last=False)
-                return found
+            try:
+                self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+                handle = open(self._lock_path, "ab")  # noqa: SIM115 - fermé dans le finally
+                deadline = time.monotonic() + LOCK_TIMEOUT_S
+                while not (got := _try_lock(handle)) and time.monotonic() < deadline:
+                    time.sleep(LOCK_POLL_SECONDS)
+            except OSError as exc:
+                log.warning("mouvement : verrou inutilisable %s (%s)", self._lock_path, exc)
+            yield
         finally:
-            with self._lock:
-                self._busy.pop(key, None)
+            if handle is not None:
+                if got:
+                    _unlock(handle)
+                handle.close()
 
     @staticmethod
     def _read(path: Path | None, area: RadarArea) -> MotionField | None:

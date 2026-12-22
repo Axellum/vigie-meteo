@@ -176,7 +176,8 @@ class RadarStore:
         removed = 0
         for epoch in self.epochs():
             if epoch < now - self.keep_seconds:
-                with contextlib.suppress(FileNotFoundError):
+                # PermissionError : Windows ne supprime pas un fichier en cours de lecture, il part à la purge suivante
+                with contextlib.suppress(FileNotFoundError, PermissionError):
                     self._path(epoch).unlink()
                     removed += 1
                 with self._lock:
