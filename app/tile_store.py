@@ -337,7 +337,8 @@ class Prerenderer:
         def job() -> None:
             layers = [(self.store.style_dir(base / str(epoch), style), draw) for epoch, draw in steps]
             self._report("piaf", str(run), self.store.prerender(base, layers, bounds, self._stop))
-            if (base / DONE).exists():
+            # Sans pré-rendu (zoom maximal sous `MIN_ZOOM`), aucun dossier n'est jamais « complet » : les anciens partent quand même.
+            if (base / DONE).exists() or self.store.prerender_max_zoom < MIN_ZOOM:
                 self.store.drop_piaf_runs_before(run)
 
         self._submit(f"PIAF {run}", job)

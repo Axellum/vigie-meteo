@@ -14,6 +14,11 @@ def test_uvicorn_keeps_an_idle_connection_longer_than_its_clients() -> None:
     assert int(cmd[cmd.index("--timeout-keep-alive") + 1]) > 30
 
 
+def test_the_position_of_a_request_is_not_written_in_the_log_of_the_container() -> None:
+    dockerfile = Path(__file__).resolve().parents[1] / "Dockerfile"
+    assert '"--no-access-log"' in dockerfile.read_text(encoding="utf-8")
+
+
 def _dockerfile_env_vars(dockerfile: Path) -> dict[str, str]:
     """Parse ENV instructions from Dockerfile, joining backslash line continuations."""
     logical_lines: list[str] = []

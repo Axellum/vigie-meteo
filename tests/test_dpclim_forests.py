@@ -289,7 +289,7 @@ def test_an_unreadable_file_is_an_error_and_never_an_empty_map(tmp_path: Path) -
 def test_collector_without_a_key_is_not_configured(tmp_path: Path) -> None:
     cfg = Settings(METEOFRANCE_API_KEY=None, METEO_API_KEY=None, METEO_DB_PATH=str(tmp_path / "cache.db"))  # type: ignore[call-arg]
     forests = ForestsCollector(httpx.AsyncClient(), CacheStore(cfg.db_path), cfg)
-    assert not forests.enabled() and forests.health()[0] == "not_configured"
+    assert not forests.enabled() and asyncio.run(forests.ahealth())[0] == "not_configured"
 
 
 # ------------------------------------------------------------------------------------------------ les routes

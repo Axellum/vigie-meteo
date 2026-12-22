@@ -242,6 +242,22 @@ def test_a_new_piaf_run_is_prerendered_and_the_previous_one_is_dropped(tmp_path:
         prerenderer.close()
 
 
+@pytest.mark.parametrize("max_zoom", [0, 2])
+def test_without_prerender_the_tiles_of_older_runs_are_dropped_too(tmp_path: Path, max_zoom: int) -> None:
+    store = TileStore(tmp_path, prerender_max_zoom=max_zoom)
+    prerenderer = Prerenderer(store)
+    try:
+        for minutes in (0, 5):
+            run = RUN_TIME + timedelta(minutes=minutes)
+            epoch = int(run.timestamp())
+            main_module.prerender_piaf(prerenderer, PiafRun(run=run, steps=[make_piaf_grid()] * 2))
+            prerenderer.wait()
+            store.write(store.piaf_tile(epoch, epoch + 300, 3, 4, 2), b"png")  # type: ignore[arg-type]
+        assert [p.name for p in (store.root / "piaf").iterdir()] == [str(epoch)]  # type: ignore[operator]
+    finally:
+        prerenderer.close()
+
+
 def test_a_downloaded_piaf_run_is_handed_to_the_prerender(tmp_path: Path) -> None:
     calls: list[httpx.Request] = []
     with api_client(tmp_path, calls, handler=make_wcs_handler(), METEO_TILES_PRERENDER_MAX_ZOOM=3) as client:

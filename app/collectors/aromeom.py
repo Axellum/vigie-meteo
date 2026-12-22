@@ -17,11 +17,9 @@ Reprise : les territoires déjà rangés du run en cours ne sont pas relus.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
 import time
-from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -42,11 +40,6 @@ from app.aromeom_grid import (
 from app.collectors.grib2_fields import FieldKey, decode_fields
 from app.collectors.radar import _aexclusive
 from app.config import Settings, redact_secret
-
-try:  # pragma: no cover - dépend du système
-    import fcntl
-except ImportError:  # Windows : pas de verrou, un seul processus en développement
-    fcntl = None  # type: ignore[assignment]
 
 log = logging.getLogger(__name__)
 
@@ -136,25 +129,6 @@ def extract_step(content: bytes, lead: int, territory: Territory) -> tuple[dict[
     return out, crops
 
 
-@contextlib.contextmanager
-def _exclusive(directory: Path) -> Iterator[bool]:
-    """Verrou de fichier sans attente : vrai si ce processus l'a, faux si l'autre télécharge déjà."""
-    if fcntl is None:
-        yield True
-        return
-    directory.mkdir(parents=True, exist_ok=True)
-    with open(directory / ".lock", "w") as handle:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
-
-
 class AromeOmCollector:
     """Lit un run AROME-OM quand il est publié et range ses fenêtres sur disque."""
 
@@ -162,7 +136,6 @@ class AromeOmCollector:
         self._client = client
         self.store = store
         self._settings = settings
-        self.last_success_at: float | None = None
         self.last_error: str | None = None
         self._last_try = 0.0
         self._next_at = 0.0
@@ -319,7 +292,6 @@ class AromeOmCollector:
                 continue
             await self._download(run)
             await asyncio.to_thread(self.store.purge)
-            self.last_success_at = now
             self.last_error = None
             return True
         return False

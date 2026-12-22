@@ -21,7 +21,6 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    env: str = Field(default="production", alias="METEO_ENV")
     log_level: str = Field(default="INFO", alias="METEO_LOG_LEVEL")
     db_path: str = Field(default="./meteo_cache.db", alias="METEO_DB_PATH")
 
@@ -180,7 +179,7 @@ class Settings(BaseSettings):
 
     # Tuiles PNG (radar et PIAF) sur disque, partagées par les deux processus et gardées après un redémarrage (`app/tile_store.py`) :
     # défaut `tiles/` à côté de la base SQLite. Les zooms 3 à `tiles_prerender_max_zoom` sont dessinés juste après chaque run
-    # PIAF et chaque image radar (0 = pas de pré-rendu, les tuiles sont alors dessinées et gardées à la première demande).
+    # PIAF et chaque image radar (0, 1 ou 2 = pas de pré-rendu, les tuiles sont alors dessinées et gardées à la première demande).
     tiles_dir: str | None = Field(default=None, alias="METEO_TILES_DIR")
     tiles_prerender_max_zoom: int = Field(default=7, ge=0, le=10, alias="METEO_TILES_PRERENDER_MAX_ZOOM")
 

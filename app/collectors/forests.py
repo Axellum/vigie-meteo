@@ -144,18 +144,8 @@ class ForestsCollector:
                 minutes = min(minutes, 15)
             await asyncio.sleep(minutes * 60)
 
-    def health(self, now: float | None = None) -> tuple[str, float | None]:
-        """`(statut, instant du dernier contrôle)` : « fresh » si le portail a répondu (en saison ou non) il y a moins de 12 h."""
-        if not self.enabled():
-            return "not_configured", None
-        latest = self.latest()
-        if latest is None:
-            return "unavailable", None
-        age = (now if now is not None else time.time()) - latest[1]
-        return ("fresh" if age <= STALE_AFTER_S else "stale"), latest[1]
-
     async def ahealth(self, now: float | None = None) -> tuple[str, float | None]:
-        """Async version of `health()` offloading SQLite I/O off the event loop."""
+        """`(statut, instant du dernier contrôle)` : « fresh » si le portail a répondu (en saison ou non) il y a moins de 12 h."""
         if not self.enabled():
             return "not_configured", None
         latest = await self.alatest()
