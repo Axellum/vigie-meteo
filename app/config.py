@@ -85,6 +85,9 @@ class Settings(BaseSettings):
     radar_world_keep_minutes: int = Field(default=60, ge=15, le=1440, alias="METEO_RADAR_WORLD_KEEP_MINUTES")
     # Images calculées entre deux images mesurées, une par minute (`app/radar_motion.py`), pour l'animation. 0 = coupé.
     radar_computed: bool = Field(default=True, alias="METEO_RADAR_COMPUTED")
+    # Celles de la métropole sont dessinées d'avance à l'arrivée d'une image, des zooms 3 à celui-ci (8 : un pixel y vaut ~400 m, moins
+    # qu'une maille du radar). 0 = aucune, elles sont dessinées à la première demande.
+    radar_computed_ahead_max_zoom: int = Field(default=8, ge=0, le=10, alias="METEO_RADAR_COMPUTED_AHEAD_MAX_ZOOM")
     opera_api_url: str = Field(default="https://api.meteogate.eu/eu-eumetnet-weather-radar", alias="METEO_OPERA_API_URL")
     geomet_wms_url: str = Field(default="https://geo.weather.gc.ca/geomet", alias="METEO_GEOMET_WMS_URL")
 

@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -264,18 +265,98 @@ def motion_between(tiles: TileStore, motions: MotionStore, radar: Any, start: tu
     return motions.fetch((radar.area.slug, start, end), folder / "motion.npz" if folder is not None else None, radar.area, load)
 
 
-def prepare_motion(prerenderer: Prerenderer, motions: MotionStore, radar: Any) -> None:
-    """Après une nouvelle image : le mouvement depuis la précédente, pour que la première tuile calculée ne l'attende pas."""
+# Ce qu'il faut pour dessiner les tuiles calculées entre deux images : leur mouvement, puis les deux images décodées.
+ComputedPair = tuple[MotionField, Any, Any]
+
+
+def load_computed_pair(tiles: TileStore, motions: MotionStore, radar: Any, first: tuple[int, int], last: tuple[int, int]) -> ComputedPair | None:
+    """La paire d'images `(époque, tampon)` d'une zone et son mouvement ; None si une image n'est plus là."""
+    motion = motion_between(tiles, motions, radar, first, last)
+    before, after = (radar.resolve_served(at, 1) if isinstance(radar, MergedEurope) else radar.store.load(at) for at, _ in (first, last))
+    return (motion, before, after) if motion is not None and before is not None and after is not None else None
+
+
+def draw_computed_tile(pair: ComputedPair, fraction: float, z: int, x: int, y: int, style: TileStyle) -> bytes:
+    """Une tuile de l'image calculée à cette fraction du chemin entre les deux images de la paire."""
+
+    def sampler(held: Any) -> Any:
+        return partial(held.sample, z) if isinstance(held, MergedFrame) else lambda points: sample_both(held, z, points)[1]
+
+    motion, before, after = pair
+    return computed_tile_png(motion, sampler(before), sampler(after), fraction, z, x, y, style)
+
+
+@dataclass(frozen=True)
+class ComputedAhead:
+    """Les tuiles calculées dessinées d'avance : dans quelle zone radar, sur quelle boîte, jusqu'à quel zoom."""
+
+    slug: str
+    bounds: tuple[float, float, float, float]
+    max_zoom: int
+
+
+# La métropole, sans la mer autour que la grille du radar couvre aussi.
+METROPOLE_BOX = (-5.5, 41.2, 9.8, 51.3)
+
+
+def computed_ahead(cfg: Settings, merged: MergedEurope | None) -> ComputedAhead | None:
+    """La métropole, qui se regarde dans la mosaïque d'Europe quand elle y est fondue, sinon dans la sienne ; None si le pré-rendu est coupé."""
+    if cfg.tiles_prerender_max_zoom < MIN_ZOOM or cfg.radar_computed_ahead_max_zoom < MIN_ZOOM:
+        return None
+    return ComputedAhead(METROPOLE.slug if merged is None else merged.area.slug, METROPOLE_BOX, cfg.radar_computed_ahead_max_zoom)
+
+
+def prepare_motion(prerenderer: Prerenderer, motions: MotionStore, radar: Any, ahead: ComputedAhead | None = None) -> None:
+    """Après une nouvelle image : le mouvement depuis la précédente, pour que la première tuile calculée ne l'attende pas ; puis, là où
+    `ahead` le demande, les tuiles calculées entre les deux."""
 
     def job() -> None:
         epochs = served_epochs(radar)[-2:]
         if len(epochs) < 2 or not computed_epochs(*epochs):
             return
         pair = [(epoch, stamp) for epoch in epochs if (stamp := served_stamp(radar, epoch)) is not None]
-        if len(pair) == 2:
-            motion_between(prerenderer.store, motions, radar, pair[0], pair[1])
+        if len(pair) != 2 or motion_between(prerenderer.store, motions, radar, pair[0], pair[1]) is None:
+            return
+        if ahead is not None and ahead.slug == radar.area.slug:
+            draw_ahead(pair[0], pair[1], ahead)
+
+    def draw_ahead(first: tuple[int, int], last: tuple[int, int], ahead: ComputedAhead) -> None:
+        held: list[ComputedPair] = []
+
+        def draw(fraction: float, z: int, x: int, y: int) -> bytes:
+            # Les images ne sont lues qu'à la première tuile à dessiner : aucune si l'autre processus s'en charge.
+            if not held:
+                loaded = load_computed_pair(prerenderer.store, motions, radar, first, last)
+                if loaded is None:
+                    raise LookupError(f"images {first[0]} et {last[0]} déjà purgées")
+                held.append(loaded)
+            return draw_computed_tile(held[0], fraction, z, x, y, PRERENDERED_STYLE)
+
+        start, end = first[0], last[0]
+        images = [(epoch, partial(draw, (epoch - start) / (end - start))) for epoch in computed_epochs(start, end)]
+        prerenderer.computed_images(ahead.slug, first, last, images, ahead.bounds, ahead.max_zoom, PRERENDERED_STYLE)
 
     prerenderer.submit(f"mouvement {radar.area.slug}", job)
+
+
+def prepare_on_new_frames(
+    cfg: Settings, prerenderer: Prerenderer, motions: MotionStore, radars: dict[str, RadarCollector], merged: MergedEurope | None
+) -> None:
+    """Branche sur chaque collecteur radar ce qui se dessine à l'arrivée d'une de ses images."""
+    ahead = computed_ahead(cfg, merged)
+    for slug, radar in radars.items():
+        view: Any = radar
+        if slug == "europe" and merged is not None:
+            view = merged
+            radar.on_new_frame = lambda frame, _stamp, view=merged: prerender_merged(prerenderer, view, frame.epoch)
+        elif slug == METROPOLE.slug:
+            radar.on_new_frame = partial(prerender_france_frame, prerenderer, radar, merged)
+        else:
+            radar.on_new_frame = partial(prerender_radar, prerenderer, radar)
+        if cfg.radar_computed:
+            # Une image de la métropole complète aussi celle d'Europe : leur mouvement est préparé avec la leur.
+            targets = [view] + ([merged] if slug == METROPOLE.slug and merged is not None else [])
+            radar.on_new_frame = partial(after_new_frame, radar.on_new_frame, prerenderer, motions, targets, ahead)
 
 
 def after_new_frame(
@@ -283,14 +364,15 @@ def after_new_frame(
     prerenderer: Prerenderer,
     motions: MotionStore,
     radars: list[Any],
+    ahead: ComputedAhead | None,
     frame: RadarFrame,
     stamp: int,
 ) -> None:
-    """Une nouvelle image : ses tuiles d'abord, puis le mouvement qui y mène."""
+    """Une nouvelle image : ses tuiles d'abord, puis le mouvement qui y mène et les tuiles calculées à dessiner d'avance."""
     if prerender is not None:
         prerender(frame, stamp)
     for radar in radars:
-        prepare_motion(prerenderer, motions, radar)
+        prepare_motion(prerenderer, motions, radar, ahead)
 
 
 def create_app(
@@ -394,17 +476,7 @@ def create_app(
 
         if own_client and tiles.enabled:
             now_collector.on_new_run = partial(prerender_piaf, prerenderer)
-            for slug, radar in radars.items():
-                if radar is europe and merged is not None:
-                    radar.on_new_frame = lambda frame, _stamp, view=merged: prerender_merged(prerenderer, view, frame.epoch)
-                elif radar is france:
-                    radar.on_new_frame = partial(prerender_france_frame, prerenderer, radar, merged)
-                else:
-                    radar.on_new_frame = partial(prerender_radar, prerenderer, radar)
-                if cfg.radar_computed:
-                    # Une image de la métropole complète aussi celle d'Europe : leur mouvement est préparé avec la leur.
-                    targets = [views[slug]] + ([merged] if radar is france and merged is not None else [])
-                    radar.on_new_frame = partial(after_new_frame, radar.on_new_frame, prerenderer, motions, targets)
+            prepare_on_new_frames(cfg, prerenderer, motions, radars, merged)
             await run_in_threadpool(tiles.drop_other_styles)
             # Après un redémarrage : la dernière image de chaque zone, si ses tuiles ne sont pas déjà toutes sur disque.
             for radar in radars.values():
@@ -1305,17 +1377,11 @@ def create_app(
             raise HTTPException(status_code=404, detail="Ces deux images ne se suivent pas, ou sont déjà purgées.")
         first, last, path, png = found
 
-        def load() -> tuple[MotionField, Any, Any] | None:
-            motion = motion_between(tiles, request.app.state.radar_motions, radar, first, last)
-            held = [radar.resolve_served(at, 1) if isinstance(radar, MergedEurope) else radar.store.load(at) for at in (start, end)]
-            return (motion, held[0], held[1]) if motion is not None and held[0] is not None and held[1] is not None else None
+        def load() -> ComputedPair | None:
+            return load_computed_pair(tiles, request.app.state.radar_motions, radar, first, last)
 
-        def sampler(held: Any) -> Any:
-            return partial(held.sample, z) if isinstance(held, MergedFrame) else lambda points: sample_both(held, z, points)[1]
-
-        def draw(held: tuple[MotionField, Any, Any]) -> bytes:
-            motion, before, after = held
-            drawn = computed_tile_png(motion, sampler(before), sampler(after), (epoch - start) / (end - start), z, x, y, style)
+        def draw(held: ComputedPair) -> bytes:
+            drawn = draw_computed_tile(held, (epoch - start) / (end - start), z, x, y, style)
             if path is not None:
                 tiles.write(path, drawn)
             return drawn

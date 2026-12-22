@@ -208,7 +208,7 @@ services:
       - "${METEO_BIND_IP:-127.0.0.1}:8000:8000"
     # PIAF : 125 Mo de carte par processus (2), pic mesuré 178 Mo pendant un chargement (17/11/2026). 724 Mo utilisés le
     # 24/11/2026 : 1,5 Go laissent > 2x la consommation réelle tout en gardant la pile <= 22 Go. Les tuiles sont sur disque
-    # (`tiles/` dans le volume, une vingtaine de Mo), plus en mémoire.
+    # (`tiles/` dans le volume, 100 à 150 Mo estimés un jour de pluie), plus en mémoire.
     # Variables sans valeur ici (défaut du code, ou fixées par l'environnement du déploiement) : METEO_PIAF_STEPS (défaut du code 12, 18 en service),
     # METEOFRANCE_QUOTA_PER_MINUTE (45), METEO_PROXY_FORECAST_TTL_SECONDS (90) : voir « Réglages de la passerelle » du README.
     deploy:
