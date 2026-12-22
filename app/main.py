@@ -103,7 +103,7 @@ from app.models import (
 from app.piaf_grid import grid_bounds, piaf_tile_png
 from app.quota import SharedQuota
 from app.radar_grid import AREAS, MAX_ZOOM, METROPOLE, MIN_ZOOM, RadarFrame, legend, sample_both, tile_png
-from app.radar_merge import MAX_EPOCH_GAP_S, MergedEurope, MergedFrame
+from app.radar_merge import COVERAGE_FILE, MAX_EPOCH_GAP_S, MergedEurope, MergedFrame, load_covered
 from app.radar_motion import MAX_GAP_S, STEP_S, MotionField, MotionStore, computed_epochs, computed_tile_png
 from app.radar_nowcast import ATTRIBUTION as NOWCAST_ATTRIBUTION
 from app.radar_nowcast import ISLANDS as NOWCAST_ISLANDS
@@ -114,6 +114,7 @@ from app.radar_nowcast import STEPS as NOWCAST_STEPS
 from app.radar_nowcast import NowcastStore, OutsideError, speed_and_origin
 from app.radar_scale import TileStyle
 from app.radar_world import WORLD_AREAS
+from app.rain_model import IMAGES_NEEDED_S, RainShadow
 from app.security import ApiKeyMiddleware
 from app.services.weather import WeatherAggregatorService
 from app.tile_store import Prerenderer, TileStore
@@ -385,6 +386,41 @@ def prepare_on_new_frames(
             radar.on_new_frame = partial(after_new_frame, radar.on_new_frame, prerenderer, motions, targets, ahead)
 
 
+def shadow_after_new_frame(
+    previous: Callable[[RadarFrame, int], None] | None, prerenderer: Prerenderer, shadow: RainShadow, frame: RadarFrame, stamp: int
+) -> None:
+    """Une nouvelle image de la métropole : ses tuiles d'abord, puis le calcul en ombre de la pluie apprise, dans le même fil lent."""
+    if previous is not None:
+        previous(frame, stamp)
+
+    epoch = frame.epoch  # l'heure seule : garder l'image (12 Mo) jusqu'à la fin des tuiles ne servirait à rien
+
+    def job() -> None:
+        shadow.run(epoch)
+
+    prerenderer.submit("pluie apprise", job)
+
+
+def watch_rain_model(cfg: Settings, prerenderer: Prerenderer, radar: RadarCollector) -> RainShadow | None:
+    """Branche le calcul en ombre sur les images de la métropole, si `METEO_RAIN_MODEL_SHADOW` le demande. Rien n'en est servi."""
+    if not cfg.rain_model_shadow:
+        return None
+    folder = radar.store.directory
+    if radar.store.keep_seconds < IMAGES_NEEDED_S:
+        log.warning("pluie apprise : images radar gardées %d min, il en faut %d ; rien ne sera calculé", radar.store.keep_seconds // 60, IMAGES_NEEDED_S // 60)
+    # Un lecteur à part, sans image en mémoire : celles que gardent les tuiles ne sont pas chassées par les trois plus anciennes.
+    images = RadarStore(folder, keep_seconds=radar.store.keep_seconds, memory_frames=0)
+    shadow = RainShadow(
+        Path(cfg.db_path).resolve().parent / "rain-shadow",
+        images.load,
+        partial(load_covered, folder / COVERAGE_FILE),
+        keep_days=cfg.rain_model_keep_days,
+    )
+    radar.on_new_frame = partial(shadow_after_new_frame, radar.on_new_frame, prerenderer, shadow)
+    log.info("pluie apprise : calculée en ombre dans %s, jamais servie", shadow.directory.name)
+    return shadow
+
+
 def after_new_frame(
     prerender: Callable[[RadarFrame, int], None] | None,
     prerenderer: Prerenderer,
@@ -505,6 +541,7 @@ def create_app(
         if own_client and tiles.enabled:
             now_collector.on_new_run = partial(prerender_piaf, prerenderer)
             prepare_on_new_frames(cfg, prerenderer, motions, radars, merged)
+            watch_rain_model(cfg, prerenderer, france)
             await run_in_threadpool(tiles.drop_other_styles)
             # Après un redémarrage : la dernière image de chaque zone, si ses tuiles ne sont pas déjà toutes sur disque.
             for radar in radars.values():
@@ -514,6 +551,8 @@ def create_app(
                         await run_in_threadpool(prerender_merged, prerenderer, merged, latest[-1])
                 else:
                     await run_in_threadpool(prerender_latest_radar, prerenderer, radar)
+        elif own_client and cfg.rain_model_shadow:
+            log.warning("pluie apprise demandée mais non calculée : elle a besoin d'une base sur disque")
 
         radar_tasks = [
             asyncio.create_task(radar.run_forever())
