@@ -206,9 +206,9 @@ def computed_tile_png(
     """La tuile (z, x, y) à la fraction `alpha` (entre 0 et 1) du chemin de la première image à la dernière."""
     lon, lat = _tile_lonlat_1d(z, x, y)
     west, south, east, north = motion.area.bounds
-    # Hors de la boîte de la zone il n'y a rien à lire, et la projection d'OPERA n'est plus lisse à l'autre bout du monde. Sous le
-    # premier zoom servi une seule tuile irait de l'un à l'autre.
-    if z < MIN_ZOOM or lon[0, -1] < west or lon[0, 0] > east or lat[0, 0] < south or lat[-1, 0] > north:
+    # Loin de la zone il n'y a rien à lire, et la projection d'OPERA n'est plus lisse à l'autre bout du monde. Un degré de marge : une
+    # grille dépasse un peu sa boîte. Sous le premier zoom servi une seule tuile irait de l'un à l'autre.
+    if z < MIN_ZOOM or lon[0, -1] < west - 1 or lon[0, 0] > east + 1 or lat[0, 0] < south - 1 or lat[-1, 0] > north + 1:
         return TRANSPARENT_TILE
     before, after = motion.tile_points(lon, lat, alpha)
     sample = _mix(first(before), last(after), alpha)

@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import gc
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from app.computed_tiles import PairQueue, TooLate
-from app.radar_grid import MIN_ZOOM, TRANSPARENT_TILE, Points, RadarFrame, _tile_lonlat_1d
+from app import computed_tiles, main
+from app.collectors.radar import RadarStore
+from app.computed_tiles import PairQueue
+from app.radar_grid import METROPOLE, MIN_ZOOM, TRANSPARENT_TILE, Points, RadarFrame, _tile_lonlat_1d, tile_png
 from app.radar_merge import COVERAGE_FILE, save_covered
 from app.radar_motion import MotionField, MotionStore, _NodePoints, _nodes, computed_tile_png
 from app.radar_world import EUROPE, NORTH_AMERICA
@@ -59,27 +63,45 @@ def test_the_tiles_of_a_pair_are_drawn_together_and_its_images_read_once() -> No
     queue.close()
 
 
-def test_a_tile_that_waited_too_long_is_not_drawn() -> None:
-    now = [0.0]
-    queue = PairQueue(max_wait_s=8.0, clock=lambda: now[0])
+def test_a_tile_nobody_waits_for_is_not_drawn() -> None:
+    queue = PairQueue()
     held = Held(queue)
     read: list[str] = []
-    old = queue.submit("a", lambda: read.append("a") or 1, lambda _: b"a")
-    now[0] = 5.0
-    recent = queue.submit("b", lambda: read.append("b") or 1, lambda _: b"b")
-    now[0] = 9.0
+    gone = queue.submit("a", lambda: read.append("a") or 1, lambda _: b"a")
+    left = queue.submit("b", lambda: read.append("b") or 1, lambda _: pytest.fail("tuile dessinée"))
+    kept = queue.submit("b", lambda: read.append("b") or 1, lambda _: b"b")
+    assert gone.cancel() and left.cancel()
     held.go.set()
-    with pytest.raises(TooLate):
-        old.result(5)
-    assert recent.result(5) == b"b" and read == ["b"]  # les images de la paire abandonnée ne sont pas lues
-
-    def slow() -> int:
-        now[0] += 20.0
-        return 1
-
-    with pytest.raises(TooLate):
-        queue.submit("c", slow, lambda _: b"c").result(5)
+    assert kept.result(5) == b"b" and read == ["b"]  # les images de la paire abandonnée ne sont pas lues
     queue.close()
+
+
+def test_a_failure_does_not_keep_the_images_of_its_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(computed_tiles.log, "disabled", True)  # pytest garde les lignes du journal, donc la trace
+    class Images:
+        pass
+
+    def broken(_: object) -> bytes:
+        raise ValueError("dessin")
+
+    queue = PairQueue()
+    alive: list[weakref.ref] = []
+
+    def load() -> Images:
+        images = Images()
+        alive.append(weakref.ref(images))
+        return images
+
+    gc.disable()  # sinon son passage cacherait une image gardée par la trace de l'exception
+    try:
+        failed = queue.submit("a", load, broken)
+        with pytest.raises(ValueError):
+            failed.result(5)
+        assert queue.submit("b", lambda: 1, lambda _: b"suivante").result(5) == b"suivante"
+        assert alive[0]() is None
+    finally:
+        gc.enable()
+        queue.close()
 
 
 def test_a_failure_does_not_stop_the_queue() -> None:
@@ -224,9 +246,37 @@ def test_a_computed_tile_on_disk_is_served_without_reading_the_images(tmp_path: 
         assert client.get(url).content == first.content
 
 
-def test_too_many_computed_tiles_is_a_503(tmp_path: Path) -> None:
+def test_too_many_computed_tiles_is_a_503(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(main, "MAX_WAIT_S", 0.05)
     with api_client(tmp_path) as client:
         europe_with_two_images(client)
-        client.app.state.radar_computing._max_wait_s = -1.0
-        r = client.get(address(client, EPOCH, EPOCH + STEP, EPOCH + 60))
+        held = Held(client.app.state.radar_computing)
+        url = address(client, EPOCH, EPOCH + STEP, EPOCH + 60)
+        r = client.get(url)
+        held.go.set()
         assert r.status_code == 503 and r.headers["retry-after"] == "5"
+
+
+def test_the_gateway_shares_the_search_of_motions_between_its_processes(tmp_path: Path) -> None:
+    with api_client(tmp_path) as client:
+        assert client.app.state.radar_motions._lock_path == client.app.state.tiles.directory / "motion.lock"
+
+
+def test_a_computed_tile_reaches_the_edge_of_the_grid() -> None:
+    wet = RadarFrame(end=shower().end, classes=np.full((METROPOLE.rows, METROPOLE.cols), 9, np.uint8), area=METROPOLE)
+    x, y, _, _ = tile_of(54.0, 2.0, 9)  # au nord de la boîte de la métropole (53,67), dans sa grille
+    computed = computed_tile_png(MotionField(METROPOLE, 8000.0, None, None), reader(wet, 9), reader(wet, 9), 0.5, 9, x, y, "smooth")
+    assert computed == tile_png(wet, 9, x, y, "smooth") != TRANSPARENT_TILE
+
+
+def test_an_image_being_read_is_purged_later(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = RadarStore(tmp_path, keep_seconds=10, area=EUROPE)
+    store.save(shower())
+
+    def busy(self: Path, missing_ok: bool = False) -> None:
+        raise PermissionError(32, "en cours de lecture")
+
+    with monkeypatch.context() as windows:
+        windows.setattr(Path, "unlink", busy)
+        assert store.purge(EPOCH + 60) == 0 and store.epochs() == [EPOCH]
+    assert store.purge(EPOCH + 60) == 1 and store.epochs() == []

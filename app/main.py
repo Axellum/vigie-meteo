@@ -59,7 +59,7 @@ from app.collectors.meteofrance import (
 from app.collectors.open_meteo import OpenMeteoCollector
 from app.collectors.radar import FRESH_WITHIN_S, RadarCollector, RadarStore
 from app.collectors.radar_world import WORLD_COLLECTORS
-from app.computed_tiles import PairQueue, TooLate
+from app.computed_tiles import MAX_WAIT_S, PairQueue
 from app.config import Settings, get_settings, redact_secret
 from app.metrics import (
     CONTENT_TYPE_LATEST,
@@ -1323,8 +1323,8 @@ def create_app(
         if png is None:
             queue: PairQueue = request.app.state.radar_computing
             try:
-                png = await asyncio.wrap_future(queue.submit((radar.area.slug, first, last), load, draw))
-            except TooLate as exc:
+                png = await asyncio.wait_for(asyncio.wrap_future(queue.submit((radar.area.slug, first, last), load, draw)), MAX_WAIT_S)
+            except TimeoutError as exc:
                 raise HTTPException(status_code=503, detail="Trop d'images calculées demandées à la fois.", headers={"Retry-After": "5"}) from exc
             if png is None:
                 raise HTTPException(status_code=404, detail="Image radar inconnue ou déjà purgée.")

@@ -140,7 +140,7 @@ Coût, même PC : 1,2 à 1,7 s par paire, préparé dans le fil de priorité bas
 processus confondus (`motion.lock` dans le dossier des tuiles) : il prend jusqu'à ~190 Mo. Une tuile est dessinée à la demande puis
 gardée : ~20 ms de processeur en Europe sur ce PC, vraies images (une tuile mesurée : ~7 ms). Un seul fil par processus les dessine, de
 priorité basse, une paire d'images à la fois (`app/computed_tiles.py`) : les tuiles d'une même paire partagent la lecture de ses images.
-Une tuile qui a attendu plus de 8 s, le délai de Vigie, répond 503 sans être dessinée. Aucune tuile calculée n'est pré-rendue.
+Une tuile qui a attendu 6 s (Vigie abandonne à 8 s) répond 503 et n'est pas dessinée. Aucune tuile calculée n'est pré-rendue.
 `METEO_RADAR_COMPUTED=0` coupe tout.
 
 ### Tuiles pluie dans l'heure (PIAF +1 h)
