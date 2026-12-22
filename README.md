@@ -79,7 +79,9 @@ dernière image en remontant ce mouvement (moyenne de 3 x 3 pixels) ; sous 0,5 m
 pour la persistance et 0,01 pour AROME-OM horaire ; au-delà, 0,05 : rien n'est annoncé après 30 min. Le code a été rejoué sur les
 140 images du banc : même verdict pluie/sec que le banc sur 99,97 % des pas, même score (CSI 0,32 contre 0,33 aux communes et
 stations). Aucune requête de plus à Météo-France. `METEO_RADAR_NOWCAST_AREAS` (défaut `antilles`, vide = coupé) ; santé :
-`vigie-radar-nowcast-antilles` dans `/v1/health`.
+`vigie-radar-nowcast-antilles` dans `/v1/health`. `METEO_RADAR_NOWCAST_BLUR` (défaut `false`) remplace la moyenne de 3 x 3 pixels par une
+moyenne pondérée de plus en plus large (écart-type de 1 km à +5 min, 4 km à +30 min) : gain mesuré sur les images de métropole de
+MeteoNet (test de 2018, CSI 0,664 → 0,679 à 0,5 mm/h et 0,517 → 0,542 à 2 mm/h), pas encore mesuré aux Antilles, donc coupé.
 
 ### Radar hors de France (OPERA, GeoMet)
 

@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 from app.collectors.radar import RadarCollector, RadarStore
 from app.config import Settings
 from app.main import create_app
-from app.radar_grid import ANTILLES, METROPOLE, NODATA
+from app.radar_grid import ANTILLES, METROPOLE, NODATA, UNDETECT
 from app.radar_nowcast import (
     FRESH_WITHIN_S,
     ISLANDS,
@@ -26,6 +26,7 @@ from app.radar_nowcast import (
     MIN_MM_H,
     NowcastStore,
     OutsideError,
+    mean_blurred,
     pixel,
     speed_and_origin,
     window_of,
@@ -155,6 +156,31 @@ def test_no_radar_coverage_is_unknown_not_dry(tmp_path: Path) -> None:
     store.add(T0, data, now=T0)
     point = store.forecast(*SAINTE_ANNE, now=T0 + 60)
     assert point is not None and point.rates_mm_h == [None] * 6
+
+
+def test_the_blur_widens_with_time_and_is_off_by_default(tmp_path: Path) -> None:
+    plain, blurred = NowcastStore(tmp_path / "a"), NowcastStore(tmp_path / "b", blur=True)
+    assert plain.blur is False and Settings().radar_nowcast_blur is False
+    fill(plain, T0)
+    fill(blurred, T0)
+    sharp = plain.forecast(*MARTINIQUE, now=T0 + 60).rates_mm_h
+    soft = blurred.forecast(*MARTINIQUE, now=T0 + 60).rates_mm_h
+    assert len(soft) == len(sharp) == 6
+    assert max(sharp) == pytest.approx(MM_H, abs=0.1)
+    assert 0.5 <= max(soft) < max(sharp)  # a cell 6 km wide spreads over the disc
+
+
+def test_the_blurred_mean_keeps_a_flat_rain_and_the_limits_of_the_coverage() -> None:
+    flat = np.full((200, 200), acrr(6.0), dtype=np.uint16)
+    assert mean_blurred(flat, 100.2, 99.7, 1.0) == mean_blurred(flat, 100.2, 99.7, 4.0) == pytest.approx(6.0, abs=0.01)
+    assert mean_blurred(flat, -1.0, 50.0, 2.0) is None
+    assert mean_blurred(flat, 1.0, 1.0, 4.0) is None  # a corner: three quarters of the disc are out of the window
+    hole = flat.copy()
+    hole[:, :104] = NODATA
+    assert mean_blurred(hole, 100.0, 100.0, 4.0) is None  # less than half
+    assert mean_blurred(hole, 100.0, 110.0, 4.0) == pytest.approx(6.0, abs=0.01)  # the holes are not dry pixels
+    hole[:, 104:] = UNDETECT
+    assert mean_blurred(hole, 100.0, 110.0, 4.0) == 0.0
 
 
 def test_an_old_image_forecasts_nothing(tmp_path: Path) -> None:

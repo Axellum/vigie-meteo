@@ -51,6 +51,9 @@ SQUARE_KM = 256
 # forecast_dense: largest gap (px of 1 km a minute; 0.3 = 18 km/h) between its wet-mean vector and the rigid one, or half
 # the rigid speed when that is more.
 DENSE_AGREE_PX_MIN = 0.3
+# Growing blur (`NowcastStore.blur`, off by default): standard deviation (km) of the weights around the traced point, one value
+# a step. Where the showers will be is less and less certain, so the rain is averaged over a wider and wider disc.
+BLUR_KM = (1.0, 1.6, 2.2, 2.8, 3.4, 4.0)
 MARGIN_DEG = 0.05  # les points servis : la boîte de l'île du banc, élargie de 5 km
 
 WET_LOG = math.log10(0.5 / 0.1)  # 0,5 mm/h dans le champ du mouvement
@@ -230,8 +233,9 @@ class NowcastStore:
     Écrit par le processus qui télécharge (sous le verrou du collecteur), lu par les deux processus de la passerelle : tout
     passe par le disque (écriture atomique), rien n'est gardé d'un run à l'autre en mémoire."""
 
-    def __init__(self, directory: str | Path, area: RadarArea = ANTILLES) -> None:
+    def __init__(self, directory: str | Path, area: RadarArea = ANTILLES, blur: bool = False) -> None:
         self.directory = Path(directory)
+        self.blur = blur
         self.area = area
         self.islands = ISLANDS[area.slug]
         self.window = window_of(area, self.islands)
@@ -370,9 +374,9 @@ class NowcastStore:
         vec = moved[island.name]["vec"]
         vr, vc = 2.0 * vec[0], 2.0 * vec[1]  # px de 500 m par minute
         rates: list[float | None] = []
-        for _ in range(STEPS):
+        for k in range(STEPS):
             r, c = r - vr * 5.0, c - vc * 5.0  # trajectoire remontée : la pluie de t + L vient de x - v L
-            rates.append(mean_3x3(window, r, c))
+            rates.append(mean_blurred(window, r, c, BLUR_KM[k]) if self.blur else mean_3x3(window, r, c))
         return PointForecast(island.name, epoch, rates, moved[island.name]["state"], list(vec))
 
     def interpolate_1min(
@@ -476,6 +480,28 @@ def acrr_1km_mm_h(window: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     mm_1km = mm_h[:h, :w].reshape(h // 2, 2, w // 2, 2).mean(axis=(1, 3)).astype(np.float32)
     valid_1km = valid[:h, :w].reshape(h // 2, 2, w // 2, 2).all(axis=(1, 3))
     return mm_1km, valid_1km
+
+
+def mean_blurred(window: np.ndarray, r: float, c: float, sigma_km: float) -> float | None:
+    """The rain rate (mm/h) around (r, c), averaged with Gaussian weights of `sigma_km` cut at 3 standard deviations, 0 under
+    `MIN_MM_H`. The rules of `mean_3x3` for the rest: None out of the window, or with less than half of the weight covered."""
+    i, j = math.floor(r), math.floor(c)
+    if i < 0 or j < 0 or i >= window.shape[0] or j >= window.shape[1]:
+        return None
+    sigma = sigma_km * 1000.0 / PIXEL_M
+    n = math.ceil(3 * sigma)
+    top, left = max(0, i - n), max(0, j - n)
+    block = window[top : i + n + 1, left : j + n + 1]
+    rows = np.arange(top, top + block.shape[0]) + 0.5 - r
+    cols = np.arange(left, left + block.shape[1]) + 0.5 - c
+    weights = np.exp(-(rows[:, None] ** 2 + cols[None, :] ** 2) / (2 * sigma**2))
+    valid = block != NODATA
+    covered = float(weights[valid].sum())
+    if covered < 0.5 * 2 * math.pi * sigma**2:  # half of the whole disc: what is out of the window is not covered either
+        return None
+    values = np.where(block >= UNDETECT, 0, block).astype(np.float64)
+    mm_h = float((values * weights)[valid].sum()) / covered * 0.12
+    return round(mm_h, 2) if mm_h >= MIN_MM_H else 0.0
 
 
 def mean_3x3(window: np.ndarray, r: float, c: float) -> float | None:
