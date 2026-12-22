@@ -8,6 +8,7 @@ import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -15,10 +16,13 @@ import pytest
 from app import computed_tiles, main
 from app.collectors.radar import RadarStore
 from app.computed_tiles import PairQueue
+from app.config import Settings
+from app.main import METROPOLE_BOX, ComputedAhead
 from app.radar_grid import METROPOLE, MIN_ZOOM, TRANSPARENT_TILE, Points, RadarFrame, _tile_lonlat_1d, tile_png
 from app.radar_merge import COVERAGE_FILE, save_covered
 from app.radar_motion import MotionField, MotionStore, _NodePoints, _nodes, computed_tile_png
 from app.radar_world import EUROPE, NORTH_AMERICA
+from app.tile_store import Prerenderer, TileStore, tile_range
 from tests.test_radar import EPOCH
 from tests.test_radar_merge import api_client, france_frame, tile_of, western_coverage
 from tests.test_radar_motion import CENTRE, STEP, address, reader, shower
@@ -280,3 +284,87 @@ def test_an_image_being_read_is_purged_later(tmp_path: Path, monkeypatch: pytest
         windows.setattr(Path, "unlink", busy)
         assert store.purge(EPOCH + 60) == 0 and store.epochs() == [EPOCH]
     assert store.purge(EPOCH + 60) == 1 and store.epochs() == []
+
+
+def ahead_of(client, max_zoom: int = 6) -> tuple[Any, ComputedAhead]:
+    """La mosaïque d'Europe avec deux images, et la demande de dessiner d'avance la boîte de la métropole."""
+    europe_with_two_images(client)
+    return client.app.state.radar_views["europe"], ComputedAhead("europe", METROPOLE_BOX, max_zoom)
+
+
+def prepared(client) -> list[Path]:
+    return sorted(Path(client.app.state.tiles.root).glob("radar/europe/*/computed/*/*/smooth/*/*/*.png"))
+
+
+def test_the_computed_tiles_of_the_metropole_are_drawn_ahead_as_on_demand(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    on_demand: dict[tuple[int, int, int, int], bytes] = {}
+    asked = [(epoch, z, x, y) for epoch in range(EPOCH + 60, EPOCH + STEP, 60) for z in (3, 6) for x, y in tile_range(METROPOLE_BOX, z)]
+    url = f"/v1/radar/europe/computed/{EPOCH}/{EPOCH + STEP}" + "/{}/{}/{}/{}.png?style=smooth"
+    with api_client(tmp_path / "a") as client:
+        europe_with_two_images(client)
+        on_demand = {key: client.get(url.format(*key)).content for key in asked}
+    assert any(png != TRANSPARENT_TILE for png in on_demand.values())
+    with api_client(tmp_path / "b") as client:
+        merged, ahead = ahead_of(client)
+        state = client.app.state
+        main.prepare_motion(state.prerenderer, state.radar_motions, merged, ahead)
+        state.prerenderer.wait()
+        # les quatre images de la paire, des zooms 3 à 6, sur la métropole seulement
+        assert len(prepared(client)) == 4 * sum(len(list(tile_range(METROPOLE_BOX, z))) for z in range(3, 7))
+        assert state.prerenderer.snapshot_last()["computed-europe"].name == f"{EPOCH}-{EPOCH + STEP}"
+        # servies sans rien dessiner ni lire, et les mêmes qu'à la demande
+        monkeypatch.setattr(state.radar_computing, "submit", lambda *_: pytest.fail("tuile dessinée"))
+        assert {key: client.get(url.format(*key)).content for key in asked} == on_demand
+
+
+def test_tiles_drawn_ahead_are_drawn_once_for_both_processes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with api_client(tmp_path) as client:
+        merged, ahead = ahead_of(client, 4)
+        state = client.app.state
+        main.prepare_motion(state.prerenderer, state.radar_motions, merged, ahead)
+        state.prerenderer.wait()
+        count = len(prepared(client))
+        assert count
+        other = Prerenderer(TileStore(state.tiles.directory))
+        monkeypatch.setattr(main, "load_computed_pair", lambda *_: pytest.fail("images lues"))
+        main.prepare_motion(other, MotionStore(), merged, ahead)
+        other.wait()
+        assert len(prepared(client)) == count and not other.snapshot_last()
+        other.close()
+
+
+def test_tiles_drawn_ahead_only_where_and_when_asked(tmp_path: Path) -> None:
+    with api_client(tmp_path) as client:
+        merged, _ = ahead_of(client)
+        state = client.app.state
+        for ahead in (None, ComputedAhead("france", METROPOLE_BOX, 6)):
+            main.prepare_motion(state.prerenderer, state.radar_motions, merged, ahead)
+            state.prerenderer.wait()
+            assert not prepared(client)
+        # le mouvement, lui, est toujours préparé
+        assert len(list(Path(state.tiles.root).glob("radar/europe/*/computed/*/motion.npz"))) == 1
+
+
+def test_the_metropole_is_drawn_ahead_where_it_is_looked_at_unless_switched_off(tmp_path: Path) -> None:
+    with api_client(tmp_path) as client:
+        merged = client.app.state.radar_views["europe"]
+        cfg = Settings(_env_file=None)
+        assert main.computed_ahead(cfg, merged) == ComputedAhead("europe", METROPOLE_BOX, 8)
+        assert main.computed_ahead(cfg, None) == ComputedAhead("france", METROPOLE_BOX, 8)
+        for off in ({"METEO_RADAR_COMPUTED_AHEAD_MAX_ZOOM": 0}, {"METEO_TILES_PRERENDER_MAX_ZOOM": 0}):
+            assert main.computed_ahead(Settings(_env_file=None, **off), merged) is None
+
+
+def test_images_purged_before_their_tiles_are_drawn_ahead_do_not_stop_the_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with api_client(tmp_path) as client:
+        merged, ahead = ahead_of(client, 4)
+        state = client.app.state
+        load = main.load_computed_pair
+        monkeypatch.setattr(main, "load_computed_pair", lambda *_: None)
+        main.prepare_motion(state.prerenderer, state.radar_motions, merged, ahead)
+        state.prerenderer.wait()
+        assert not prepared(client)
+        monkeypatch.setattr(main, "load_computed_pair", load)
+        main.prepare_motion(state.prerenderer, state.radar_motions, merged, ahead)
+        state.prerenderer.wait()
+        assert prepared(client)

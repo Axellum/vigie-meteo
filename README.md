@@ -140,8 +140,15 @@ Coût, même PC : 1,2 à 1,7 s par paire, préparé dans le fil de priorité bas
 processus confondus (`motion.lock` dans le dossier des tuiles) : il prend jusqu'à ~190 Mo. Une tuile est dessinée à la demande puis
 gardée : ~20 ms de processeur en Europe sur ce PC, vraies images (une tuile mesurée : ~7 ms). Un seul fil par processus les dessine, de
 priorité basse, une paire d'images à la fois (`app/computed_tiles.py`) : les tuiles d'une même paire partagent la lecture de ses images.
-Une tuile qui a attendu 6 s (Vigie abandonne à 8 s) répond 503 et n'est pas dessinée. Aucune tuile calculée n'est pré-rendue.
-`METEO_RADAR_COMPUTED=0` coupe tout.
+Une tuile qui a attendu 6 s (Vigie abandonne à 8 s) répond 503 et n'est pas dessinée. `METEO_RADAR_COMPUTED=0` coupe tout.
+
+Les tuiles calculées de la métropole sont dessinées d'avance, dans le rendu continu, des zooms 3 à 8 (`METEO_RADAR_COMPUTED_AHEAD_MAX_ZOOM`,
+0 = aucune) : à chaque nouvelle image, celles des minutes entre elle et la précédente, dans le même fil de priorité basse et par un seul des deux
+processus. Au zoom 8 un pixel vaut ~400 m, moins qu'une maille du radar : plus près, un client a intérêt à agrandir ces tuiles plutôt qu'à en demander
+d'autres. Ailleurs en Europe et sur les autres zones, elles restent dessinées à la première demande. Mesuré le 22/12/2026 sur 3 paires d'images d'un
+matin de pluie (PC de développement) : 696 tuiles, 13 à 14 s de processeur et ~3,9 Mo sur disque par image de 5 minutes, soit ~50 Mo pour l'heure
+gardée ; jusqu'au zoom 7, 212 tuiles, 4,5 s et ~1,4 Mo. Le pic de mémoire reste celui de la recherche du mouvement. Durée sur la machine de production :
+dans `tile_prerender` de `/v1/health` (`computed-europe`).
 
 ### Tuiles pluie dans l'heure (PIAF +1 h)
 
@@ -261,6 +268,7 @@ jusqu'au prochain démarrage du conteneur : pour une alerte, s'appuyer sur l'his
 | :--- | :--- | :--- |
 | `METEO_TILES_DIR` | `tiles/` à côté de la base | Tuiles PNG radar et PIAF sur disque (les deux processus) ; `METEO_TILE_CACHE_MB` n'est plus lu |
 | `METEO_TILES_PRERENDER_MAX_ZOOM` | `7` | Dernier zoom pré-rendu après chaque run PIAF et chaque image radar (à partir de 3) ; `0` coupe le pré-rendu |
+| `METEO_RADAR_COMPUTED_AHEAD_MAX_ZOOM` | `8` | Dernier zoom des tuiles calculées de la métropole dessinées d'avance ; `0` : à la première demande, comme ailleurs |
 | `METEOFRANCE_QUOTA_PER_MINUTE` | `45` | Requêtes par minute vers le portail Météo-France, tous produits et processus ; `0` coupe le limiteur |
 | `METEOFRANCE_QUOTA_RESERVE` | `15` | Places gardées à PIAF, au radar, à DPClim et aux forêts (les produits « en gros » n'ont que `limite - réserve`) |
 | `METEOFRANCE_QUOTA_MIN_GAP_MS` | `250` | Écart minimal entre deux requêtes vers le portail |

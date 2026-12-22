@@ -180,12 +180,14 @@ class TileStore:
         layers: list[tuple[Path, Callable[[int, int, int], bytes]]],
         bounds: Bounds,
         stop: threading.Event | None = None,
+        max_zoom: int | None = None,
     ) -> PrerenderStats | None:
-        """Dessine les zooms `MIN_ZOOM`..`prerender_max_zoom` de chaque couche (dossier, fonction de dessin) dans la boîte.
+        """Dessine les zooms `MIN_ZOOM`..`max_zoom` (défaut `prerender_max_zoom`) de chaque couche (dossier, fonction de dessin) dans la boîte.
 
         Un seul processus travaille sur un dossier (verrou de fichier sans attente) ; None si l'autre le fait, si le dossier
         est déjà complet (`.done`) ou si `stop` est posé. Les tuiles déjà sur disque (dessinées à la demande) sont gardées."""
-        if not self.enabled or self.prerender_max_zoom < MIN_ZOOM:
+        top = self.prerender_max_zoom if max_zoom is None else max_zoom
+        if not self.enabled or top < MIN_ZOOM:
             return None
         try:
             base.mkdir(parents=True, exist_ok=True)
@@ -204,7 +206,7 @@ class TileStore:
                 stats = PrerenderStats()
                 started = time.perf_counter()
                 for directory, draw in layers:
-                    for z in range(MIN_ZOOM, self.prerender_max_zoom + 1):
+                    for z in range(MIN_ZOOM, top + 1):
                         for x, y in tile_range(bounds, z):
                             if stop is not None and stop.is_set():
                                 return None
@@ -361,6 +363,24 @@ class Prerenderer:
             self.store.drop_radar_frames(area, keep)
 
         self._submit(f"radar {area} {epoch}", job)
+
+    def computed_images(
+        self,
+        area: str,
+        start: tuple[int, int],
+        end: tuple[int, int],
+        images: list[tuple[int, Callable[[int, int, int], bytes]]],
+        bounds: Bounds,
+        max_zoom: int,
+        style: TileStyle = "classes",
+    ) -> None:
+        """Les tuiles des images calculées (époque, fonction de dessin) entre deux images `(époque, tampon)`, dans la boîte. À appeler depuis
+        un travail de ce fil (`submit`) : elles partent avec le dossier de la seconde image."""
+        base = self.store.radar_computed_dir(area, start, end)
+        if base is None:
+            return
+        layers = [(self.store.style_dir(base / str(epoch), style), draw) for epoch, draw in images]
+        self._report(f"computed-{area}", f"{start[0]}-{end[0]}", self.store.prerender(base, layers, bounds, self._stop, max_zoom))
 
     def wait(self, timeout: float = 30.0) -> None:
         """Attend la fin des pré-rendus en cours (tests)."""

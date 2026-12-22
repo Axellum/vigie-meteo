@@ -187,7 +187,7 @@ def test_the_motion_is_prepared_when_an_image_comes(tmp_path: Path) -> None:
         for k in range(2):
             frame = RadarFrame(end=END + timedelta(minutes=5 * k), classes=np.roll(classes, 8 * k, axis=1), area=area)
             store.save(frame)
-            after_new_frame(lambda f, _s: seen.append(f.epoch), state.prerenderer, state.radar_motions, [state.radar_views["reunion"]], frame, 1)
+            after_new_frame(lambda f, _s: seen.append(f.epoch), state.prerenderer, state.radar_motions, [state.radar_views["reunion"]], None, frame, 1)
         state.prerenderer.wait()
         assert seen == [EPOCH, EPOCH + STEP]
         assert len(list(Path(state.tiles.root).glob("radar/reunion/*/computed/*/motion.npz"))) == 1
