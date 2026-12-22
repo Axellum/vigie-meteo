@@ -232,14 +232,20 @@ class RadarFrame:
             raise ValueError("facteur de réduction inconnu")
         with self._pools_lock:
             if factor not in self._pools:
-                rows, cols = self.codes.shape
-                padded_rows, padded_cols = -(-rows // factor) * factor, -(-cols // factor) * factor
                 image = self.codes
-                if (padded_rows, padded_cols) != (rows, cols):  # une grille qui n'est pas un multiple du facteur : bord complété de zéros
-                    image = np.zeros((padded_rows, padded_cols), dtype=np.uint8)
-                    image[:rows, :cols] = self.codes
-                self._pools[factor] = image.reshape(padded_rows // factor, factor, padded_cols // factor, factor).max(axis=(1, 3))
+                for _ in range(factor.bit_length() - 1):  # moitié par moitié : le même maximum, quatre à dix fois plus vite qu'en une fois
+                    image = _halved(image)
+                self._pools[factor] = image
             return self._pools[factor]
+
+
+def _halved(image: np.ndarray) -> np.ndarray:
+    """Le maximum de chaque bloc de 2 x 2 ; une grille de côté impair est complétée de zéros."""
+    rows, cols = image.shape
+    if rows % 2 or cols % 2:
+        image = np.pad(image, ((0, rows % 2), (0, cols % 2)))
+    pairs = np.maximum(image[0::2], image[1::2])
+    return np.maximum(pairs[:, 0::2], pairs[:, 1::2])
 
 
 def _text(value: object) -> str:
@@ -663,6 +669,24 @@ def _positions(area: RadarArea, lon_grid: np.ndarray, lat_grid: np.ndarray) -> t
     return px, py
 
 
+class Points:
+    """Une grille de points (les pixels d'une tuile) ; leur position dans le repère d'une zone n'est calculée qu'une fois."""
+
+    def __init__(self, lon_grid: np.ndarray, lat_grid: np.ndarray) -> None:
+        self.lon = lon_grid
+        self.lat = lat_grid
+        self._held: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+
+    def on(self, area: RadarArea) -> tuple[np.ndarray, np.ndarray]:
+        held = self._held.get(area.slug)
+        if held is None:
+            held = self._held[area.slug] = self._project(area)
+        return held
+
+    def _project(self, area: RadarArea) -> tuple[np.ndarray, np.ndarray]:
+        return _positions(area, self.lon, self.lat)
+
+
 def _sample_pooled(frame: RadarFrame, factor: int, px: np.ndarray, py: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Les codes de l'image réduite aux points donnés, et où ces points tombent dans la grille."""
     area = frame.area
@@ -692,23 +716,30 @@ def sample_classes(frame: RadarFrame, z: int, lon_grid: np.ndarray, lat_grid: np
 
 
 def sample_smooth(frame: RadarFrame, z: int, lon_grid: np.ndarray, lat_grid: np.ndarray) -> SmoothSample:
-    """Comme `sample_classes`, pour le rendu continu : mêmes pixels mouillés, intensité à 3 % près au lieu de la classe.
+    """Comme `sample_classes`, pour le rendu continu : mêmes pixels mouillés, intensité à 3 % près au lieu de la classe."""
+    return sample_both(frame, z, Points(lon_grid, lat_grid))[1]
+
+
+def sample_both(frame: RadarFrame, z: int, points: Points) -> tuple[np.ndarray, SmoothSample]:
+    """Les classes de `sample_classes` et le rendu continu aux mêmes points, en une seule lecture de l'image.
 
     Une image réduite n'est pas interpolée : un pixel d'écran y vaut déjà un à deux blocs, et la moyenne de blocs voisins
     étalerait la pluie ou affaiblirait les averses. Elle gagne seulement les couleurs intermédiaires."""
     area = frame.area
-    px, py = _positions(area, lon_grid, lat_grid)
+    px, py = points.on(area)
     factor = pool_factor(z, area.ref_lat, area.pixel_m)
     if factor != 1:
         codes, inside = _sample_pooled(frame, factor, px, py)
-        return SmoothSample(codes, None, inside)
+        return CODE_TO_CLASS[codes], SmoothSample(codes, None, inside)
     class_log, code_log, inside = _interpolate(
         frame.codes, area, px, py, to_class=CODE_TO_CLASS, to_log=CODE_TO_LOG, preserve_peaks=z >= 7, pixel_grid=z >= 7
     )
     if class_log is None or code_log is None:
-        return SmoothSample(np.zeros(px.shape, dtype=np.uint8), None, inside)
+        dry = np.zeros(px.shape, dtype=np.uint8)
+        return dry, SmoothSample(dry, None, inside)
+    classes = np.searchsorted(_LOG_THRESHOLDS, class_log, side="right").astype(np.uint8)
     codes = smooth_codes(code_log, class_log >= _LOG_THRESHOLDS[0])
-    return SmoothSample(_on_grid(codes, inside), _on_grid(edge_of(class_log), inside), inside)
+    return _on_grid(classes, inside), SmoothSample(_on_grid(codes, inside), _on_grid(edge_of(class_log), inside), inside)
 
 
 def tile_png(frame: RadarFrame, z: int, x: int, y: int, style: TileStyle = "classes") -> bytes:

@@ -46,12 +46,13 @@ import numpy as np
 from app.radar_grid import (
     METROPOLE,
     TRANSPARENT_TILE,
+    Points,
     RadarFrame,
     SmoothSample,
     _tile_lonlat_1d,
     encode_png,
+    sample_both,
     sample_classes,
-    sample_smooth,
 )
 from app.radar_scale import CLASS_START, CODES, EDGE_FULL, TileStyle
 
@@ -125,15 +126,14 @@ class FranceCoverage:
         weight = np.rint(255.0 * np.clip((share - FEATHER_FROM) / (FEATHER_TO - FEATHER_FROM), 0.0, 1.0)).astype(np.uint8)
         return cls(covered=coarse, weight=weight)
 
-    def sample(self, lon_grid: np.ndarray, lat_grid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def sample(self, points: Points) -> tuple[np.ndarray, np.ndarray]:
         """(poids de 0 à 1, couvert) aux points donnés ; 0 et faux hors de la grille de la lame d'eau."""
-        px, py = METROPOLE.project(lat_grid, lon_grid)
-        target_shape = np.broadcast_shapes(lat_grid.shape, lon_grid.shape)
+        px, py = points.on(METROPOLE)
         col = np.floor(px / COVERAGE_CELL_M).astype(np.int64)
         row = np.floor((METROPOLE.top_m - py) / COVERAGE_CELL_M).astype(np.int64)
         inside = (col >= 0) & (col < self.weight.shape[1]) & (row >= 0) & (row < self.weight.shape[0])
-        weight = np.zeros(target_shape, dtype=np.float32)
-        covered = np.zeros(target_shape, dtype=bool)
+        weight = np.zeros(px.shape, dtype=np.float32)
+        covered = np.zeros(px.shape, dtype=bool)
         weight[inside] = self.weight[row[inside], col[inside]] / 255.0
         covered[inside] = self.covered[row[inside], col[inside]]
         return weight, covered
@@ -165,54 +165,54 @@ def _classes_at(
     opera = shift_opera(opera)
     if france is None:
         return opera, bool(inside.any())
-    weight, covered = coverage.sample(lon_grid, lat_grid)
+    weight, covered = coverage.sample(Points(lon_grid, lat_grid))
     if not weight.any():
         return opera, bool(inside.any())
     mesure, in_france = sample_classes(france, z, lon_grid, lat_grid)
     # Là où la lame d'eau n'a pas de mesure, sa « classe » est celle d'OPERA : le mélange du bord n'y trouve que de la pluie OPERA.
-    source = np.where(covered & in_france, mesure, opera).astype(np.float32)
-    mixed = np.rint(weight * source + (1.0 - weight) * opera.astype(np.float32)).astype(np.uint8)
-    return mixed, bool(inside.any() or in_france.any())
+    return _blend(weight, covered & in_france, mesure, opera), bool(inside.any() or in_france.any())
+
+
+def _blend(weight: np.ndarray, use: np.ndarray, mesure: np.ndarray, opera: np.ndarray) -> np.ndarray:
+    """La lame d'eau à hauteur de son poids, OPERA pour le reste et partout hors de `use`."""
+    source = np.where(use, mesure, opera).astype(np.float32)
+    return np.rint(weight * source + (1.0 - weight) * opera.astype(np.float32)).astype(np.uint8)
 
 
 def merged_smooth(
     europe: RadarFrame | None, france: RadarFrame | None, coverage: FranceCoverage | None, z: int, x: int, y: int
 ) -> SmoothSample:
     """La tuile fusionnée du rendu continu : le même mélange que `merged_classes`, sur les codes, et les mêmes pixels mouillés."""
-    return smooth_at(europe, france, coverage, z, *_tile_lonlat_1d(z, x, y))
+    return smooth_at(europe, france, coverage, z, Points(*_tile_lonlat_1d(z, x, y)))
 
 
 def smooth_at(
-    europe: RadarFrame | None,
-    france: RadarFrame | None,
-    coverage: FranceCoverage | None,
-    z: int,
-    lon_grid: np.ndarray,
-    lat_grid: np.ndarray,
+    europe: RadarFrame | None, france: RadarFrame | None, coverage: FranceCoverage | None, z: int, points: Points
 ) -> SmoothSample:
-    """`merged_smooth` aux points donnés (une grille de pixels d'écran, décalée ou non)."""
+    """`merged_smooth` aux points donnés (une grille de pixels d'écran, décalée ou non). Chaque image n'est lue qu'une fois : les
+    classes, qui décident des pixels mouillés comme dans `_classes_at`, et les codes viennent de la même lecture."""
     single = france if europe is None else europe
     if single is None:
         return SmoothSample(np.zeros((256, 256), dtype=np.uint8), None, np.zeros((256, 256), dtype=bool))
     if europe is None or coverage is None:
-        return sample_smooth(single, z, lon_grid, lat_grid)
-    classes, _ = _classes_at(europe, france, coverage, z, lon_grid, lat_grid)
-    wet = classes > 0
-    if not wet.any():
-        return SmoothSample(np.zeros_like(classes), None, wet)
-    opera = sample_smooth(europe, z, lon_grid, lat_grid)
+        return sample_both(single, z, points)[1]
+    classes, opera = sample_both(europe, z, points)
+    classes = shift_opera(classes)
     codes = _SHIFTED_CODES[opera.codes]
     edge = None if opera.edge is None else _SHIFTED_EDGE[codes]
     inside = opera.inside
     if france is not None:
-        weight, covered = coverage.sample(lon_grid, lat_grid)
+        weight, covered = coverage.sample(points)
         if weight.any():
-            mesure = sample_smooth(france, z, lon_grid, lat_grid)
+            measured, mesure = sample_both(france, z, points)
             use = covered & mesure.inside
-            source = np.where(use, mesure.codes, codes).astype(np.float32)
-            codes = np.rint(weight * source + (1.0 - weight) * codes.astype(np.float32)).astype(np.uint8)
+            classes = _blend(weight, use, measured, classes)
+            codes = _blend(weight, use, mesure.codes, codes)
             edge = _merged_edge(np.where(use, weight, 0.0), mesure.edge, edge)
             inside = inside | mesure.inside
+    wet = classes > 0
+    if not wet.any():
+        return SmoothSample(np.zeros_like(classes), None, wet)
     return SmoothSample(np.where(wet, np.maximum(codes, 1), 0).astype(np.uint8), edge, inside)
 
 
@@ -262,9 +262,9 @@ class MergedFrame:
     def tile(self, z: int, x: int, y: int, style: TileStyle = "classes") -> bytes:
         return merged_tile_png(self.europe, self.france, self.coverage, z, x, y, style)
 
-    def sample(self, z: int, lon_grid: np.ndarray, lat_grid: np.ndarray) -> SmoothSample:
+    def sample(self, z: int, points: Points) -> SmoothSample:
         """L'image fusionnée aux points donnés, dans le rendu continu."""
-        return smooth_at(self.europe, self.france, self.coverage, z, lon_grid, lat_grid)
+        return smooth_at(self.europe, self.france, self.coverage, z, points)
 
 
 class MergedEurope:
@@ -429,6 +429,18 @@ class MergedEurope:
     def resolve_served(self, epoch: int, want_complete: int | None = None) -> MergedFrame | None:
         """Snapshot atomique d'une image actuellement listée par `epochs()` (None sinon : 404 sur la route HTTP)."""
         return self._snapshot(epoch, require_listed=True, want_complete=want_complete)
+
+    def complete_stamp(self, epoch: int) -> int | None:
+        """La clé de cache de l'image complète (celle de `resolve_served(epoch, 1)`) sans décoder les images : pour lire une tuile déjà
+        sur disque. L'appelant sait que l'image est listée ; None si OPERA n'a rien à cette date."""
+        with self._lock:
+            ee = self._europe_epoch(epoch)
+            europe_stamp = self.europe.store.stamp(ee) if ee is not None else None
+            if europe_stamp is None:
+                return None
+            fe = self._france_epoch(epoch)
+            france_stamp = self.france.store.stamp(fe) if fe is not None else None
+            return combined_stamp(1, europe_stamp, fe if france_stamp is not None else None, france_stamp, self.coverage() is not None)
 
     def stamp(self, epoch: int) -> int | None:
         """La clé de cache des tuiles de cette image, ou None si aucune des deux sources ne l'a en état décodable."""
