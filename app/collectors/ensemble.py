@@ -54,7 +54,7 @@ import re
 import shutil
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -303,25 +303,6 @@ class ProbabilityStore:
         return removed
 
 
-@contextlib.contextmanager
-def _exclusive(directory: Path) -> Iterator[bool]:
-    """Verrou de fichier sans attente : vrai si ce processus l'a, faux si l'autre télécharge déjà."""
-    if fcntl is None:
-        yield True
-        return
-    directory.mkdir(parents=True, exist_ok=True)
-    with open(directory / ".lock", "w") as handle:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
-
-
 READER_LOCK = ".reader"  # le verrou du processus lecteur d'un dossier ; `.lock` reste celui d'un essai
 _reader_handles: dict[str, IO[str]] = {}  # les dossiers dont ce processus est le lecteur : verrous gardés tant qu'il vit
 _reader_guard = threading.Lock()
@@ -373,7 +354,6 @@ class _EnsembleCollector:
         self._per_minute = per_minute
         self._delay_minutes = delay_minutes
         self._fresh_s = 60.0 * fresh_minutes  # au-delà, un run commencé n'est plus fini : on passe au plus récent
-        self.last_success_at: float | None = None
         self.last_error: str | None = None
         self._retry_at = 0.0  # pas d'essai avant cette heure
         self._pace_lock = asyncio.Lock()
@@ -608,7 +588,6 @@ class _EnsembleCollector:
             await asyncio.to_thread(self.store.save, loaded)
             await asyncio.to_thread(self.store.drop_pieces, int(run.timestamp()))
             await asyncio.to_thread(self.store.purge)
-            self.last_success_at = now
             self.last_error = None
             return True
         return False

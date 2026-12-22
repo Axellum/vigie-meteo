@@ -329,7 +329,7 @@ async def test_refresh_downloads_a_new_image_once_and_only_when_due(tmp_path: Pa
 
     collector = make_collector(tmp_path, handler)
     assert await collector.refresh(now=EPOCH + 150) is True
-    assert collector.store.epochs() == [EPOCH] and collector.last_success_at == EPOCH + 150
+    assert collector.store.epochs() == [EPOCH] and collector.last_error is None
     assert len(calls) == 2
     # le pas suivant n'est pas encore publié : ni le document ni le fichier ne sont redemandés avant l'heure
     assert await collector.refresh(now=EPOCH + 200) is False

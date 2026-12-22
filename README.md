@@ -10,7 +10,7 @@ C'est la source météo interne de [Vigie](https://github.com/Axellum/vigie-api)
 
 ## Standards et normes appliqués
 - **OpenAPI 3.1** (`/docs`, `/redoc`, `/openapi.json`)
-- **RFC 9457** (`application/problem+json` pour toutes les erreurs HTTP)
+- **RFC 9457** (`application/problem+json`) pour les erreurs levées par les routes ; une adresse inconnue garde la réponse de FastAPI
 - **WMO 4677** (codes météo normalisés) & **ISO-8601 UTC**
 - **Aucune donnée inventée** : une information absente ou indisponible vaut `null`.
 
@@ -21,7 +21,7 @@ C'est la source météo interne de [Vigie](https://github.com/Axellum/vigie-api)
 | `GET /v1/weather?lat=48.85&lon=2.35` | Endpoint unifié (actuel, pluie 1h, horaire fusionné, journalier) |
 | `GET /v1/compact?lat=48.85&lon=2.35` | Payload condensé (< 4 Ko) pour ESP32 / LVGL / écrans domotiques |
 | `GET /v1/rain-nowcast?lat=48.85&lon=2.35` | Pluie dans l'heure PIAF (tranches de 5 min datées de leur fin ; repli AROME HD 15 min) : lue par Vigie |
-| `GET /v1/rain-nowcast/frames` | Échéances (+5 à +60 min, pas de 5 min) du run PIAF déjà en mémoire : heure du run, boîte France, légende et chemin des tuiles (503 sans run chargé) |
+| `GET /v1/rain-nowcast/frames` | Échéances du run PIAF (pas de 5 min, jusqu'à +60 min par défaut, +90 min avec `METEO_PIAF_STEPS=18`) déjà en mémoire : heure du run, boîte France, légende et chemin des tuiles (503 sans run chargé) |
 | `GET /v1/rain-nowcast/tiles/{epoch}/{z}/{x}/{y}.png` | Tuile PNG 256 px (Web Mercator, zooms 3 à 10) d'une échéance PIAF en mémoire, même palette que le radar (et même `?style=smooth`), transparente sans pluie ; `?run=` (le run lu dans `tile_path`) : immuable seulement si c'est le run qui l'a dessinée, sinon gardée 60 s, run dessiné dans `X-Piaf-Run` ; 404 hors run ou hors zooms, 503 sans run chargé |
 | `GET /v1/forecast?...` | Proxy 100 % compatible avec la signature Open-Meteo ; avec `models=meteofrance_seamless` : AROME HD, AROME 2,5 km puis ARPEGE Europe, variable par variable (lu par Vigie pour la météo de la France) ; en-têtes `X-Cache-Status` (`fresh`, ou `stale` seulement si `METEO_PROXY_FORECAST_TTL_SECONDS` > 0), `X-Cache-Age` et `Cache-Control` (temps restant du cache ; `public, max-age=0` sans cache) |
 | `GET /v1/shortterm?lat=48.85&lon=2.35` | Grêle, rafales, visibilité, type et cumul (mm) de précipitation des prochaines heures (jusqu'à 6 h, pas de 15 min) du modèle AROME-PI de Météo-France : une carte de la France par run en mémoire, 404 hors de la métropole et de la Corse, 503 sans run récent : lue par Vigie |
@@ -36,7 +36,9 @@ C'est la source météo interne de [Vigie](https://github.com/Axellum/vigie-api)
 | `GET /v1/radar/{area}/tiles/{epoch}/{z}/{x}/{y}.png` | La même chose pour une autre zone (outre-mer, `europe`, `north-america`, ou `france`) |
 | `GET /v1/radar/{area}/computed/{start}/{end}/{epoch}/{z}/{x}/{y}.png` | Tuile d'une image **calculée** (pas mesurée) entre deux images complètes qui se suivent, une par minute (`computed` dans la liste des images) ; `?style=smooth` ; en-tête `X-Radar-Computed: 1` ; voir « Images calculées entre deux mesures » |
 | `GET /v1/radar/antilles/nowcast?lat=&lon=` | Pluie des 30 prochaines minutes en un point de la Martinique ou de l'archipel de la Guadeloupe : la dernière image radar prolongée par le mouvement des averses, 6 pas de 5 min en mm/h (0 sous 0,5 mm/h, null hors couverture des radars), mouvement mesuré (`measured`, `kept`, `none`) ; 404 hors des îles servies, 503 sans image de moins de 15 min. Rien au-delà de 30 min |
-| `GET /v1/health` | État de la base SQLite et des circuits breakers |
+| `GET /v1/marine?...` | Proxy compatible Open-Meteo (vagues, courants et température de la mer), avec cache SQLite |
+| `GET /v1/health` | État de la base SQLite, des disjoncteurs et de chaque source, dernier pré-rendu des tuiles |
+| `GET /metrics` | Compteurs Prometheus, sans donnée personnelle |
 
 ### Cache SQLite : appels partagés et purge
 
@@ -154,9 +156,9 @@ matin de pluie (PC de développement) : 696 tuiles, 13 à 14 s de processeur et 
 gardée ; jusqu'au zoom 7, 212 tuiles, 4,5 s et ~1,4 Mo. Le pic de mémoire reste celui de la recherche du mouvement. Durée sur la machine de production :
 dans `tile_prerender` de `/v1/health` (`computed-europe`).
 
-### Tuiles pluie dans l'heure (PIAF +1 h)
+### Tuiles de la pluie prochaine (PIAF)
 
-Les routes `/v1/rain-nowcast/frames` et `/v1/rain-nowcast/tiles/{epoch}/{z}/{x}/{y}.png` réutilisent directement les grilles PIAF (`PiafRun`, pas de 5 min jusqu'à +60 min) déjà gardées en mémoire pour `/v1/rain-nowcast` : aucune requête supplémentaire vers le portail Météo-France. Les deux processus de la passerelle (`uvicorn --workers 2`) ont chacun leur carte en mémoire mais **ne téléchargent un run qu'une fois** : un verrou de fichier fait télécharger l'un des deux, qui range le run dans `piaf/` à côté de la base (`app/piaf_store.py`, un `.npz` compressé par run, les 2 derniers gardés, `METEO_PIAF_DIR` et `METEO_PIAF_KEEP_RUNS`), et l'autre le relit. Si ce dossier est inutilisable, chaque processus télécharge de son côté, comme avant. Les tuiles PNG 256 px (Web Mercator, zooms 3 à 10) sont pré-rendues après chaque run jusqu'au zoom 7 et rendues à la demande au-delà, gardées sur disque (`app/piaf_grid.py`, voir « Tuiles sur disque ») avec la même échelle d'intensité et la même palette que la mosaïque radar ; les deux routes répondent `503` tant qu'aucun run PIAF n'a été chargé en mémoire (sauf une tuile demandée avec `?run=` déjà sur disque).
+Les routes `/v1/rain-nowcast/frames` et `/v1/rain-nowcast/tiles/{epoch}/{z}/{x}/{y}.png` réutilisent directement les grilles PIAF (`PiafRun`, pas de 5 min, `METEO_PIAF_STEPS` échéances) déjà gardées en mémoire pour `/v1/rain-nowcast` : aucune requête supplémentaire vers le portail Météo-France. Les deux processus de la passerelle (`uvicorn --workers 2`) ont chacun leur carte en mémoire mais **ne téléchargent un run qu'une fois** : un verrou de fichier fait télécharger l'un des deux, qui range le run dans `piaf/` à côté de la base (`app/piaf_store.py`, un `.npz` compressé par run, les 2 derniers gardés, `METEO_PIAF_DIR` et `METEO_PIAF_KEEP_RUNS`), et l'autre le relit. Si ce dossier est inutilisable, chaque processus télécharge de son côté, comme avant. Les tuiles PNG 256 px (Web Mercator, zooms 3 à 10) sont pré-rendues après chaque run jusqu'au zoom 7 et rendues à la demande au-delà, gardées sur disque (`app/piaf_grid.py`, voir « Tuiles sur disque ») avec la même échelle d'intensité et la même palette que la mosaïque radar ; les deux routes répondent `503` tant qu'aucun run PIAF n'a été chargé en mémoire (sauf une tuile demandée avec `?run=` déjà sur disque).
 Source : Météo-France, prévision immédiate PIAF (`portail-api.meteofrance.fr`) ; crédit dans `/v1/rain-nowcast/frames`.
 
 ### AROME-PI (grêle, rafales, visibilité, type de précipitation)
@@ -271,7 +273,8 @@ jusqu'au prochain démarrage du conteneur : pour une alerte, s'appuyer sur l'his
 | Variable | Défaut | Rôle |
 | :--- | :--- | :--- |
 | `METEO_TILES_DIR` | `tiles/` à côté de la base | Tuiles PNG radar et PIAF sur disque (les deux processus) ; `METEO_TILE_CACHE_MB` n'est plus lu |
-| `METEO_TILES_PRERENDER_MAX_ZOOM` | `7` | Dernier zoom pré-rendu après chaque run PIAF et chaque image radar (à partir de 3) ; `0` coupe le pré-rendu |
+| `METEO_TILES_PRERENDER_MAX_ZOOM` | `7` | Dernier zoom pré-rendu après chaque run PIAF et chaque image radar (à partir de 3) ; `0` à `2` coupent le pré-rendu |
+| `METEO_LOG_LEVEL` | `INFO` | Niveau du journal de la passerelle (`WARNING` : les pannes seulement) |
 | `METEO_RADAR_COMPUTED_AHEAD_MAX_ZOOM` | `8` | Dernier zoom des tuiles calculées de la métropole dessinées d'avance ; `0` : à la première demande, comme ailleurs |
 | `METEOFRANCE_QUOTA_PER_MINUTE` | `45` | Requêtes par minute vers le portail Météo-France, tous produits et processus ; `0` coupe le limiteur |
 | `METEOFRANCE_QUOTA_RESERVE` | `15` | Places gardées à PIAF, au radar, à DPClim et aux forêts (les produits « en gros » n'ont que `limite - réserve`) |
@@ -279,6 +282,9 @@ jusqu'au prochain démarrage du conteneur : pour une alerte, s'appuyer sur l'his
 | `METEOFRANCE_QUOTA_PATH` | `meteofrance_quota.db` à côté de la base | Fichier du quota partagé |
 | `METEO_PROXY_FORECAST_TTL_SECONDS` | `0` | Durée du cache SQLite de `/v1/forecast` : `0` = ni lecture ni écriture, jamais de réponse périmée (503 si Open-Meteo ne répond pas) ; `90` = l'ancien cache, avec la réponse périmée servie en panne |
 | `METEO_PIAF_STEPS` | `12` dans le code, **18 en service** | Échéances PIAF lues par run (pas de 5 min : 12 = +1 h, 18 = +1 h 30) ; le service le fixe à 18 (environnement du déploiement) |
+
+Les autres réglages (adresses, âges maximaux, zones, activation de chaque source) ont leur défaut et leur commentaire dans
+[`app/config.py`](app/config.py).
 
 Le défaut du code (12) n'est pas changé : le service tourne avec `METEO_PIAF_STEPS=18`, ce qui fait 18 cartes téléchargées par run PIAF au lieu de 12.
 
@@ -295,10 +301,10 @@ Le défaut du code (12) n'est pas changé : le service tourne avec `METEO_PIAF_S
 1. Ouvrir les ports `80` et `443` dans la *Security List* OCI.
 2. Sur la VM Ubuntu/Debian ARM64 :
    ```bash
-   git clone <votre-repo> meteo_france_api
+   git clone https://github.com/Axellum/vigie-meteo meteo_france_api
    cd meteo_france_api/deploy/oracle
    chmod +x setup.sh && ./setup.sh
-   # Configure .env (METEOFRANCE_API_KEY; METEO_API_KEY is optional/opt-in) and Caddyfile (domain name)
+   # Configure .env (METEOFRANCE_API_KEY; METEO_API_KEY is optional/opt-in). Exposing it needs your own reverse proxy: `Caddyfile` is an example, this compose does not start it
    docker compose up -d --build
    ```
    > **Security & Port Binding**: Published ports in `deploy/oracle/docker-compose.yml` (`8080`, `8081`, `8000`) default to `127.0.0.1` (`METEO_BIND_IP` may be set in `.env` to a private WireGuard/bridge IP only if required by remote WireGuard/Podman consumers). `METEO_API_KEY` is **optional/opt-in**: leave it empty for local or private `vigie-api` usage (since `vigie-api` does not send `X-API-Key`), and set a strong key if exposing `meteo-api` publicly via Caddy or untrusted networks.

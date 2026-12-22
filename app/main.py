@@ -121,6 +121,17 @@ from app.tile_store import Prerenderer, TileStore
 log = logging.getLogger(__name__)
 
 
+def configure_logging(level: str) -> None:
+    """Le journal de la passerelle sur la sortie d'erreur, au niveau `METEO_LOG_LEVEL` : uvicorn ne règle que le sien, et Python
+    jetait sinon tout ce qui est sous « warning ». Un niveau inconnu vaut INFO."""
+    logger = logging.getLogger("app")
+    logger.setLevel(logging.getLevelNamesMapping().get(level.strip().upper(), logging.INFO))
+    if not logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)s %(name)s : %(message)s"))
+        logger.addHandler(handler)
+
+
 async def purge_cache_forever(cache: CacheStore, cfg: Settings) -> None:
     """Tâche de fond : vide du cache SQLite les entrées que plus rien ne peut servir (plus vieilles que la tolérance « périmé »).
 
@@ -401,6 +412,8 @@ def create_app(
     async def lifespan(app_instance: FastAPI):
         cache = CacheStore(cfg.db_path)
         own_client = http_client is None
+        if own_client:
+            configure_logging(cfg.log_level)
         quota: SharedQuota | None = None
         if http_client is None:
             client, quota = make_http_client(cfg)
@@ -827,7 +840,7 @@ def create_app(
 
     @app.get("/v1/rain-nowcast/frames", response_model=RainNowcastFramesResponse, tags=["Météo"])
     async def get_rain_nowcast_frames(request: Request, response: Response) -> RainNowcastFramesResponse:
-        """Les échéances (+5 à +60 min) du dernier run PIAF (chargé à la demande si besoin), pour afficher la pluie prévue en tuiles PNG."""
+        """Les échéances du dernier run PIAF (pas de 5 min, `METEO_PIAF_STEPS` : jusqu'à +60 min, +90 min avec 18) (chargé à la demande si besoin), pour afficher la pluie prévue en tuiles PNG."""
         now_collector: MeteoFranceNowcastCollector = request.app.state.now_collector
         run = await now_collector.ensure_run()
         if run is None:

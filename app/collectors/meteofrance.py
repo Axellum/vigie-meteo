@@ -39,17 +39,6 @@ from app.piaf_store import PiafStore, epoch_of
 log = logging.getLogger(__name__)
 
 
-def _parse_dt(raw: str | int | float | None) -> datetime | None:
-    if raw is None:
-        return None
-    if isinstance(raw, (int, float)):
-        return datetime.fromtimestamp(float(raw), tz=UTC)
-    dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=UTC)
-    return dt
-
-
 class _MeteoFranceAuthCollector(ResilientCollector):
     """Base commune gérant l'en-tête d'authentification `apikey` WSO2 Météo-France."""
 

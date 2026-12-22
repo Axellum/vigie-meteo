@@ -28,7 +28,6 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -40,11 +39,6 @@ from app.aromepi_grid import STEP_SECONDS, STEPS, AromePiRun, Geometry, pool_cod
 from app.collectors.grib2 import LatLonGrid, decode_latlon_simple
 from app.collectors.radar import _aexclusive
 from app.config import Settings, redact_secret
-
-try:  # pragma: no cover - dépend du système
-    import fcntl
-except ImportError:  # Windows : pas de verrou, un seul processus en développement
-    fcntl = None  # type: ignore[assignment]
 
 log = logging.getLogger(__name__)
 
@@ -179,25 +173,6 @@ class AromePiStore:
         return removed
 
 
-@contextlib.contextmanager
-def _exclusive(directory: Path) -> Iterator[bool]:
-    """Verrou de fichier sans attente : vrai si ce processus l'a, faux si l'autre télécharge déjà."""
-    if fcntl is None:
-        yield True
-        return
-    directory.mkdir(parents=True, exist_ok=True)
-    with open(directory / ".lock", "w") as handle:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
-
-
 def decode_and_reduce(product: Product, content: bytes) -> tuple[Geometry, np.ndarray]:
     """Une carte GRIB2 décodée puis réduite : la carte entière (7 Mo, 60 Mo de temporaires) n'existe que le temps de cet appel."""
     grid = decode_latlon_simple(content)
@@ -225,7 +200,6 @@ class AromePiCollector:
         self._client = client
         self.store = store
         self._settings = settings
-        self.last_success_at: float | None = None
         self.last_error: str | None = None
         self._last_try = 0.0
         self._pace_lock = asyncio.Lock()
@@ -233,7 +207,7 @@ class AromePiCollector:
         # Les échéances déjà lues du run en cours de reprise (un run se télécharge en ~5 min, une panne au milieu ne coûte pas 96 requêtes).
         self._partial_run: datetime | None = None
         self._partial: dict[tuple[str, int], np.ndarray] = {}
-        # Un seul décodage à la fois : chacun a besoin d'une soixantaine de Mo, et le conteneur de la passerelle est limité à 1 Go.
+        # Un seul décodage à la fois : chacun a besoin d'une soixantaine de Mo, et le conteneur de la passerelle est limité à 1,5 Go.
         self._decode_lock = asyncio.Lock()
         self._geometry: Geometry | None = None
 
@@ -380,7 +354,6 @@ class AromePiCollector:
             loaded = await self._download(run)
             await asyncio.to_thread(self.store.save, loaded)
             await asyncio.to_thread(self.store.purge)
-            self.last_success_at = now
             self.last_error = None
             return True
         return False

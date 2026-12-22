@@ -158,8 +158,9 @@ def test_concurrent_requests_for_one_station_make_one_order(tmp_path: Path, monk
 
 
 def test_an_unknown_station_or_one_without_data_is_kept_empty_for_the_day(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level("INFO", logger="app")
     unknown = Portal(order=404)
     dp, _ = collector(tmp_path, unknown, monkeypatch)
     silent = Portal(file_codes=(500,))
@@ -173,6 +174,8 @@ def test_an_unknown_station_or_one_without_data_is_kept_empty_for_the_day(
         assert len(unknown.calls) == 1  # pas de nouvelle commande avant demain
         rows, _, _ = await dp2.daily(STATION, 3, NOW)
         assert rows == []
+        # la station la plus proche d'un visiteur dit à peu près où il est : son numéro n'est pas écrit
+        assert "DPClim" in caplog.text and STATION not in caplog.text
 
     asyncio.run(scenario())
 
@@ -289,7 +292,7 @@ def test_an_unreadable_file_is_an_error_and_never_an_empty_map(tmp_path: Path) -
 def test_collector_without_a_key_is_not_configured(tmp_path: Path) -> None:
     cfg = Settings(METEOFRANCE_API_KEY=None, METEO_API_KEY=None, METEO_DB_PATH=str(tmp_path / "cache.db"))  # type: ignore[call-arg]
     forests = ForestsCollector(httpx.AsyncClient(), CacheStore(cfg.db_path), cfg)
-    assert not forests.enabled() and forests.health()[0] == "not_configured"
+    assert not forests.enabled() and asyncio.run(forests.ahealth())[0] == "not_configured"
 
 
 # ------------------------------------------------------------------------------------------------ les routes

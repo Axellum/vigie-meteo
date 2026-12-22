@@ -20,7 +20,7 @@ import threading
 import time
 import zlib
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO
@@ -191,25 +191,6 @@ class RadarStore:
         return removed
 
 
-@contextlib.contextmanager
-def _exclusive(directory: Path) -> Iterator[bool]:
-    """Verrou de fichier sans attente : vrai si ce processus l'a, faux si l'autre télécharge déjà."""
-    if fcntl is None:
-        yield True
-        return
-    directory.mkdir(parents=True, exist_ok=True)
-    with open(directory / ".lock", "w") as handle:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
-
-
 def _acquire_exclusive(directory: Path) -> tuple[bool, IO[str] | None]:
     """Acquire a non-blocking cross-process file lock synchronously in a worker thread."""
     if fcntl is None:
@@ -279,7 +260,6 @@ class RadarCollector:
         # L'adresse de la métropole est réglable (`METEOFRANCE_RADAR_URL`) ; les autres zones n'en changent que le nom de la zone.
         self._url = settings.radar_observation_url.replace(f"/mosaiques/{METROPOLE.dpradar}/", f"/mosaiques/{area.dpradar}/")
         self._settings = settings
-        self.last_success_at: float | None = None
         self.last_error: str | None = None
         self._last_try = 0.0
         # Serialize HDF5 decoding and pixel classification to bound memory usage.
@@ -357,7 +337,6 @@ class RadarCollector:
             except Exception as exc:  # la pluie prolongée ne doit jamais coûter l'image radar
                 self.nowcast_error = f"{type(exc).__name__}: {exc}"[:300]
                 log.warning("pluie prolongée %s : %s", self.area.slug, self.nowcast_error)
-        self.last_success_at = now
         self.last_error = None
         return True
 

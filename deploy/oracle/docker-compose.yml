@@ -2,7 +2,7 @@
 # Démarre :
 # 1. open-meteo-sync : synchronise uniquement AROME HD, AROME 2,5 km et ARPEGE Europe (France), plus la mer, toutes les 10 min
 # 2. open-meteo      : moteur API Open-Meteo local (4 Go de cache RAM)
-# 3. meteo-api       : facade FastAPI unifiée sur le port 8000 (accessible via WireGuard 192.168.27.65:8000)
+# 3. meteo-api       : facade FastAPI unifiée sur le port 8000 (sur 127.0.0.1, ou l'adresse privée METEO_BIND_IP)
 # 4. et 5., profil « monde » seulement (COMPOSE_PROFILES=monde) : Open-Meteo pour le monde entier sur un disque à part
 #    (open-meteo-world-sync + open-meteo-world, port 8081). Voir « Open-Meteo pour le monde » dans le README.
 
@@ -210,7 +210,7 @@ services:
     # 24/11/2026 : 1,5 Go laissent > 2x la consommation réelle tout en gardant la pile <= 22 Go. Les tuiles sont sur disque
     # (`tiles/` dans le volume, 100 à 150 Mo estimés un jour de pluie), plus en mémoire.
     # Variables sans valeur ici (défaut du code, ou fixées par l'environnement du déploiement) : METEO_PIAF_STEPS (défaut du code 12, 18 en service),
-    # METEOFRANCE_QUOTA_PER_MINUTE (45), METEO_PROXY_FORECAST_TTL_SECONDS (90) : voir « Réglages de la passerelle » du README.
+    # METEOFRANCE_QUOTA_PER_MINUTE (45), METEO_PROXY_FORECAST_TTL_SECONDS (0) : voir « Réglages de la passerelle » du README.
     deploy:
       resources:
         limits:

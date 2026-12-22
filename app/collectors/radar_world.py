@@ -75,7 +75,6 @@ class WorldRadarCollector:
         self._settings = settings
         self.nowcast = None  # la pluie prolongée n'existe qu'aux îles (voir `app/radar_world.py`, `mm_h_from_dbzh`)
         self.nowcast_error: str | None = None
-        self.last_success_at: float | None = None
         self.last_error: str | None = None
         self._last_try = 0.0
         # Serialize heavy OPERA HDF5 / GeoMet PNG decoding to cap peak memory usage.
@@ -141,7 +140,6 @@ class WorldRadarCollector:
                 self.on_new_frame(frame, stamp)
             except Exception:  # le pré-rendu des tuiles ne doit jamais coûter l'image radar
                 log.exception("radar %s : pré-rendu des tuiles non lancé", self.area.slug)
-        self.last_success_at = now
         self.last_error = None
         return True
 
