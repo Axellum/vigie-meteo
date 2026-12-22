@@ -34,18 +34,18 @@ def measure(name: str, read: callable) -> None:  # type: ignore[valid-type]
     seconds = time.perf_counter() - started
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
-    stored = len(zlib.compress(frame.classes.tobytes(), 1))
-    wet = float((frame.classes > 0).mean())
+    stored = len(zlib.compress(frame.codes.tobytes(), 1))
+    wet = float((frame.codes > 0).mean())
     with tempfile.TemporaryDirectory() as tmp:
         store = TileStore(tmp, prerender_max_zoom=7)
         base = Path(tmp) / "frame"
         started = time.perf_counter()
-        stats = store.prerender(base, [(base, lambda z, x, y: tile_png(frame, z, x, y))], frame.area.bounds)
+        stats = store.prerender(base, [(base, lambda z, x, y: tile_png(frame, z, x, y, "smooth"))], frame.area.bounds)
         assert stats is not None
         draw = time.perf_counter() - started
     print(
         f"{name}: lecture {seconds:.2f} s, pic de mémoire {peak / 1e6:.0f} Mo, image gardée {stored / 1e3:.0f} Ko "
-        f"({frame.classes.nbytes / 1e6:.1f} Mo en mémoire), pluie sur {wet:.1%} de la grille ; pré-rendu {stats.tiles} tuiles "
+        f"({frame.codes.nbytes / 1e6:.1f} Mo en mémoire), pluie sur {wet:.1%} de la grille ; pré-rendu {stats.tiles} tuiles "
         f"({stats.empty} vides) en {draw:.2f} s, {stats.png_bytes / 1e3:.0f} Ko"
     )
 

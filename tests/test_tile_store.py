@@ -21,6 +21,7 @@ from app.collectors.meteofrance import PiafRun
 from app.piaf_grid import grid_bounds, piaf_tile_png
 from app.piaf_store import _try_lock, _unlock
 from app.radar_grid import METROPOLE, PALETTE, THRESHOLDS_MM_H, TRANSPARENT_TILE, RadarFrame, tile_png
+from app.radar_scale import CODE_TO_CLASS, SMOOTH_INDEX
 from app.tile_store import DONE, STYLE_ID, STYLE_VERSION, Prerenderer, TileStore, tile_range
 from tests.radar_h5 import make_h5
 from tests.test_piaf_tiles import PARIS, RUN_TIME, api_client, make_piaf_grid, make_wcs_handler, read_png
@@ -37,9 +38,9 @@ def count_renders(monkeypatch: pytest.MonkeyPatch, name: str) -> list[int]:
     renders: list[int] = []
     real = getattr(main_module, name)
 
-    def counting(*args):  # type: ignore[no-untyped-def]
+    def counting(*args, **kwargs):  # type: ignore[no-untyped-def]
         renders.append(1)
-        return real(*args)
+        return real(*args, **kwargs)
 
     monkeypatch.setattr(main_module, name, counting)
     return renders
@@ -212,7 +213,7 @@ def test_a_prerendered_piaf_tile_is_served_without_a_run_in_memory(tmp_path: Pat
         assert client.app.state.now_collector.current_run() is None
         tx, ty, _, _ = piaf_place(*PARIS, 4)
         epoch = int(run.step_time(3).timestamp())
-        r = client.get(f"/v1/rain-nowcast/tiles/{epoch}/4/{tx}/{ty}.png?run={int(RUN_TIME.timestamp())}")
+        r = client.get(f"/v1/rain-nowcast/tiles/{epoch}/4/{tx}/{ty}.png?run={int(RUN_TIME.timestamp())}&style=smooth")
         assert r.status_code == 200 and r.content != TRANSPARENT_TILE and not renders and not calls
         assert r.headers["cache-control"] == "public, max-age=3600, immutable"
         assert r.headers["x-piaf-run"] == str(int(RUN_TIME.timestamp()))
@@ -278,6 +279,18 @@ def test_radar_tile_is_drawn_once_then_served_from_the_disk(tmp_path: Path, monk
         assert client.get(f"/v1/radar/antilles/tiles/{EPOCH}/8/{x}/{y}.png").status_code == 404
 
 
+def test_the_two_styles_of_a_tile_are_kept_apart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    renders = count_renders(monkeypatch, "tile_png")
+    with radar_api_client(tmp_path) as client:
+        client.app.state.radar.store.save(frame_with_rain_at(*PARIS, half=12))
+        x, y, _, _ = radar_place(*PARIS, 8)
+        url = f"/v1/radar/tiles/{EPOCH}/8/{x}/{y}.png"
+        default, classes, smooth = (client.get(url + query) for query in ("", "?style=classes", "?style=smooth"))
+        assert default.content == classes.content != smooth.content and smooth.headers["cache-control"] == default.headers["cache-control"]
+        assert client.get(f"{url}?style=smooth").content == smooth.content and len(renders) == 2
+        assert client.get(f"{url}?style=other").status_code == 422
+
+
 def test_a_new_radar_image_or_a_rewritten_one_never_serves_the_old_tile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     renders = count_renders(monkeypatch, "tile_png")
     with radar_api_client(tmp_path) as client:
@@ -329,8 +342,9 @@ def test_a_new_radar_image_is_prerendered_and_purged_images_lose_their_tiles(tmp
 
         renders = count_renders(monkeypatch, "tile_png")
         x, y, px, py = radar_place(*PARIS, 5)
-        r = client.get(f"/v1/radar/tiles/{EPOCH}/5/{x}/{y}.png")
-        assert r.status_code == 200 and radar_read_png(r.content)[py, px] == 5 and not renders
+        r = client.get(f"/v1/radar/tiles/{EPOCH}/5/{x}/{y}.png?style=smooth")
+        assert r.status_code == 200 and not renders
+        assert radar_read_png(r.content)[py, px] in SMOOTH_INDEX[:, CODE_TO_CLASS == 5]
 
         # L'image suivante arrive, la première est purgée : son dossier part après le pré-rendu de la nouvelle
         second = RadarFrame(end=first.end + timedelta(minutes=5), classes=first.classes)

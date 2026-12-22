@@ -16,18 +16,19 @@ from app.radar_grid import (
     MAX_ZOOM,
     MIN_ZOOM,
     MM_5MIN_TO_MM_H,
-    THRESHOLDS_MM_H,
     TILE,
     TRANSPARENT_TILE,
+    SmoothSample,
     _isolated_peak_mask,
     encode_png,
+    smooth_codes,
 )
+from app.radar_scale import CLASS_TO_LOG, CODE_TO_CLASS, THRESHOLDS_MM_H, TileStyle, codes_from_mm_h, edge_of
+from app.radar_scale import LOG_THRESHOLDS as _LOG_THRESHOLDS
 
 # Limite physique d'un cumul PIAF de 5 min valide (identique à `piaf_mm_5min` dans meteofrance.py).
 _MAX_VALID_MM_5MIN = 500.0
 _MIN_WET_MM_5MIN = np.float32(0.0083)
-# Échelle log1p(mm/h / 0,1) de l'interpolation bilinéaire des zooms fins (la pluie varie plutôt en rapport qu'en écart).
-_LOG_THRESHOLDS = np.log1p(np.asarray(THRESHOLDS_MM_H, dtype=np.float32) * np.float32(10.0))
 # Cœur (en mailles) et rayon extérieur du cône amorti autour d'un nœud local isolé aux zooms fins (z >= 7).
 _PEAK_CORE_RADIUS_SQ = np.float32(0.18 * 0.18)
 _PEAK_CONE_RADIUS = 0.65
@@ -43,18 +44,21 @@ def grid_bounds(grid: LatLonGrid) -> tuple[float, float, float, float]:
     return (round(west, 6), round(south, 6), round(east, 6), round(north, 6))
 
 
+def _valid_mm_h(values: np.ndarray) -> np.ndarray:
+    """Les cumuls 5 min en mm/h ; une valeur invalide (NaN, négative, > 500 mm) compte comme sèche."""
+    valid = np.isfinite(values) & (values >= 0.0) & (values <= _MAX_VALID_MM_5MIN)
+    return np.where(valid, values.astype(np.float32) * np.float32(MM_5MIN_TO_MM_H), np.float32(0.0))
+
+
 def classify_mm_5min(values: np.ndarray) -> np.ndarray:
     """Classes d'intensité (0..9) d'un tableau de cumuls 5 min en mm : 0 = sec ou invalide, 1..9 = palette radar."""
-    thresholds = np.asarray(THRESHOLDS_MM_H, dtype=np.float32)
-    valid = np.isfinite(values) & (values >= 0.0) & (values <= _MAX_VALID_MM_5MIN)
-    mm_h = np.where(valid, values.astype(np.float32) * np.float32(MM_5MIN_TO_MM_H), np.float32(0.0))
-    classes = np.searchsorted(thresholds, mm_h, side="right").astype(np.uint8)
-    classes[~valid] = 0
-    return classes
+    return np.searchsorted(np.asarray(THRESHOLDS_MM_H, dtype=np.float32), _valid_mm_h(values), side="right").astype(np.uint8)
 
 
-def piaf_tile_png(grid: LatLonGrid, z: int, x: int, y: int) -> bytes:
-    """La tuile (z, x, y) Web Mercator d'une grille PIAF : PNG 256 px à palette + transparence, transparent sans pluie."""
+def piaf_tile_png(grid: LatLonGrid, z: int, x: int, y: int, style: TileStyle = "classes") -> bytes:
+    """La tuile (z, x, y) Web Mercator d'une grille PIAF : PNG 256 px à palette + transparence, transparent sans pluie.
+
+    Le rendu `smooth` colore les mêmes pixels que `classes` : l'interpolation, qui part des mm du modèle, est la même."""
     if not (MIN_ZOOM <= z <= MAX_ZOOM) or not (0 <= x < 2**z) or not (0 <= y < 2**z):
         raise ValueError("tuile hors de la carte")
 
@@ -128,10 +132,13 @@ def piaf_tile_png(grid: LatLonGrid, z: int, x: int, y: int) -> bytes:
         lj1 = j1 - ja
 
         # Deux interpolations linéaires séparées (v0 + w * (v1 - v0)) : une zone uniforme garde exactement sa valeur.
-        h_left = log_sub[:, li0]
-        horiz = h_left + wx * (log_sub[:, li1] - h_left)
-        v_top = horiz[lj0]
-        bilin_log = v_top + wy * (horiz[lj1] - v_top)
+        def bilinear(logs: np.ndarray) -> np.ndarray:
+            h_left = logs[:, li0]
+            horiz = h_left + wx * (logs[:, li1] - h_left)
+            v_top = horiz[lj0]
+            return v_top + wy * (horiz[lj1] - v_top)
+
+        bilin_log = bilinear(log_sub)
 
         # Garde le cœur des pics isolés (1x1 ou doublet 8-connexe, classe native >= 2) avec un profil conique amorti
         # vers le bilinéaire (anneaux 6-7-8 autour du 9) et une boîte cœur calée sur le pas pixel à z=7/8, uniquement
@@ -198,10 +205,15 @@ def piaf_tile_png(grid: LatLonGrid, z: int, x: int, y: int) -> bytes:
         if not classes_sub.any():
             return TRANSPARENT_TILE
         image = np.zeros((TILE, TILE), dtype=np.uint8)
+        if style == "smooth":
+            edge = image.copy()
+            image[np.ix_(rj, ci)] = smooth_codes(bilin_log, classes_sub > 0)
+            edge[np.ix_(rj, ci)] = edge_of(bilinear(CLASS_TO_LOG[classify_mm_5min(sub)]))
+            return SmoothSample(image, edge, image > 0).png()
         image[np.ix_(rj, ci)] = classes_sub
         return encode_png(image)
 
-    # Zooms larges (un pixel couvre plusieurs nœuds) : classe maximale du pixel pour ne pas effacer une averse.
+    # Zooms larges (un pixel couvre plusieurs nœuds) : intensité maximale du pixel pour ne pas effacer une averse.
     j_lo = np.ceil((lat_edges[1:] - grid.lat0) / grid.dlat).astype(np.int64)
     j_hi = np.floor((lat_edges[:-1] - grid.lat0) / grid.dlat).astype(np.int64)
     j_c = np.rint((lat - grid.lat0) / grid.dlat).astype(np.int64)
@@ -232,21 +244,24 @@ def piaf_tile_png(grid: LatLonGrid, z: int, x: int, y: int) -> bytes:
     i0 = int(i_lo[c_idx].min())
     i1 = int(i_hi[c_idx].max()) + 1
 
-    sub_cls = classify_mm_5min(grid.values[j0:j1, i0:i1])
-    if not sub_cls.any():
+    sub = _valid_mm_h(grid.values[j0:j1, i0:i1])
+    if float(sub.max()) < THRESHOLDS_MM_H[0]:
         return TRANSPARENT_TILE
 
-    row_reduced = np.empty((len(r_idx), i1 - i0), dtype=np.uint8)
+    row_reduced = np.empty((len(r_idx), i1 - i0), dtype=np.float32)
     for out_r, r in enumerate(r_idx):
-        row_reduced[out_r] = sub_cls[j_lo[r] - j0 : j_hi[r] - j0 + 1].max(axis=0)
+        row_reduced[out_r] = sub[j_lo[r] - j0 : j_hi[r] - j0 + 1].max(axis=0)
 
-    tile_sub = np.empty((len(r_idx), len(c_idx)), dtype=np.uint8)
+    reduced = np.empty((len(r_idx), len(c_idx)), dtype=np.float32)
     for out_c, c in enumerate(c_idx):
-        tile_sub[:, out_c] = row_reduced[:, i_lo[c] - i0 : i_hi[c] - i0 + 1].max(axis=1)
+        reduced[:, out_c] = row_reduced[:, i_lo[c] - i0 : i_hi[c] - i0 + 1].max(axis=1)
 
+    tile_sub = codes_from_mm_h(reduced)
     if not tile_sub.any():
         return TRANSPARENT_TILE
 
     image = np.zeros((TILE, TILE), dtype=np.uint8)
     image[np.ix_(r_idx, c_idx)] = tile_sub
-    return encode_png(image)
+    if style == "smooth":
+        return SmoothSample(image, None, image > 0).png()
+    return encode_png(CODE_TO_CLASS[image])

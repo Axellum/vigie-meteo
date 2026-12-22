@@ -7,7 +7,8 @@ Fichier lu le 18/11/2026 (`DPRadar/v1/mosaiques/METROPOLE/observations/LAME_D_EA
 reproduit les quatre coins du fichier à 4 mm près (`tests/test_radar_grid.py`) ; le calage a été comparé à la carte PIAF
 (corrélation maximale sans décalage, nettement plus basse à 4 pixels).
 
-La carte est gardée sous forme de classes d'intensité (octet par pixel), pas en mm : c'est tout ce que la tuile montre.
+La carte est gardée en codes d'intensité (un octet par pixel, échelle fine de `app/radar_scale.py`), pas en mm : c'est tout ce que
+la tuile montre. Les neuf classes de la légende se relisent depuis ces codes.
 Pas de h5py hors de ce module, pas de pyproj : la projection est écrite ici (numpy).
 
 Trois mosaïques d'outre-mer (`ANTILLES`, `REUNION`, `NOUVELLE-CALEDONIE`, fichiers lus le 21/11/2026) ont le même format
@@ -23,11 +24,27 @@ import struct
 import threading
 import zlib
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 import numpy as np
+
+from app.radar_scale import (
+    CLASS_TO_CODE,
+    CODE_LOG_LEVELS,
+    CODE_TO_CLASS,
+    CODE_TO_LOG,
+    PALETTE,
+    SMOOTH_INDEX,
+    SMOOTH_PALETTE,
+    THRESHOLDS_MM_H,
+    TileStyle,
+    codes_from_mm_h,
+    edge_of,
+)
+from app.radar_scale import CLASS_TO_LOG as _CLASS_TO_LOG
+from app.radar_scale import LOG_THRESHOLDS as _LOG_THRESHOLDS
 
 # Serialize libhdf5 calls across worker threads (h5py / libhdf5 may not be built thread-safe).
 _H5_LOCK = threading.Lock()
@@ -41,28 +58,9 @@ NODATA = 65535
 # 5 min d'accumulation en mm -> mm/h
 MM_5MIN_TO_MM_H = 12.0
 
-# Seuils des classes d'intensité (mm/h) : en dessous du premier, ou hors couverture, rien n'est dessiné.
-THRESHOLDS_MM_H = (0.1, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0)
-# Une intensité représentative (mm/h) par classe 0..9, et son logarithme, pour l'interpolation bilinéaire des zooms fins.
-_CLASS_TO_MM_H = np.array([0.0, 0.25, 0.72, 1.45, 2.85, 5.70, 11.3, 22.6, 45.2, 80.0], dtype=np.float32)
-_CLASS_TO_LOG = np.log1p(_CLASS_TO_MM_H * np.float32(10.0))
-_LOG_THRESHOLDS = np.log1p(np.asarray(THRESHOLDS_MM_H, dtype=np.float32) * np.float32(10.0))
 # Cœur (en mailles) et rayon extérieur du cône amorti autour d'un pic local isolé aux zooms fins (z >= 7).
 _PEAK_CORE_RADIUS_SQ = np.float32(0.18 * 0.18)
 _PEAK_CONE_RADIUS = 0.65
-# Une couleur (R, V, B, A) par classe 1..9 ; la classe 0 est transparente.
-PALETTE = (
-    (0, 0, 0, 0),
-    (166, 206, 227, 170),
-    (96, 165, 250, 200),
-    (37, 99, 235, 215),
-    (34, 197, 94, 225),
-    (250, 204, 21, 235),
-    (249, 115, 22, 240),
-    (220, 38, 38, 245),
-    (162, 28, 175, 250),
-    (88, 28, 135, 255),
-)
 
 def legend() -> list[dict[str, object]]:
     """Les classes 1..9 : intensité minimale (mm/h), couleur `#rrggbb` et opacité propre, pour les clients qui dessinent une légende."""
@@ -182,50 +180,64 @@ NOUVELLE_CALEDONIE = RadarArea(
 AREAS: dict[str, RadarArea] = {a.slug: a for a in (METROPOLE, ANTILLES, REUNION, NOUVELLE_CALEDONIE)}
 
 
-def classify(values: np.ndarray) -> np.ndarray:
-    """Classes d'intensité (octet) d'une image ACRR brute : 0 = pas de pluie ou hors couverture, 1..9 = intensité croissante.
-
-    Traitée par bandes de lignes : d'un bloc, `searchsorted` rendrait 8 octets par pixel (96 Mo) et la conversion en mm/h
-    48 Mo de plus, de quoi dépasser la mémoire de la passerelle."""
-    thresholds = np.asarray(THRESHOLDS_MM_H, dtype=np.float32)
-    classes = np.empty(values.shape, dtype=np.uint8)
-    for start in range(0, values.shape[0], 256):
-        band = values[start : start + 256]
-        mm_h = band.astype(np.float32) * (0.01 * MM_5MIN_TO_MM_H)
-        out = np.searchsorted(thresholds, mm_h, side="right").astype(np.uint8)
-        out[band >= UNDETECT] = 0
-        classes[start : start + 256] = out
-    return classes
+def _acrr_codes() -> np.ndarray:
+    """Le code de chacune des 65 536 valeurs ACRR brutes (0,01 mm en 5 min) ; `UNDETECT` et `NODATA` valent 0."""
+    table = codes_from_mm_h(np.arange(65536, dtype=np.uint16).astype(np.float32) * (0.01 * MM_5MIN_TO_MM_H))
+    table[UNDETECT:] = 0
+    return table
 
 
-@dataclass
+_ACRR_TO_CODE = _acrr_codes()
+
+
+def encode_acrr(values: np.ndarray) -> np.ndarray:
+    """Codes d'intensité (octet) d'une image ACRR brute : 0 = pas de pluie ou hors couverture. Une lecture de table par pixel."""
+    return _ACRR_TO_CODE[values]
+
+
+@dataclass(init=False)
 class RadarFrame:
-    """Une image : la fin de ses 5 minutes de cumul et ses classes d'intensité."""
+    """Une image : la fin de ses 5 minutes de cumul et ses codes d'intensité (`app/radar_scale.py`)."""
 
     end: datetime
-    classes: np.ndarray  # uint8, (area.rows, area.cols)
-    area: RadarArea = METROPOLE
-    _pools: dict[int, np.ndarray] = field(default_factory=dict, repr=False)
-    _pools_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+    codes: np.ndarray  # uint8, (area.rows, area.cols)
+    area: RadarArea
+
+    def __init__(
+        self, end: datetime, classes: np.ndarray | None = None, area: RadarArea = METROPOLE, *, codes: np.ndarray | None = None
+    ) -> None:
+        """À partir des codes, ou à défaut des classes 0..9 (chacune prend alors son intensité représentative)."""
+        if (codes is None) == (classes is None):
+            raise ValueError("des codes ou des classes, pas les deux")
+        self.end = end
+        self.codes = codes if codes is not None else CLASS_TO_CODE[classes]
+        self.area = area
+        self._pools: dict[int, np.ndarray] = {}
+        self._pools_lock = threading.Lock()
+
+    @property
+    def classes(self) -> np.ndarray:
+        """Les classes 0..9 de toute l'image, recalculées à chaque appel (les tuiles ne convertissent que leur fenêtre)."""
+        return CODE_TO_CLASS[self.codes]
 
     @property
     def epoch(self) -> int:
         return int(self.end.timestamp())
 
     def pooled(self, factor: int) -> np.ndarray:
-        """L'image réduite d'un facteur 1, 2, 4 ou 8 : la classe maximale de chaque bloc (une averse reste visible)."""
+        """L'image réduite d'un facteur 1, 2, 4 ou 8 : le code maximal de chaque bloc (une averse reste visible)."""
         if factor == 1:
-            return self.classes
+            return self.codes
         if factor not in (2, 4, 8):
             raise ValueError("facteur de réduction inconnu")
         with self._pools_lock:
             if factor not in self._pools:
-                rows, cols = self.classes.shape
+                rows, cols = self.codes.shape
                 padded_rows, padded_cols = -(-rows // factor) * factor, -(-cols // factor) * factor
-                image = self.classes
+                image = self.codes
                 if (padded_rows, padded_cols) != (rows, cols):  # une grille qui n'est pas un multiple du facteur : bord complété de zéros
                     image = np.zeros((padded_rows, padded_cols), dtype=np.uint8)
-                    image[:rows, :cols] = self.classes
+                    image[:rows, :cols] = self.codes
                 self._pools[factor] = image.reshape(padded_rows // factor, factor, padded_cols // factor, factor).max(axis=(1, 3))
             return self._pools[factor]
 
@@ -276,7 +288,7 @@ def projection_matches(proj: str, expected: tuple[str, ...]) -> bool:
 def decode_hdf5(content: bytes, area: RadarArea = METROPOLE) -> RadarFrame:
     """L'image d'un fichier mosaïque `LAME_D_EAU` à 500 m de cette zone. `ValueError` si le fichier n'est pas celui qu'on sait lire."""
     end, data = read_hdf5(content, area)
-    return RadarFrame(end=end, classes=classify(data), area=area)
+    return RadarFrame(end=end, codes=encode_acrr(data), area=area)
 
 
 def read_hdf5(content: bytes, area: RadarArea = METROPOLE) -> tuple[datetime, np.ndarray]:
@@ -320,13 +332,13 @@ def _chunk(kind: bytes, payload: bytes) -> bytes:
     return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
 
 
-def encode_png(indexed: np.ndarray) -> bytes:
-    """Un PNG à palette (8 bits) de l'image de classes ; la transparence vient de la table `tRNS`."""
+def encode_png(indexed: np.ndarray, colours: tuple[tuple[int, int, int, int], ...] = PALETTE) -> bytes:
+    """Un PNG à palette (8 bits) de l'image de numéros de couleur (par défaut les classes) ; la transparence vient de la table `tRNS`."""
     height, width = indexed.shape
     rows = np.zeros((height, width + 1), dtype=np.uint8)  # un octet de filtre (0) devant chaque ligne
     rows[:, 1:] = indexed
-    palette = b"".join(bytes(c[:3]) for c in PALETTE)
-    alpha = bytes(c[3] for c in PALETTE)
+    palette = b"".join(bytes(c[:3]) for c in colours)
+    alpha = bytes(c[3] for c in colours)
     return (
         b"\x89PNG\r\n\x1a\n"
         + _chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 3, 0, 0, 0))
@@ -456,16 +468,22 @@ def _pixel_axes_cells(
     return (fx[i, j1] - fx[i, j0]) / dj, (fy[i, j1] - fy[i, j0]) / dj, (fx[i1, j] - fx[i0, j]) / di, (fy[i1, j] - fy[i0, j]) / di
 
 
-def _sample_bilinear(
-    classes: np.ndarray,
+def _interpolate(
+    image: np.ndarray,
     area: RadarArea,
     px: np.ndarray,
     py: np.ndarray,
     *,
-    preserve_peaks: bool = True,
-    pixel_grid: bool = False,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Les classes aux points donnés, interpolées entre les centres des mailles (en log1p(mm/h / 0,1)) puis reclassées.
+    to_class: np.ndarray | None,
+    to_log: np.ndarray | None,
+    preserve_peaks: bool,
+    pixel_grid: bool,
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray]:
+    """Les valeurs (log1p(mm/h / 0,1)) aux points donnés, interpolées entre les centres des mailles : celle des intensités
+    représentatives des classes, celle des codes (None sans `to_log`), aux points de la grille mis à plat, et ces points.
+    Deux None si la fenêtre est toute sèche.
+
+    `to_class` rend la classe d'une valeur de `image` (None : `image` contient déjà des classes), `to_log` son intensité.
 
     Utilisée là où l'image n'est pas réduite (`pool_factor` = 1). Hors couverture, une maille vaut 0 (sec) : l'interpolation
     ne dépasse jamais la plus forte des quatre mailles voisines, donc ne crée pas de pluie là où aucune n'est mesurée.
@@ -473,12 +491,12 @@ def _sample_bilinear(
     `pixel_grid` : les points sont les centres d'une grille de pixels d'écran (lignes x colonnes). Le pixel qui contient le
     centre d'un pic isolé prend alors sa classe, où que la carte soit par rapport à la grille du radar."""
     cell = area.pixel_m
-    rows, cols = classes.shape
+    rows, cols = image.shape
     fx_raw = px / cell
     fy_raw = (area.top_m - py) / cell
     inside = (fx_raw >= 0.0) & (fx_raw < cols) & (fy_raw >= 0.0) & (fy_raw < rows)
     if not inside.any():
-        return np.zeros(px.shape, dtype=np.uint8), inside
+        return None, None, inside
 
     all_in = bool(inside.all())
     # Le centre d'une maille est en (col + 0,5, row + 0,5) * maille ; la demi-maille du bord prend la valeur de la maille du bord.
@@ -491,9 +509,9 @@ def _sample_bilinear(
 
     ra, rb = int(r0.min()), int(r1.max()) + 1
     ca, cb = int(c0.min()), int(c1.max()) + 1
-    sub = classes[ra:rb, ca:cb]
+    sub = image[ra:rb, ca:cb]
     if not sub.any():
-        return np.zeros(px.shape, dtype=np.uint8), inside
+        return None, None, inside
 
     sw = cb - ca
     rn0 = r0 - ra
@@ -502,22 +520,31 @@ def _sample_bilinear(
     lr1 = rn1 * sw
     lc0 = c0 - ca
     lc1 = c1 - ca
-    sub_flat = _CLASS_TO_LOG[np.minimum(sub, 9)].ravel()
-    v00 = sub_flat[lr0 + lc0]
-    v01 = sub_flat[lr0 + lc1]
-    v10 = sub_flat[lr1 + lc0]
-    v11 = sub_flat[lr1 + lc1]
-
     wx = (fx - c0).astype(np.float32)
     wy = (fy - r0).astype(np.float32)
-    h0 = v00 + wx * (v01 - v00)
-    h1 = v10 + wx * (v11 - v10)
-    val = h0 + wy * (h1 - h0)
+    corners = (lr0 + lc0, lr0 + lc1, lr1 + lc0, lr1 + lc1)
+
+    def bilinear(logs: np.ndarray) -> np.ndarray:
+        flat = logs.ravel()
+        v00, v01, v10, v11 = (flat[at] for at in corners)
+        h0 = v00 + wx * (v01 - v00)
+        h1 = v10 + wx * (v11 - v10)
+        return h0 + wy * (h1 - h0)
+
+    sub_class = np.minimum(sub if to_class is None else to_class[sub], 9)
+    # Les classes d'abord : elles seules disent quels pixels sont mouillés, dans les deux rendus.
+    grids = [_CLASS_TO_LOG[sub_class]] + ([to_log[sub]] if to_log is not None else [])
+    values = [bilinear(logs) for logs in grids]
 
     # Aux zooms fins (z >= 7), préserve la classe au cœur des pics isolés (1x1 ou doublet 8-connexe) avec un profil
     # conique amorti vers le bilinéaire (anneaux 6-7-8 autour du 9) et une boîte cœur calée sur le pas pixel à z=7/8.
     if preserve_peaks:
-        is_peak = _isolated_peak_mask(classes, ra, rb, ca, cb)
+        # Le masque lit les voisins à deux mailles : la fenêtre est élargie d'autant, sans sortir de la grille.
+        pa, qa = max(0, ra - 2), max(0, ca - 2)
+        around = image[pa : min(rows, rb + 2), qa : min(cols, cb + 2)]
+        if to_class is not None:
+            around = to_class[around]
+        is_peak = _isolated_peak_mask(around, ra - pa, rb - pa, ca - qa, cb - qa)
         if is_peak is not None:
             # Les pics sont rares : seuls les points dont une des deux lignes de mailles porte un pic lisent le masque.
             peak_rows = is_peak.any(axis=1)
@@ -547,9 +574,9 @@ def _sample_bilinear(
                         super_cell_px = (np.hypot(ux, uy) > 1.0) | (np.hypot(vx, vy) > 1.0)
                 r_core = float(np.sqrt(float(_PEAK_CORE_RADIUS_SQ)))
                 r_cone = max(_PEAK_CONE_RADIUS, r_core + 1e-6)
-                base_h = val[hit_idx].copy()
-                wet_h = base_h >= _LOG_THRESHOLDS[0]
-                best_h = base_h.copy()
+                bases = [val[hit_idx] for val in values]
+                wet_h = bases[0] >= _LOG_THRESHOLDS[0]
+                best = [base.copy() for base in bases]
                 for pm, rr, cc in ((p00, rn0, lc0), (p01, rn0, lc1), (p10, rn1, lc0), (p11, rn1, lc1)):
                     m_sub = pm[hit_near]
                     if not m_sub.any():
@@ -566,24 +593,66 @@ def _sample_bilinear(
                         continue
                     w = np.clip((r_cone - dist) / (r_cone - r_core), 0.0, 1.0)
                     w = np.where(in_px_box, 1.0, w).astype(np.float32)
-                    cls_nn = np.minimum(sub[rr[hit_idx], cc[hit_idx]], 9)
-                    peak_log = _CLASS_TO_LOG[cls_nn]
-                    cand = base_h + w * (peak_log - base_h)
-                    best_h = np.where(allow, np.maximum(best_h, cand), best_h)
-                val[hit_idx] = best_h
+                    for k, (logs, base) in enumerate(zip(grids, bases, strict=True)):
+                        cand = base + w * (logs[rr[hit_idx], cc[hit_idx]] - base)
+                        best[k] = np.where(allow, np.maximum(best[k], cand), best[k])
+                for val, best_h in zip(values, best, strict=True):
+                    val[hit_idx] = best_h
 
-    out = np.searchsorted(_LOG_THRESHOLDS, val, side="right").astype(np.uint8)
-    if all_in:
-        return out.reshape(px.shape), inside
-    image = np.zeros(px.shape, dtype=np.uint8)
-    image[inside] = out
-    return image, inside
+    return values[0], values[1] if to_log is not None else None, inside
 
 
-def sample_classes(frame: RadarFrame, z: int, lon_grid: np.ndarray, lat_grid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Les classes de l'image aux points donnés (interpolées si l'image n'est pas réduite au zoom `z`, sinon lues dans l'image
-    réduite) et où ces points tombent dans la grille de l'image."""
-    area = frame.area
+def _on_grid(flat: np.ndarray, inside: np.ndarray) -> np.ndarray:
+    """Les valeurs des points `inside`, remises dans la forme de la grille de points (0 ailleurs)."""
+    if flat.size == inside.size:
+        return flat.reshape(inside.shape)
+    image = np.zeros(inside.shape, dtype=np.uint8)
+    image[inside] = flat
+    return image
+
+
+def _sample_bilinear(
+    image: np.ndarray,
+    area: RadarArea,
+    px: np.ndarray,
+    py: np.ndarray,
+    *,
+    to_class: np.ndarray | None = None,
+    preserve_peaks: bool = True,
+    pixel_grid: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Les classes aux points donnés, interpolées (`_interpolate`) puis reclassées, et où ces points tombent dans la grille."""
+    log, _, inside = _interpolate(
+        image, area, px, py, to_class=to_class, to_log=None, preserve_peaks=preserve_peaks, pixel_grid=pixel_grid
+    )
+    if log is None:
+        return np.zeros(px.shape, dtype=np.uint8), inside
+    return _on_grid(np.searchsorted(_LOG_THRESHOLDS, log, side="right").astype(np.uint8), inside), inside
+
+
+@dataclass(frozen=True)
+class SmoothSample:
+    """Une fenêtre du rendu continu : code et palier d'opacité du bord de chaque pixel. Un code vaut 0 exactement où la classe du
+    rendu en classes vaut 0."""
+
+    codes: np.ndarray
+    edge: np.ndarray | None  # None : pas de bord adouci (image réduite, un pixel vaut un bloc)
+    inside: np.ndarray
+
+    def png(self) -> bytes:
+        if not self.codes.any():
+            return TRANSPARENT_TILE
+        index = SMOOTH_INDEX[-1][self.codes] if self.edge is None else SMOOTH_INDEX[self.edge, self.codes]
+        return encode_png(index, SMOOTH_PALETTE)
+
+
+def smooth_codes(log: np.ndarray, wet: np.ndarray) -> np.ndarray:
+    """Le code de chaque valeur interpolée ; 0 hors de `wet`, et au moins 1 dedans."""
+    return np.where(wet, np.maximum(np.searchsorted(CODE_LOG_LEVELS, log, side="right"), 1), 0).astype(np.uint8)
+
+
+def _positions(area: RadarArea, lon_grid: np.ndarray, lat_grid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Les points donnés dans le repère de la zone, diffusés sur toute la grille de points."""
     px, py = area.project(lat_grid, lon_grid)
     target_shape = np.broadcast_shapes(lat_grid.shape, lon_grid.shape)
     if px.shape != target_shape or py.shape != target_shape:
@@ -591,25 +660,64 @@ def sample_classes(frame: RadarFrame, z: int, lon_grid: np.ndarray, lat_grid: np
             np.broadcast_to(px, target_shape),
             np.broadcast_to(py, target_shape),
         )
-    factor = pool_factor(z, area.ref_lat, area.pixel_m)
-    if factor == 1:
-        return _sample_bilinear(frame.classes, area, px, py, preserve_peaks=z >= 7, pixel_grid=z >= 7)
+    return px, py
+
+
+def _sample_pooled(frame: RadarFrame, factor: int, px: np.ndarray, py: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Les codes de l'image réduite aux points donnés, et où ces points tombent dans la grille."""
+    area = frame.area
     cell = area.pixel_m * factor
     col = np.floor(px / cell).astype(np.int64)
     row = np.floor((area.top_m - py) / cell).astype(np.int64)
     pooled = frame.pooled(factor)
     inside = (col >= 0) & (col < pooled.shape[1]) & (row >= 0) & (row < pooled.shape[0])
-    image = np.zeros(target_shape, dtype=np.uint8)
+    codes = np.zeros(px.shape, dtype=np.uint8)
     if inside.any():
-        image[inside] = pooled[row[inside], col[inside]]
-    return image, inside
+        codes[inside] = pooled[row[inside], col[inside]]
+    return codes, inside
 
 
-def tile_png(frame: RadarFrame, z: int, x: int, y: int) -> bytes:
+def sample_classes(frame: RadarFrame, z: int, lon_grid: np.ndarray, lat_grid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Les classes de l'image aux points donnés (interpolées si l'image n'est pas réduite au zoom `z`, sinon lues dans l'image
+    réduite) et où ces points tombent dans la grille de l'image."""
+    area = frame.area
+    px, py = _positions(area, lon_grid, lat_grid)
+    factor = pool_factor(z, area.ref_lat, area.pixel_m)
+    if factor == 1:
+        return _sample_bilinear(
+            frame.codes, area, px, py, to_class=CODE_TO_CLASS, preserve_peaks=z >= 7, pixel_grid=z >= 7
+        )
+    codes, inside = _sample_pooled(frame, factor, px, py)
+    return CODE_TO_CLASS[codes], inside
+
+
+def sample_smooth(frame: RadarFrame, z: int, lon_grid: np.ndarray, lat_grid: np.ndarray) -> SmoothSample:
+    """Comme `sample_classes`, pour le rendu continu : mêmes pixels mouillés, intensité à 3 % près au lieu de la classe.
+
+    Une image réduite n'est pas interpolée : un pixel d'écran y vaut déjà un à deux blocs, et la moyenne de blocs voisins
+    étalerait la pluie ou affaiblirait les averses. Elle gagne seulement les couleurs intermédiaires."""
+    area = frame.area
+    px, py = _positions(area, lon_grid, lat_grid)
+    factor = pool_factor(z, area.ref_lat, area.pixel_m)
+    if factor != 1:
+        codes, inside = _sample_pooled(frame, factor, px, py)
+        return SmoothSample(codes, None, inside)
+    class_log, code_log, inside = _interpolate(
+        frame.codes, area, px, py, to_class=CODE_TO_CLASS, to_log=CODE_TO_LOG, preserve_peaks=z >= 7, pixel_grid=z >= 7
+    )
+    if class_log is None or code_log is None:
+        return SmoothSample(np.zeros(px.shape, dtype=np.uint8), None, inside)
+    codes = smooth_codes(code_log, class_log >= _LOG_THRESHOLDS[0])
+    return SmoothSample(_on_grid(codes, inside), _on_grid(edge_of(class_log), inside), inside)
+
+
+def tile_png(frame: RadarFrame, z: int, x: int, y: int, style: TileStyle = "classes") -> bytes:
     """La tuile (z, x, y) de la carte Web Mercator (schéma « slippy map ») : PNG de 256 px, transparent où il ne pleut pas."""
     if not (0 <= z <= MAX_ZOOM) or not (0 <= x < 2**z) or not (0 <= y < 2**z):
         raise ValueError("tuile hors de la carte")
     lon_grid, lat_grid = _tile_lonlat_1d(z, x, y)
+    if style == "smooth":
+        return sample_smooth(frame, z, lon_grid, lat_grid).png()
     image, inside = sample_classes(frame, z, lon_grid, lat_grid)
     if not inside.any() or not image.any():
         return TRANSPARENT_TILE

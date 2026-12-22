@@ -106,6 +106,7 @@ from app.radar_nowcast import SOURCE_MODEL as NOWCAST_SOURCE_MODEL
 from app.radar_nowcast import STEP_S as NOWCAST_STEP_S
 from app.radar_nowcast import STEPS as NOWCAST_STEPS
 from app.radar_nowcast import NowcastStore, OutsideError, speed_and_origin
+from app.radar_scale import TileStyle
 from app.radar_world import WORLD_AREAS
 from app.security import ApiKeyMiddleware
 from app.services.weather import WeatherAggregatorService
@@ -170,10 +171,19 @@ def make_http_client(cfg: Settings) -> tuple[httpx.AsyncClient, SharedQuota | No
     return httpx.AsyncClient(event_hooks=quota.event_hooks()), quota
 
 
+# Le rendu dessiné d'avance : celui que demandent les cartes. Les tuiles en classes sont dessinées à la demande.
+PRERENDERED_STYLE: TileStyle = "smooth"
+# Le paramètre `style` des routes de tuiles.
+STYLE_QUERY = Query(
+    "classes",
+    description="`classes` : une couleur par classe de la légende. `smooth` : couleurs interpolées entre les seuils, mêmes pixels mouillés.",
+)
+
+
 def prerender_piaf(prerenderer: Prerenderer, run: PiafRun) -> None:
     """Pré-rendu des tuiles d'un nouveau run PIAF (toutes ses échéances)."""
-    steps = [(int(run.step_time(k).timestamp()), partial(piaf_tile_png, grid)) for k, grid in enumerate(run.steps)]
-    prerenderer.piaf_run(int(run.run.timestamp()), steps, grid_bounds(run.steps[0]))
+    steps = [(int(run.step_time(k).timestamp()), partial(piaf_tile_png, grid, style=PRERENDERED_STYLE)) for k, grid in enumerate(run.steps)]
+    prerenderer.piaf_run(int(run.run.timestamp()), steps, grid_bounds(run.steps[0]), PRERENDERED_STYLE)
 
 
 def prerender_radar(prerenderer: Prerenderer, radar: RadarCollector, frame: RadarFrame, stamp: int) -> None:
@@ -183,9 +193,10 @@ def prerender_radar(prerenderer: Prerenderer, radar: RadarCollector, frame: Rada
         radar.area.slug,
         frame.epoch,
         stamp,
-        partial(tile_png, frame),
+        partial(tile_png, frame, style=PRERENDERED_STYLE),
         radar.area.bounds,
         keep=lambda epoch, written: store.stamp(epoch) == written,
+        style=PRERENDERED_STYLE,
     )
 
 
@@ -207,9 +218,10 @@ def prerender_merged(prerenderer: Prerenderer, merged: MergedEurope, epoch: int)
         merged.area.slug,
         epoch,
         resolved.stamp,
-        resolved.tile,
+        partial(resolved.tile, style=PRERENDERED_STYLE),
         merged.area.bounds,
         keep=lambda kept, written: merged.stamp(kept) == written,
+        style=PRERENDERED_STYLE,
     )
 
 
@@ -699,6 +711,7 @@ def create_app(
         x: int,
         y: int,
         run: int | None = Query(None, description="Run PIAF (epoch UTC) lu dans `tile_path` de `/v1/rain-nowcast/frames`."),
+        style: TileStyle = STYLE_QUERY,
     ) -> Response:
         """Une tuile PNG (256 px, Web Mercator, zooms 3 à 10) d'une échéance du dernier run PIAF (chargé à la demande si besoin).
 
@@ -712,7 +725,7 @@ def create_app(
         if run is not None and tiles.enabled:
             # La tuile du run demandé déjà sur disque (pré-rendue, ou dessinée par l'un des deux processus) : servie sans attendre
             # le run en mémoire, même juste après un redémarrage.
-            kept = await run_in_threadpool(tiles._read_raw, tiles.piaf_tile(run, epoch, z, x, y))
+            kept = await run_in_threadpool(tiles._read_raw, tiles.piaf_tile(run, epoch, z, x, y, style))
             if kept is not None:
                 record_cache_request("tile_store", "hit")
                 return Response(
@@ -728,7 +741,7 @@ def create_app(
         if grid is None:
             raise HTTPException(status_code=404, detail="Échéance PIAF inconnue dans le run courant.")
         drawn = int(piaf.run.timestamp())
-        png = await run_in_threadpool(tiles.fetch, tiles.piaf_tile(drawn, epoch, z, x, y), partial(piaf_tile_png, grid, z, x, y))
+        png = await run_in_threadpool(tiles.fetch, tiles.piaf_tile(drawn, epoch, z, x, y, style), partial(piaf_tile_png, grid, z, x, y, style))
         return Response(
             content=png,
             media_type="image/png",
@@ -1055,6 +1068,7 @@ def create_app(
         x: int,
         y: int,
         want_complete: int | None = None,
+        style: TileStyle = "classes",
     ) -> Response:
         radar = radar_of(request, slug)
         if not (0 <= z <= MAX_ZOOM) or not (0 <= x < 2**z) or not (0 <= y < 2**z):
@@ -1066,8 +1080,8 @@ def create_app(
                 raise HTTPException(status_code=404, detail="Image radar inconnue ou déjà purgée.")
             png = await run_in_threadpool(
                 tiles.fetch,
-                tiles.radar_tile(radar.area.slug, epoch, resolved.stamp, z, x, y),
-                lambda: resolved.tile(z, x, y),
+                tiles.radar_tile(radar.area.slug, epoch, resolved.stamp, z, x, y, style),
+                lambda: resolved.tile(z, x, y, style),
             )
             if png is None:
                 raise HTTPException(status_code=404, detail="Image radar inconnue ou déjà purgée.")
@@ -1094,9 +1108,9 @@ def create_app(
 
         def draw() -> bytes | None:
             frame = radar.store.load(epoch)
-            return tile_png(frame, z, x, y) if frame is not None else None
+            return tile_png(frame, z, x, y, style) if frame is not None else None
 
-        png = await run_in_threadpool(tiles.fetch, tiles.radar_tile(radar.area.slug, epoch, stamp, z, x, y), draw)
+        png = await run_in_threadpool(tiles.fetch, tiles.radar_tile(radar.area.slug, epoch, stamp, z, x, y, style), draw)
         if png is None:
             raise HTTPException(status_code=404, detail="Image radar inconnue ou déjà purgée.")
         return Response(content=png, media_type="image/png", headers={"Cache-Control": "public, max-age=86400, immutable"})
@@ -1114,10 +1128,11 @@ def create_app(
         x: int,
         y: int,
         complete: int | None = Query(default=None, ge=0, le=1),
+        style: TileStyle = STYLE_QUERY,
     ) -> Response:
         """Une tuile PNG (256 px, Web Mercator) d'une image radar de la métropole ; l'adresse contient la date, donc elle ne change jamais."""
         epoch, want = _parse_tile_stamp(stamp, complete)
-        return await tile_of(request, METROPOLE.slug, epoch, z, x, y, want)
+        return await tile_of(request, METROPOLE.slug, epoch, z, x, y, want, style)
 
     @app.get("/v1/radar/{area}/frames", response_model=RadarFramesResponse, tags=["Radar"])
     async def get_radar_area_frames(request: Request, response: Response, area: str) -> RadarFramesResponse:
@@ -1178,10 +1193,11 @@ def create_app(
         x: int,
         y: int,
         complete: int | None = Query(default=None, ge=0, le=1),
+        style: TileStyle = STYLE_QUERY,
     ) -> Response:
         """Une tuile PNG (256 px, Web Mercator) d'une image d'une mosaïque radar ; l'adresse contient son tampon (`{epoch}` ou `{epoch}-0` / `{epoch}-1`)."""
         epoch, want = _parse_tile_stamp(stamp, complete)
-        return await tile_of(request, area, epoch, z, x, y, want)
+        return await tile_of(request, area, epoch, z, x, y, want, style)
 
     @app.get("/v1/forecast", tags=["Compatibilité Open-Meteo"])
     async def proxy_open_meteo_forecast(request: Request) -> JSONResponse:
