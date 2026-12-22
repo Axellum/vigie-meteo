@@ -75,6 +75,9 @@ class Settings(BaseSettings):
     # Les zones dont la pluie des îles est prolongée de 30 min par le mouvement des averses (`app/radar_nowcast.py`, aucune
     # requête de plus) : les Antilles seulement (banc du 28/11/2026). Vide = coupé.
     radar_nowcast_areas: str = Field(default="antilles", alias="METEO_RADAR_NOWCAST_AREAS")
+    # Growing blur of that nowcast (`BLUR_KM`), off: it helped on mainland France's radar images (MeteoNet, 2018), and is not measured on
+    # the West Indies yet.
+    radar_nowcast_blur: bool = Field(default=False, alias="METEO_RADAR_NOWCAST_BLUR")
     # Radar hors de France (`app/radar_world.py`, aucune clé) : `europe` = composite OPERA d'EUMETNET (API Open Radar Data de
     # MeteoGate, anonyme, ~650 Mo lus par jour), `north-america` = mosaïque d'ECCC (GeoMet WMS). Vide = coupé.
     radar_world_areas: str = Field(default="europe,north-america", alias="METEO_RADAR_WORLD_AREAS")
