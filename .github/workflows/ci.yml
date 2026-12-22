@@ -44,4 +44,4 @@ jobs:
         run: python -m ruff check .
 
       - name: Tests (pytest)
-        run: python -m pytest -q
+        run: python -m pytest -q -n 4  # four processors on the runner
