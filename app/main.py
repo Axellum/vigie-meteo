@@ -7,6 +7,7 @@ import logging
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -78,6 +79,7 @@ from app.models import (
     ProbabilitiesResponse,
     ProbabilityWindow,
     ProblemDetail,
+    RadarComputedFrames,
     RadarFrameInfo,
     RadarFramesResponse,
     RadarLegendClass,
@@ -97,8 +99,9 @@ from app.models import (
 )
 from app.piaf_grid import grid_bounds, piaf_tile_png
 from app.quota import SharedQuota
-from app.radar_grid import AREAS, MAX_ZOOM, METROPOLE, MIN_ZOOM, RadarFrame, legend, tile_png
-from app.radar_merge import MAX_EPOCH_GAP_S, MergedEurope
+from app.radar_grid import AREAS, MAX_ZOOM, METROPOLE, MIN_ZOOM, RadarFrame, legend, sample_smooth, tile_png
+from app.radar_merge import MAX_EPOCH_GAP_S, MergedEurope, MergedFrame
+from app.radar_motion import MAX_GAP_S, STEP_S, MotionField, MotionStore, computed_epochs, computed_tile_png
 from app.radar_nowcast import ATTRIBUTION as NOWCAST_ATTRIBUTION
 from app.radar_nowcast import ISLANDS as NOWCAST_ISLANDS
 from app.radar_nowcast import MIN_MM_H as NOWCAST_MIN_MM_H
@@ -237,6 +240,61 @@ def prerender_france_frame(prerenderer: Prerenderer, radar: RadarCollector, merg
             prerender_merged(prerenderer, merged, frame.epoch)
 
 
+def served_epochs(radar: Any) -> list[int]:
+    """Les images complètes d'une zone, de la plus ancienne à la plus récente."""
+    if isinstance(radar, MergedEurope):
+        return [epoch for epoch, complete in radar.frames_status() if complete]
+    return radar.store.epochs()
+
+
+def served_stamp(radar: Any, epoch: int) -> int | None:
+    """Le tampon d'une image complète, la même clé que ses tuiles ; None si elle n'est plus là."""
+    if isinstance(radar, MergedEurope):
+        held = radar.resolve_served(epoch, 1)
+        return held.stamp if held is not None else None
+    return radar.store.stamp(epoch)
+
+
+def motion_between(tiles: TileStore, motions: MotionStore, radar: Any, start: tuple[int, int], end: tuple[int, int]) -> MotionField | None:
+    """Le mouvement des averses entre deux images `(époque, tampon)` d'une zone (sur la seule grille d'OPERA pour l'Europe fusionnée)."""
+    folder = tiles.radar_computed_dir(radar.area.slug, start, end)
+
+    def load() -> tuple[RadarFrame, RadarFrame] | None:
+        first, last = radar.store.load(start[0]), radar.store.load(end[0])
+        return (first, last) if first is not None and last is not None and first.area is last.area else None
+
+    return motions.fetch((radar.area.slug, start, end), folder / "motion.npz" if folder is not None else None, radar.area, load)
+
+
+def prepare_motion(prerenderer: Prerenderer, motions: MotionStore, radar: Any) -> None:
+    """Après une nouvelle image : le mouvement depuis la précédente, pour que la première tuile calculée ne l'attende pas."""
+
+    def job() -> None:
+        epochs = served_epochs(radar)[-2:]
+        if len(epochs) < 2 or not computed_epochs(*epochs):
+            return
+        pair = [(epoch, stamp) for epoch in epochs if (stamp := served_stamp(radar, epoch)) is not None]
+        if len(pair) == 2:
+            motion_between(prerenderer.store, motions, radar, pair[0], pair[1])
+
+    prerenderer.submit(f"mouvement {radar.area.slug}", job)
+
+
+def after_new_frame(
+    prerender: Callable[[RadarFrame, int], None] | None,
+    prerenderer: Prerenderer,
+    motions: MotionStore,
+    radars: list[Any],
+    frame: RadarFrame,
+    stamp: int,
+) -> None:
+    """Une nouvelle image : ses tuiles d'abord, puis le mouvement qui y mène."""
+    if prerender is not None:
+        prerender(frame, stamp)
+    for radar in radars:
+        prepare_motion(prerenderer, motions, radar)
+
+
 def create_app(
     settings: Settings | None = None,
     http_client: httpx.AsyncClient | None = None,
@@ -269,6 +327,10 @@ def create_app(
         # Le pré-rendu n'est branché qu'avec les tâches de fond (client HTTP à nous) : les tests l'appellent eux-mêmes.
         prerenderer = Prerenderer(tiles)
         app_instance.state.prerenderer = prerenderer
+        motions = MotionStore()
+        app_instance.state.radar_motions = motions
+        # Une tuile calculée coûte plusieurs tuiles mesurées : deux à la fois par processus, sans occuper les fils des autres routes.
+        app_instance.state.radar_computing = asyncio.Semaphore(2)
         app_instance.state.cache = cache
         app_instance.state.om_collector = om_collector
         app_instance.state.now_collector = now_collector
@@ -334,13 +396,17 @@ def create_app(
 
         if own_client and tiles.enabled:
             now_collector.on_new_run = partial(prerender_piaf, prerenderer)
-            for radar in radars.values():
+            for slug, radar in radars.items():
                 if radar is europe and merged is not None:
                     radar.on_new_frame = lambda frame, _stamp, view=merged: prerender_merged(prerenderer, view, frame.epoch)
                 elif radar is france:
                     radar.on_new_frame = partial(prerender_france_frame, prerenderer, radar, merged)
                 else:
                     radar.on_new_frame = partial(prerender_radar, prerenderer, radar)
+                if cfg.radar_computed:
+                    # Une image de la métropole complète aussi celle d'Europe : leur mouvement est préparé avec la leur.
+                    targets = [views[slug]] + ([merged] if radar is france and merged is not None else [])
+                    radar.on_new_frame = partial(after_new_frame, radar.on_new_frame, prerenderer, motions, targets)
             await run_in_threadpool(tiles.drop_other_styles)
             # Après un redémarrage : la dernière image de chaque zone, si ses tuiles ne sont pas déjà toutes sur disque.
             for radar in radars.values():
@@ -1044,6 +1110,13 @@ def create_app(
                 )
                 for e, done in frame_items
             ],
+            computed=RadarComputedFrames(
+                step_seconds=STEP_S,
+                max_gap_seconds=MAX_GAP_S,
+                tile_path=f"/v1/radar/{area.slug}/computed/{{start}}/{{end}}/{{epoch}}/{{z}}/{{x}}/{{y}}.png",
+            )
+            if cfg.radar_computed
+            else None,
         )
 
     def _parse_tile_stamp(raw_stamp: str, complete_query: int | None) -> tuple[int, int | None]:
@@ -1198,6 +1271,62 @@ def create_app(
         """Une tuile PNG (256 px, Web Mercator) d'une image d'une mosaïque radar ; l'adresse contient son tampon (`{epoch}` ou `{epoch}-0` / `{epoch}-1`)."""
         epoch, want = _parse_tile_stamp(stamp, complete)
         return await tile_of(request, area, epoch, z, x, y, want, style)
+
+    @app.get("/v1/radar/{area}/computed/{start}/{end}/{epoch}/{z}/{x}/{y}.png", tags=["Radar"], response_class=Response)
+    async def get_radar_computed_tile(
+        request: Request, area: str, start: int, end: int, epoch: int, z: int, x: int, y: int, style: TileStyle = STYLE_QUERY
+    ) -> Response:
+        """Une tuile d'une image **calculée** entre deux images mesurées (`start`, `end`) qui se suivent : la pluie des deux, déplacée le
+        long du mouvement des averses jusqu'à `epoch` (un simple fondu quand aucun mouvement n'est trouvé). Pas une mesure : la réponse
+        porte `X-Radar-Computed: 1`."""
+        radar = radar_of(request, area)
+        if not cfg.radar_computed:
+            raise HTTPException(status_code=404, detail="Images calculées coupées.")
+        if not (0 <= z <= MAX_ZOOM) or not (0 <= x < 2**z) or not (0 <= y < 2**z):
+            raise HTTPException(status_code=404, detail="Tuile hors de la carte.")
+        if epoch not in computed_epochs(start, end):
+            raise HTTPException(status_code=404, detail="Instant sans image calculée.")
+
+        def pair() -> tuple[tuple[int, int], tuple[int, int]] | None:
+            epochs = served_epochs(radar)
+            if start not in epochs or end not in epochs or epochs.index(end) != epochs.index(start) + 1:
+                return None
+            first, last = served_stamp(radar, start), served_stamp(radar, end)
+            return ((start, first), (end, last)) if first is not None and last is not None else None
+
+        found = await run_in_threadpool(pair)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Ces deux images ne se suivent pas, ou sont déjà purgées.")
+        tiles: TileStore = request.app.state.tiles
+
+        def sampler(at: int) -> Any:
+            held = radar.resolve_served(at, 1) if isinstance(radar, MergedEurope) else radar.store.load(at)
+            if held is None:
+                return None
+            return partial(held.sample, z) if isinstance(held, MergedFrame) else partial(sample_smooth, held, z)
+
+        def draw() -> bytes | None:
+            motion = motion_between(tiles, request.app.state.radar_motions, radar, *found)
+            first, last = sampler(start), sampler(end)
+            if motion is None or first is None or last is None:
+                return None
+            return computed_tile_png(motion, first, last, (epoch - start) / (end - start), z, x, y, style)
+
+        folder = tiles.radar_computed_dir(radar.area.slug, *found)
+        path = tiles.tile_path(tiles.style_dir(folder / str(epoch), style), z, x, y) if folder is not None else None
+        png = await run_in_threadpool(tiles.read, path)
+        if png is None:
+            async with request.app.state.radar_computing:
+                png = await run_in_threadpool(draw)
+            if png is None:
+                raise HTTPException(status_code=404, detail="Image radar inconnue ou déjà purgée.")
+            if path is not None:
+                await run_in_threadpool(tiles.write, path, png)
+        return Response(
+            content=png,
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=86400, immutable", "X-Radar-Computed": "1"},
+        )
 
     @app.get("/v1/forecast", tags=["Compatibilité Open-Meteo"])
     async def proxy_open_meteo_forecast(request: Request) -> JSONResponse:

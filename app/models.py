@@ -172,6 +172,17 @@ class RadarNowcastResponse(BaseModel):
     attribution: str
 
 
+class RadarComputedFrames(BaseModel):
+    """Les images **calculées** qui peuvent être demandées entre deux images mesurées. Ce ne sont pas des mesures."""
+
+    step_seconds: int = Field(..., description="Une image calculée tous les tant de secondes après la première des deux images.")
+    max_gap_seconds: int = Field(..., description="Rien n'est calculé entre deux images plus éloignées que cela.")
+    tile_path: str = Field(
+        ...,
+        description="Modèle de chemin d'une tuile : `{start}` et `{end}` sont deux images complètes qui se suivent dans `frames`, `{epoch}` un instant entre les deux.",
+    )
+
+
 class RadarFramesResponse(BaseModel):
     """Les images radar gardées (`GET /v1/radar/{area}/frames`), de la plus ancienne à la plus récente."""
 
@@ -187,7 +198,10 @@ class RadarFramesResponse(BaseModel):
     max_zoom: int
     tile_path: str = Field(..., description="Modèle de chemin d'une tuile PNG 256 px (Web Mercator) : `{epoch}`, `{z}`, `{x}`, `{y}`.")
     legend: list[RadarLegendClass] = Field(..., description="Les classes d'intensité, de la plus faible à la plus forte.")
-    frames: list[RadarFrameInfo]
+    frames: list[RadarFrameInfo] = Field(..., description="Les images mesurées, et elles seules.")
+    computed: RadarComputedFrames | None = Field(
+        default=None, description="Les images calculées entre les mesurées, pour une animation à la minute ; null si la passerelle n'en fait pas."
+    )
 
 
 class RainNowcastFrameInfo(BaseModel):

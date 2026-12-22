@@ -80,6 +80,8 @@ class Settings(BaseSettings):
     radar_world_areas: str = Field(default="europe,north-america", alias="METEO_RADAR_WORLD_AREAS")
     # Gardées moins longtemps que celles de Météo-France : une image de ces zones pèse plus lourd, et la carte n'en montre que 35 min.
     radar_world_keep_minutes: int = Field(default=60, ge=15, le=1440, alias="METEO_RADAR_WORLD_KEEP_MINUTES")
+    # Images calculées entre deux images mesurées, une par minute (`app/radar_motion.py`), pour l'animation. 0 = coupé.
+    radar_computed: bool = Field(default=True, alias="METEO_RADAR_COMPUTED")
     opera_api_url: str = Field(default="https://api.meteogate.eu/eu-eumetnet-weather-radar", alias="METEO_OPERA_API_URL")
     geomet_wms_url: str = Field(default="https://geo.weather.gc.ca/geomet", alias="METEO_GEOMET_WMS_URL")
 
