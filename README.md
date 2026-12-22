@@ -167,7 +167,7 @@ du modèle : [`app/data/rain-model.md`](app/data/rain-model.md).
 Coupé par défaut ; `METEO_RAIN_MODEL_SHADOW=1` l'allume. Le calcul suit les tuiles de chaque image de la métropole, dans le même fil de
 priorité basse et dans un seul des deux processus. **Aucune requête de plus** vers le portail : il relit les images déjà gardées. Une image
 absente (t, t-5, t-10 ou t-15 min) : rien n'est écrit. Mesuré le 22/12/2026 sur une scène inventée (PC de développement) : 1,3 à 1,5 s de
-processeur et 81 Mo au pic par image, ~8 Mo gardés, ~10 Ko sur disque (~3 Mo par jour, `METEO_RAIN_MODEL_KEEP_DAYS`, 30 jours par défaut).
+processeur et 81 Mo au pic par image (88 pour la première), ~8 Mo gardés, ~10 Ko sur disque (~3 Mo par jour, `METEO_RAIN_MODEL_KEEP_DAYS`, 30 jours par défaut).
 
 ### Tuiles de la pluie prochaine (PIAF)
 

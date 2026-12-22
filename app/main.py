@@ -114,7 +114,7 @@ from app.radar_nowcast import STEPS as NOWCAST_STEPS
 from app.radar_nowcast import NowcastStore, OutsideError, speed_and_origin
 from app.radar_scale import TileStyle
 from app.radar_world import WORLD_AREAS
-from app.rain_model import RainShadow
+from app.rain_model import IMAGES_NEEDED_S, RainShadow
 from app.security import ApiKeyMiddleware
 from app.services.weather import WeatherAggregatorService
 from app.tile_store import Prerenderer, TileStore
@@ -393,8 +393,10 @@ def shadow_after_new_frame(
     if previous is not None:
         previous(frame, stamp)
 
+    epoch = frame.epoch  # l'heure seule : garder l'image (12 Mo) jusqu'à la fin des tuiles ne servirait à rien
+
     def job() -> None:
-        shadow.run(frame.epoch)
+        shadow.run(epoch)
 
     prerenderer.submit("pluie apprise", job)
 
@@ -404,6 +406,8 @@ def watch_rain_model(cfg: Settings, prerenderer: Prerenderer, radar: RadarCollec
     if not cfg.rain_model_shadow:
         return None
     folder = radar.store.directory
+    if radar.store.keep_seconds < IMAGES_NEEDED_S:
+        log.warning("pluie apprise : images radar gardées %d min, il en faut %d ; rien ne sera calculé", radar.store.keep_seconds // 60, IMAGES_NEEDED_S // 60)
     # Un lecteur à part, sans image en mémoire : celles que gardent les tuiles ne sont pas chassées par les trois plus anciennes.
     images = RadarStore(folder, keep_seconds=radar.store.keep_seconds, memory_frames=0)
     shadow = RainShadow(
@@ -413,6 +417,7 @@ def watch_rain_model(cfg: Settings, prerenderer: Prerenderer, radar: RadarCollec
         keep_days=cfg.rain_model_keep_days,
     )
     radar.on_new_frame = partial(shadow_after_new_frame, radar.on_new_frame, prerenderer, shadow)
+    log.info("pluie apprise : calculée en ombre dans %s, jamais servie", shadow.directory.name)
     return shadow
 
 
@@ -546,6 +551,8 @@ def create_app(
                         await run_in_threadpool(prerender_merged, prerenderer, merged, latest[-1])
                 else:
                     await run_in_threadpool(prerender_latest_radar, prerenderer, radar)
+        elif own_client and cfg.rain_model_shadow:
+            log.warning("pluie apprise demandée mais non calculée : elle a besoin d'une base sur disque")
 
         radar_tasks = [
             asyncio.create_task(radar.run_forever())

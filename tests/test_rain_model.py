@@ -10,7 +10,8 @@ import pytest
 from app import rain_model as rm
 from app.config import Settings
 from app.main import create_app, shadow_after_new_frame, watch_rain_model
-from app.radar_grid import RadarFrame
+from app.radar_grid import PIXEL_M, SIZE, TOP_M, RadarFrame, project
+from app.radar_scale import codes_from_mm_h
 from tests import rain_scene as scene
 
 # Calculé par le code de l'apprentissage (SciPy et scikit-learn, absents d'ici) sur la même scène inventée.
@@ -66,20 +67,60 @@ def test_a_dry_country_has_no_motion_and_low_chances(reference):
     assert rm.probabilities(x).max() < 0.05
 
 
+# Quatre pluviomètres près des averses de la scène, posés à la main sur la grille : numéro, latitude, longitude, ligne, colonne.
+GAUGES = (
+    (37253001, 47.2650, 0.9932, 626, 699),  # vie-privee-ok : station publique
+    (63089001, 45.8607, 3.2143, 486, 921),  # vie-privee-ok : station publique
+    (8401001, 49.4238, 4.4925, 842, 1049),  # vie-privee-ok : station publique
+    (50410003, 48.5857, -1.5052, 759, 449),  # vie-privee-ok : station publique
+)
+
+
+def _pixel(lat, lon):
+    x, y = project(np.array([lat]), np.array([lon]))
+    return int((TOP_M - y[0]) / PIXEL_M), int(x[0] / PIXEL_M)
+
+
+@pytest.mark.parametrize(
+    ("mm_h", "pixels_away", "rains"), [(0.12, 0, True), (0.06, 0, False), (0.6, 2, True), (0.6, 3, False), (0.3, 1, False)]
+)
+def test_the_rule_is_on_the_spot_or_strong_within_a_kilometre(mm_h, pixels_away, rains):
+    lat, lon = 48.8217, 2.3378  # vie-privee-ok : Paris
+    row, col = _pixel(lat, lon)
+    for down, right in ((0, 1), (1, 0), (0, -1), (-1, 0)):
+        codes = np.zeros((SIZE, SIZE), np.uint8)
+        codes[row + down * pixels_away, col + right * pixels_away] = codes_from_mm_h(np.array([mm_h], np.float32))[0]
+        assert rm.radar_rule(codes, np.array([lat]), np.array([lon]))[0] == rains
+
+
 @pytest.fixture
 def shadow(tmp_path, frames):
     epochs = {scene.EPOCH + 60 * m: f for m, f in frames.items()}
     return rm.RainShadow(tmp_path / "rain-shadow", epochs.get, scene.covered, keep_days=30)
 
 
-def test_the_shadow_writes_one_file_per_image(shadow):
+def test_the_shadow_writes_one_file_per_image(shadow, frames):
     assert shadow.run(scene.EPOCH) is True
     with np.load(shadow.directory / "2026-12-22" / f"{scene.EPOCH}.npz") as z:
         n = len(z["station"])
         assert z["chances"].shape == (n, 4) and z["chances"].dtype == np.uint8 and z["chances"].max() <= rm.PROBABILITY_SCALE
         assert z["rule"].shape == z["seen"].shape == (n,) and z["rule"].any() and not z["rule"].all()
+        assert not z["seen"].all()  # des stations de la pointe bretonne sont hors de la zone mesurée
+        station, chances, seen, rule = z["station"], z["chances"], z["seen"], z["rule"]
     assert shadow.run(scene.EPOCH) is False  # déjà calculée
     assert [p.suffix for p in shadow.directory.rglob("*") if p.is_file()] == [".npz"]
+
+
+    # Ce qui est rangé pour un pluviomètre est bien le calcul fait à sa place : ni décalé, ni mal mis à l'échelle.
+    numbers, lat, lon, row, col = (np.array(v) for v in zip(*GAUGES, strict=True))
+    where = [int(np.flatnonzero(station == number)[0]) for number in numbers]
+    covered = rm.covered_1km(scene.covered())
+    x, _ = rm.features(lambda m: rm.rain_1km(frames[m].codes, covered), covered, scene.EPOCH, row, col)
+    expected = rm.probabilities(x)
+    assert np.ptp(expected[:, 0]) > 0.2
+    assert seen[where].all()
+    np.testing.assert_allclose(chances[where] / 200, expected, atol=0.0026)
+    assert rule[where].tolist() == [bool(frames[0].codes[_pixel(a, o)]) for a, o in zip(lat, lon, strict=True)]
 
 
 def test_a_missing_image_writes_nothing(shadow):
@@ -90,7 +131,7 @@ def test_a_missing_image_writes_nothing(shadow):
 def test_the_purge_only_removes_old_days(shadow):
     for name in ("2026-11-20", "2026-11-22", "notes"):
         (shadow.directory / name).mkdir(parents=True)
-    shadow.purge(scene.EPOCH)
+    assert shadow.run(scene.EPOCH + 300) is False  # image absente : la purge passe quand même
     assert sorted(p.name for p in shadow.directory.iterdir()) == ["2026-11-22", "notes"]
 
 
@@ -129,12 +170,21 @@ def test_it_runs_after_the_tiles_when_asked(tmp_path, frames, monkeypatch):
     assert name == "pluie apprise" and seen[-1] == ("rain", scene.EPOCH)
 
 
+def test_it_says_when_the_images_are_not_kept_long_enough(tmp_path, monkeypatch, caplog):
+    radar = _Radar(tmp_path / "radar")
+    radar.store.keep_seconds = 15 * 60
+    monkeypatch.setenv("METEO_RAIN_MODEL_SHADOW", "1")
+    monkeypatch.setenv("METEO_DB_PATH", str(tmp_path / "cache.db"))
+    watch_rain_model(Settings(_env_file=None), _Later(), radar)
+    assert "rien ne sera calculé" in caplog.text
+
+
 def test_the_hook_accepts_a_radar_without_tiles(frames):
     later = _Later()
     partial(shadow_after_new_frame, None, later, None)(frames[0], 1)
     assert len(later.jobs) == 1
 
 
-def test_no_route_serves_it():
-    paths = create_app(Settings(_env_file=None, METEO_DB_PATH=":memory:")).openapi()["paths"]
-    assert not [p for p in paths if "chance" in p or "shadow" in p or "ombre" in p]
+def test_the_setting_changes_nothing_to_the_api():
+    off, on = (create_app(Settings(_env_file=None, METEO_DB_PATH=":memory:", METEO_RAIN_MODEL_SHADOW=v)).openapi() for v in (False, True))
+    assert on == off

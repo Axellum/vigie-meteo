@@ -10,17 +10,30 @@ Notice du modèle lu par `app/rain_model.py`. Appris et noté le 22/12/2026, hor
 | `0-30`, `30-60`, `60-90` | dans la demi-heure nommée, après l'image | 88, 142, 140 |
 
 Arbres de décision boostés (scikit-learn, `HistGradientBoostingClassifier`), recopiés en tableaux et lus par NumPy : même probabilité
-que l'original à 2 dix-millionièmes près sur 36 277 cas. Les 52 entrées viennent des images radar de t à t-15 min, de l'heure et du mois.
+que l'original à 2 dix-millionièmes près sur 36 277 cas. Les 52 entrées viennent des images radar de t à t-15 min, de l'heure et du jour de l'année.
 Ni la position ni le nom de la station n'en font partie.
+
+## Ce que l'ombre range
+
+`rain-shadow/<jour>/<fin du cumul, époque UTC>.npz`, une ligne par pluviomètre :
+
+- `station` : son numéro Météo-France ; `seen` : tout le chemin de la pluie est couvert par le radar. **Écarter les lignes où `seen` est
+  faux** : leur probabilité est calculée avec des trous.
+- `chances` : quatre octets, dans l'ordre `now`, `0-30`, `30-60`, `60-90` ; diviser par 200 pour avoir la probabilité.
+- `rule` : la règle « il pleut » de vigie-api sur la même image ; `computed_at` et `seconds` : quand, et en combien de temps.
 
 ## Données
 
-- **Radar** : lame d'eau de Météo-France, 5 min, 1 km, 2020 à 2024 (Licence Ouverte 2.0), lue dans la copie de MLCast (CC-BY-4.0).
-- **Pluviomètres** : mesures de 6 min de Météo-France, data.gouv.fr (Licence Ouverte 2.0).
+- **Radar** : lame d'eau de Météo-France, 5 min, 1 km, 2020 à 2024 (Licence Ouverte 2.0), lue le 22/12/2026 dans la copie de MLCast,
+  jeu `FR-MF-prate` v0.1.0 ([MLCast](https://github.com/mlcast-community), [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/)),
+  ramenée ici à des entrées de modèle.
+- **Pluviomètres** : mesures de 6 min de Météo-France, [data.gouv.fr](https://www.data.gouv.fr/), fichiers 2020-2024 et liste des stations
+  lus le 22/12/2026 (Licence Ouverte 2.0).
 - **Apprentissage** : journées de 2020 et 2021, arrêt des arbres sur 2022. `now` et `0-30` : 24 journées pluvieuses (et 12 pour
   l'arrêt). `30-60` et `60-90` : 72 journées sèches, moyennes et pluvieuses à parts égales (et 36).
-- **Test** : 72 journées de 2023 et 2024 tirées au sort, sèches, moyennes et pluvieuses à parts égales, ouvertes une seule fois après
-  l'écriture des règles ; environ 981 000 cas par question, de la pluie dans 7,2 % d'entre eux.
+- **Test** : 72 journées de 2023 et 2024 tirées au sort, sèches, moyennes et pluvieuses à parts égales. Les notes ci-dessous sont celles
+  de la première ouverture, après l'écriture des règles : environ 981 000 cas par question, de la pluie dans 7,2 % d'entre eux.
+  Ces journées ont servi depuis à essayer un autre modèle : elles ne sont plus neuves.
 - `rain-gauges.npz` : numéro et position des 1 724 pluviomètres publics de Météo-France où l'ombre calcule.
 
 ## Notes sur le test
@@ -29,7 +42,8 @@ Ni la position ni le nom de la station n'en font partie.
   ces images à 1 km, sans sa clause PIAF ; écart -10,6 points [-12,4 ; -9,0]. Détection 65,5 % contre 66,4 % : -0,9 point [-2,9 ; +0,9].
 - **Chances de pluie** : quand elles annoncent 75 %, il pleut 72 à 75 fois sur 100. Gain sur la fréquence moyenne (score de Brier) :
   0,551 / 0,465 / 0,389, contre 0,535 / 0,436 / 0,352 pour une simple courbe tirée du radar déplacé et flouté.
-- **Stations jamais vues** : appris sans la moitié des stations, le modèle fait aussi bien sur elles (écart de -0,001 à +0,001).
+- **Stations jamais vues** : la recette à 72 journées, apprise sans la moitié des stations, fait aussi bien sur elles (écart de -0,001 à
+  +0,001). Pas refait pour `now` et `0-30`, appris sur les 24 journées pluvieuses.
 
 ## Limites
 

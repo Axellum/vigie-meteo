@@ -48,6 +48,7 @@ LAT0, LON0, STEP_DEG = 41.0, -6.0, 0.01
 KM_PIXEL = (1.112, 0.776)  # nord-sud, est-ouest à 46° N : les valeurs de l'apprentissage, à ne pas « corriger » seules
 STEP_S = 300
 STEPS = 18  # 90 min
+IMAGES_NEEDED_S = 1800  # l'image de t-15 min doit être encore gardée quand le calcul de t passe, son retard compris
 ARCHIVE_STEP_MM_H = 0.12  # 0,01 mm en 5 min, le pas des images d'archives
 BLURS_KM = (2.0, 5.5, 13.0)
 WET_MM_H = 0.1
@@ -116,11 +117,14 @@ def sample(field: np.ndarray, y: np.ndarray, x: np.ndarray) -> np.ndarray:
 @lru_cache(1)
 def _cells() -> tuple[np.ndarray, np.ndarray]:
     """Pour chaque maille de 1 km : la ligne et la colonne du coin des 2 x 2 pixels de 500 m autour de son centre."""
-    lon, lat = np.meshgrid(LON0 + STEP_DEG * np.arange(COLS), LAT0 + STEP_DEG * np.arange(ROWS))
-    x, y = project(lat, lon)
-    row = np.clip(np.rint((TOP_M - y) / PIXEL_M) - 1, 0, SIZE - 2)
-    col = np.clip(np.rint(x / PIXEL_M) - 1, 0, SIZE - 2)
-    return row.astype(np.int16), col.astype(np.int16)
+    row, col = np.empty((ROWS, COLS), np.int16), np.empty((ROWS, COLS), np.int16)
+    for top in range(0, ROWS, 70):  # par bandes : la projection de toute la grille d'un coup prendrait 40 Mo de plus
+        lines = slice(top, min(top + 70, ROWS))
+        lon, lat = np.meshgrid(LON0 + STEP_DEG * np.arange(COLS), LAT0 + STEP_DEG * np.arange(ROWS)[lines])
+        x, y = project(lat, lon)
+        row[lines] = np.clip(np.rint((TOP_M - y) / PIXEL_M) - 1, 0, SIZE - 2)
+        col[lines] = np.clip(np.rint(x / PIXEL_M) - 1, 0, SIZE - 2)
+    return row, col
 
 
 def _mean_2x2(read: Callable[[np.ndarray, np.ndarray], np.ndarray]) -> np.ndarray:
@@ -306,6 +310,7 @@ class RainShadow:
         target = self.path(epoch)
         if target.exists():
             return False
+        self.purge(epoch)  # avant d'écrire : un disque plein se libère même si l'écriture échoue
         started = time.perf_counter()
         covered = covered_1km(self._covered())
         rule: np.ndarray | None = None
@@ -337,11 +342,12 @@ class RainShadow:
             with contextlib.suppress(OSError):
                 tmp.unlink()
             raise
-        self.purge(epoch)
         return True
 
     def purge(self, now: float) -> None:
         """Retire les jours plus vieux que `keep_days`. Ne touche qu'aux dossiers nommés comme un jour."""
+        if not self.directory.is_dir():
+            return
         oldest = math.floor(now / 86400) - self.keep_days
         for day in self.directory.iterdir():
             with contextlib.suppress(ValueError):
