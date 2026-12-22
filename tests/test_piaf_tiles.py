@@ -381,6 +381,7 @@ def test_rain_nowcast_frames_and_tiles_routes(tmp_path: Path) -> None:
 
     with api_client(tmp_path, calls) as client:
         client.app.state.now_collector._run = PiafRun(run=RUN_TIME, steps=steps)
+        client.app.state.now_collector._clock = (RUN_TIME + timedelta(minutes=12)).timestamp
 
         r_frames = client.get("/v1/rain-nowcast/frames")
         assert r_frames.status_code == 200

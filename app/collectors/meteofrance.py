@@ -132,6 +132,10 @@ class PiafRun:
         """Fin des 5 minutes de cumul (UTC) pour l'échéance `index` (0 = +5 min)."""
         return self.run.astimezone(UTC) + timedelta(seconds=PIAF_STEP_SECONDS * (index + 1))
 
+    def is_over(self, now: datetime) -> bool:
+        """Vrai si même la dernière échéance est passée : le run ne dit plus rien de la pluie à venir."""
+        return not self.steps or self.step_time(len(self.steps) - 1) < now
+
     def step_for_epoch(self, epoch: int) -> LatLonGrid | None:
         """La grille de l'échéance dont la fin de cumul vaut `epoch` (secondes UNIX UTC), ou None."""
         for index, grid in enumerate(self.steps):
@@ -338,7 +342,10 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
         """Tâche de fond : vérifie la fenêtre de publication toutes les <= 15 s (aucune requête réseau hors créneau dû)."""
         sleep_s = min(15, self._settings.piaf_probe_interval_seconds)
         while True:
-            await self.poll_once()
+            try:
+                await self.poll_once()
+            except Exception as exc:  # base occupée, disque plein : la tâche de fond doit survivre et réessayer
+                log.warning("sondage PIAF interrompu : %s", redact_secret(str(exc) or type(exc).__name__, self._settings))
             await asyncio.sleep(sleep_s)
 
     @staticmethod
@@ -360,6 +367,13 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
         *,
         required_epoch: int | None = None,
     ) -> PiafRun | None:
+        """Le run à servir (voir `_usable_run`), ou None si toutes ses échéances sont passées : quand le portail ne publie plus,
+        chaque contrôle rajeunit `loaded_at`, et le même run serait sinon servi des heures."""
+        ref_now = now or datetime.fromtimestamp(self._clock(), tz=UTC)
+        run = await self._usable_run(ref_now, required_epoch)
+        return None if run is None or run.is_over(ref_now) else run
+
+    async def _usable_run(self, ref_now: datetime, required_epoch: int | None) -> PiafRun | None:
         """Retourne un run PIAF prêt à servir les frames/tuiles, en le chargeant à la demande si nécessaire.
 
         - Sans run en mémoire : charge le dernier run publié (si la clé API est configurée et le circuit fermé).
@@ -371,7 +385,6 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
 
         Ne lève jamais : retourne le run en mémoire encore utilisable, ou None en cas d'indisponibilité.
         """
-        ref_now = now or datetime.fromtimestamp(self._clock(), tz=UTC)
         now_ts = self._now_ts(ref_now)
         current = self.current_run()
         adopted = await self._adopt_newer_from_disk(current)
@@ -472,7 +485,11 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             return self._block(payload, status)
 
         try:
-            piaf = await self._current_run(headers, now or datetime.now(tz=UTC))
+            ref_now = now or datetime.now(tz=UTC)
+            piaf = await self._current_run(headers, ref_now)
+            if piaf.is_over(ref_now):  # le portail répond, mais ne publie plus : ni panne à compter, ni pluie à annoncer
+                stale = await self._fallback_from_cache(cached, now_ts, last_error="aucun run PIAF récent")
+                return self._block(*stale)
             slices = self._slices(piaf, s_lat, s_lon)
         except PiafOutsideError:
             status = SourceStatus(status="unavailable", provider=self.provider_name, last_error="hors de la zone PIAF")
