@@ -32,7 +32,7 @@ def settings(tmp_path: Path, **extra: object) -> Settings:
 @pytest.mark.parametrize("without_cache", [True, False])
 @pytest.mark.parametrize(("status", "opens"), [(400, False), (422, False), (401, True), (404, True), (429, True), (502, True)])
 async def test_a_request_the_source_refuses_is_not_an_outage(
-    tmp_path: Path, status: int, opens: bool, without_cache: bool
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, status: int, opens: bool, without_cache: bool
 ) -> None:
     cfg = settings(tmp_path)
     client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(status, json={"error": True})))
@@ -45,6 +45,8 @@ async def test_a_request_the_source_refuses_is_not_an_outage(
             payload, answer = await collector.fetch_with_cache(f"k{n}", PRIMARY, 900, params={"latitude": 999})
         assert payload is None and answer.status == "unavailable" and str(status) in (answer.last_error or "")
     assert collector._cache.is_circuit_open("open-meteo") is opens
+    refused = [r.getMessage() for r in caplog.records if "refuse une demande" in r.getMessage()]
+    assert len(refused) == (0 if opens else 4) and not any("latitude" in line for line in refused)
 
 
 async def test_the_fallback_does_not_hide_that_the_primary_is_down(tmp_path: Path) -> None:

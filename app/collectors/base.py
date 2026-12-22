@@ -4,7 +4,7 @@ import asyncio
 import logging
 import time
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, TypeGuard
 
 import httpx
 
@@ -31,7 +31,7 @@ def snap_coord(value: float, step: float = 0.02) -> float:
 REFUSED_REQUEST = frozenset({400, 414, 422})
 
 
-def is_refused_request(exc: Exception) -> bool:
+def is_refused_request(exc: Exception) -> TypeGuard[httpx.HTTPStatusError]:
     """Vrai si l'échec vient de la demande, pas de la source : il ne doit pas compter dans le disjoncteur, commun à tous les clients."""
     return isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in REFUSED_REQUEST
 
@@ -156,7 +156,10 @@ class ResilientCollector:
     async def _note_failure(self, breaker: str, exc: Exception) -> str:
         """Inscrit l'échec dans le disjoncteur, sauf si la demande elle-même était mauvaise ; rend le message à montrer."""
         err_msg = redact_secret(str(exc), self._settings)
-        if not is_refused_request(exc):
+        if is_refused_request(exc):
+            # Sans les paramètres : ils portent la position demandée.
+            log.warning("%s refuse une demande : HTTP %d sur %s", breaker, exc.response.status_code, exc.request.url.path)
+        else:
             await self._cache.arecord_failure(
                 breaker,
                 err_msg,
