@@ -34,6 +34,7 @@ C'est la source météo interne de [Vigie](https://github.com/Axellum/vigie-api)
 | `GET /v1/radar/{area}/frames` | La même chose pour une zone : `france`, `antilles`, `reunion` ou `new-caledonia` (Météo-France), `europe` (composite OPERA d'EUMETNET, 5 min, 1 h gardée) ou `north-america` (mosaïque d'ECCC, 6 min, 1 h gardée) ; 404 sinon, 503 sans image |
 | `GET /v1/radar/tiles/{epoch}/{z}/{x}/{y}.png` | Tuile PNG 256 px (Web Mercator, zooms 3 à 10) d'une image radar de la métropole, classes d'intensité en couleurs, transparente sans pluie ; `?style=smooth` : couleurs interpolées entre les classes (voir « Rendu continu ») ; l'adresse porte la date de l'image : réponse immuable |
 | `GET /v1/radar/{area}/tiles/{epoch}/{z}/{x}/{y}.png` | La même chose pour une autre zone (outre-mer, `europe`, `north-america`, ou `france`) |
+| `GET /v1/radar/{area}/computed/{start}/{end}/{epoch}/{z}/{x}/{y}.png` | Tuile d'une image **calculée** (pas mesurée) entre deux images complètes qui se suivent, une par minute (`computed` dans la liste des images) ; `?style=smooth` ; en-tête `X-Radar-Computed: 1` ; voir « Images calculées entre deux mesures » |
 | `GET /v1/radar/antilles/nowcast?lat=&lon=` | Pluie des 30 prochaines minutes en un point de la Martinique ou de l'archipel de la Guadeloupe : la dernière image radar prolongée par le mouvement des averses, 6 pas de 5 min en mm/h (0 sous 0,5 mm/h, null hors couverture des radars), mouvement mesuré (`measured`, `kept`, `none`) ; 404 hors des îles servies, 503 sans image de moins de 15 min. Rien au-delà de 30 min |
 | `GET /v1/health` | État de la base SQLite et des circuits breakers |
 
@@ -118,6 +119,23 @@ métropole y prend 0,50 s contre 1,19 s sur la machine de production) :
 Soit, à la vitesse de la production estimée par le rapport de la métropole (x 2,4) : ~15 s de calcul toutes les 5 min pour l'Europe
 et ~9 s toutes les 6 min pour l'Amérique du Nord, dans le fil de pré-rendu de priorité basse (~8 % d'un cœur) ; une image de 17 à
 19 Mo en mémoire (deux par processus et par zone) ; ~0,7 Go lus par jour ; une dizaine de Mo sur disque pour l'heure gardée.
+
+### Images calculées entre deux mesures
+
+Une image radar arrive toutes les 5 ou 6 minutes : l'animation saute de l'une à l'autre. Entre deux images qui se suivent
+(15 minutes d'écart au plus), la passerelle peut dessiner une image par minute (`app/radar_motion.py`) : le mouvement des averses est
+cherché une fois par paire dans les deux sens (`app/radar_optflow.py`, sur une grille réduite à ~4 km), puis chaque tuile lit les deux
+images le long de ce mouvement et les mélange. **Ce sont des images calculées, pas des mesures** : elles ont leurs propres adresses,
+`frames` ne les contient jamais, la liste les annonce à part (`computed`), et un client doit le dire à côté de l'image. Sans mouvement
+trouvé, c'est un simple fondu. Une averse née ou morte entre deux images apparaît ou s'efface en fondu : rien ne dit quand.
+
+Mesuré le 22/12/2026 sur 9 images d'OPERA et 7 d'ECCC d'un seul matin (PC de développement) en cachant des images pour les comparer
+aux calculées, part commune des pixels à 0,5 mm/h et plus : à 10 min d'écart en Europe 0,79 (simple fondu 0,75), à 15 min 0,78 (0,71) ;
+en Amérique du Nord, à 12 min 0,58 (0,52), à 18 min 0,54 (0,49). C'est peu d'images : un ordre de grandeur, pas une garantie.
+
+Coût, même PC : 1,2 à 1,7 s par paire, préparé dans le fil de priorité basse à l'arrivée d'une image, ~2 Mo sur disque
+(`motion.npz`, dans le dossier des tuiles de la seconde image, supprimé avec elle) ; ensuite 6 à 24 ms par tuile, dessinée à la demande
+puis gardée, deux à la fois par processus. Aucune tuile calculée n'est pré-rendue. `METEO_RADAR_COMPUTED=0` coupe tout.
 
 ### Tuiles pluie dans l'heure (PIAF +1 h)
 

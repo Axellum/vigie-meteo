@@ -143,7 +143,17 @@ def merged_classes(
     europe: RadarFrame | None, france: RadarFrame | None, coverage: FranceCoverage | None, z: int, x: int, y: int
 ) -> tuple[np.ndarray, bool]:
     """Les classes de la tuile fusionnée (256 x 256) et si la tuile touche une des grilles."""
-    lon_grid, lat_grid = _tile_lonlat_1d(z, x, y)
+    return _classes_at(europe, france, coverage, z, *_tile_lonlat_1d(z, x, y))
+
+
+def _classes_at(
+    europe: RadarFrame | None,
+    france: RadarFrame | None,
+    coverage: FranceCoverage | None,
+    z: int,
+    lon_grid: np.ndarray,
+    lat_grid: np.ndarray,
+) -> tuple[np.ndarray, bool]:
     if europe is None:
         if france is None:
             return np.zeros((256, 256), dtype=np.uint8), False
@@ -169,13 +179,24 @@ def merged_smooth(
     europe: RadarFrame | None, france: RadarFrame | None, coverage: FranceCoverage | None, z: int, x: int, y: int
 ) -> SmoothSample:
     """La tuile fusionnée du rendu continu : le même mélange que `merged_classes`, sur les codes, et les mêmes pixels mouillés."""
-    lon_grid, lat_grid = _tile_lonlat_1d(z, x, y)
+    return smooth_at(europe, france, coverage, z, *_tile_lonlat_1d(z, x, y))
+
+
+def smooth_at(
+    europe: RadarFrame | None,
+    france: RadarFrame | None,
+    coverage: FranceCoverage | None,
+    z: int,
+    lon_grid: np.ndarray,
+    lat_grid: np.ndarray,
+) -> SmoothSample:
+    """`merged_smooth` aux points donnés (une grille de pixels d'écran, décalée ou non)."""
     single = france if europe is None else europe
     if single is None:
         return SmoothSample(np.zeros((256, 256), dtype=np.uint8), None, np.zeros((256, 256), dtype=bool))
     if europe is None or coverage is None:
         return sample_smooth(single, z, lon_grid, lat_grid)
-    classes, _ = merged_classes(europe, france, coverage, z, x, y)
+    classes, _ = _classes_at(europe, france, coverage, z, lon_grid, lat_grid)
     wet = classes > 0
     if not wet.any():
         return SmoothSample(np.zeros_like(classes), None, wet)
@@ -240,6 +261,10 @@ class MergedFrame:
 
     def tile(self, z: int, x: int, y: int, style: TileStyle = "classes") -> bytes:
         return merged_tile_png(self.europe, self.france, self.coverage, z, x, y, style)
+
+    def sample(self, z: int, lon_grid: np.ndarray, lat_grid: np.ndarray) -> SmoothSample:
+        """L'image fusionnée aux points donnés, dans le rendu continu."""
+        return smooth_at(self.europe, self.france, self.coverage, z, lon_grid, lat_grid)
 
 
 class MergedEurope:
@@ -454,4 +479,5 @@ __all__ = [
     "merged_tile_png",
     "save_covered",
     "shift_opera",
+    "smooth_at",
 ]

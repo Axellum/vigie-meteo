@@ -121,6 +121,10 @@ class TileStore:
     def radar_tile(self, area: str, epoch: int, stamp: int, z: int, x: int, y: int, style: TileStyle = "classes") -> Path | None:
         return self.tile_path(self.style_dir(self.radar_frame_dir(area, epoch, stamp), style), z, x, y) if self.enabled else None
 
+    def radar_computed_dir(self, area: str, start: tuple[int, int], end: tuple[int, int]) -> Path | None:
+        """Le dossier des images calculées entre deux images `(époque, tampon)` : dans celui de la seconde, il part avec elle."""
+        return self.radar_frame_dir(area, *end) / "computed" / f"{start[0]}-{start[1]}" if self.enabled else None
+
     # ------------------------------------------------------------------------------------------- lecture, écriture
 
     @staticmethod
@@ -275,6 +279,10 @@ class Prerenderer:
         self.pending: set[Future[None]] = set()
         # Le dernier pré-rendu de chaque sorte (`piaf`, `radar-<zone>`) fait par ce processus.
         self.last: dict[str, PrerenderStats] = {}
+
+    def submit(self, name: str, job: Callable[[], None]) -> None:
+        """Un travail de plus pour ce fil, après ceux déjà demandés."""
+        self._submit(name, job)
 
     def _submit(self, name: str, job: Callable[[], None]) -> None:
         def run() -> None:
