@@ -13,6 +13,7 @@ du portail officiel Météo-France sans jamais faire échouer l'API cliente.
 """
 
 import asyncio
+import contextlib
 import logging
 import math
 import time
@@ -344,8 +345,16 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
         while True:
             try:
                 await self.poll_once()
-            except Exception as exc:  # base occupée, disque plein : la tâche de fond doit survivre et réessayer
-                log.warning("sondage PIAF interrompu : %s", redact_secret(str(exc) or type(exc).__name__, self._settings))
+            except Exception as exc:  # base occupée, disque plein, carte illisible : la tâche de fond doit survivre et réessayer
+                message = redact_secret(str(exc) or type(exc).__name__, self._settings)
+                log.warning("sondage PIAF interrompu : %s", message)
+                with contextlib.suppress(Exception):  # compté : une carte illisible ne doit pas être redemandée quatre fois par minute
+                    await self._cache.arecord_failure(
+                        self.provider_name,
+                        message,
+                        self._settings.circuit_fail_threshold,
+                        self._settings.circuit_cooldown_seconds,
+                    )
             await asyncio.sleep(sleep_s)
 
     @staticmethod
@@ -473,7 +482,10 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
         s_lon = snap_coord(lon, step=0.01)
         cache_key = f"mf:piaf:{s_lat}:{s_lon}"
         now_ts = time.time()
+        ref_now = now or datetime.now(tz=UTC)
         cached = await self._cache.aget_cache(cache_key)
+        if cached is not None and not self._still_ahead(cached[0], ref_now):
+            cached = None  # ses tranches sont toutes passées : ni pluie à venir, ni repli en cas de panne
         if cached is not None:
             payload, updated_ts = cached
             age = max(0, int(now_ts - updated_ts))
@@ -485,7 +497,6 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             return self._block(payload, status)
 
         try:
-            ref_now = now or datetime.now(tz=UTC)
             piaf = await self._current_run(headers, ref_now)
             if piaf.is_over(ref_now):  # le portail répond, mais ne publie plus : ni panne à compter, ni pluie à annoncer
                 stale = await self._fallback_from_cache(cached, now_ts, last_error="aucun run PIAF récent")
@@ -509,6 +520,11 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
         updated_ts = await self._cache.aset_cache(cache_key, self.provider_name, payload)
         await self._cache.arecord_success(self.provider_name)
         return self._block(payload, self._build_status("fresh", updated_ts, 0))
+
+    @staticmethod
+    def _still_ahead(payload: Any, now: datetime) -> bool:
+        """Vrai si la dernière tranche gardée finit après `now`."""
+        return isinstance(payload, list) and bool(payload) and RainNowcastSlice.model_validate(payload[-1]).time >= now
 
     def _block(self, payload: Any, status: SourceStatus) -> tuple[RainNowcastBlock, SourceStatus]:
         slices = [RainNowcastSlice.model_validate(item) for item in payload] if isinstance(payload, list) else []

@@ -50,8 +50,9 @@ async def test_a_portal_that_stopped_publishing_does_not_give_yesterdays_rain(tm
             served.append(minutes)
     assert max(served) == 60  # jusqu'à sa dernière échéance, pas au-delà
 
-    block, status = await collector.get_rain_nowcast(44.5, 1.0, now=now())
-    assert status.status == "unavailable" and block.slices == []
+    for lat in (44.0, 44.5):  # un point déjà lu au début (sa réponse est encore dans le cache), un point neuf
+        block, status = await collector.get_rain_nowcast(lat, 1.0, now=now())
+        assert status.status == "unavailable" and block.slices == []
     assert not collector._cache.is_circuit_open(collector.provider_name)  # le portail répond : le run suivant est pris aussitôt
 
     newer = datetime.fromtimestamp(clock[0] // 300 * 300, tz=UTC)
@@ -89,5 +90,7 @@ async def test_a_background_read_survives_a_busy_database(
     with pytest.raises(asyncio.CancelledError):
         await collector.run_forever()
     assert len(turns) == 3 and max(waits) <= 900  # trois tours malgré trois erreurs, et un nouvel essai avant un quart d'heure
-    if source == "forests":
+    if source == "piaf":  # compté : une erreur qui dure ouvre le disjoncteur au lieu de redemander toutes les 15 s
+        assert collector._cache.is_circuit_open(collector.provider_name)
+    else:
         assert "locked" in (collector.last_error or "")
