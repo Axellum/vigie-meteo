@@ -324,6 +324,7 @@ def test_tile_store_and_prerender_metrics_without_double_miss(tmp_path: Path) ->
 
         # Route `/v1/rain-nowcast/tiles/...?run=...` cold miss counts ONCE, warm hit counts ONCE
         client.app.state.now_collector._run = PiafRun(run=RUN_TIME, steps=[dry, wet, *[dry] * 10])
+        client.app.state.now_collector._clock = (RUN_TIME + timedelta(minutes=12)).timestamp
         run_epoch = int(RUN_TIME.timestamp())
         wet_epoch = int((RUN_TIME + timedelta(minutes=10)).timestamp())
         tx, ty, _, _ = piaf_place(*PIAF_PARIS, 8)

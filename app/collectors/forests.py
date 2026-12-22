@@ -134,9 +134,14 @@ class ForestsCollector:
 
     async def run_forever(self) -> None:
         while True:
-            await self.check()
-            latest = await self.alatest()
-            in_season = latest is not None and latest[0].get("state") == "available"
+            in_season = False
+            try:
+                await self.check()
+                latest = await self.alatest()
+                in_season = latest is not None and latest[0].get("state") == "available"
+            except Exception as exc:  # base occupée, disque plein : la tâche de fond doit survivre et réessayer
+                self.last_error = redact_secret(str(exc) or type(exc).__name__, self._settings)
+                log.warning("Météo des forêts interrompue : %s", self.last_error)
             minutes = (
                 self._settings.forests_poll_minutes if in_season else self._settings.forests_off_season_poll_minutes
             )
