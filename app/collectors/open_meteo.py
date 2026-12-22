@@ -22,6 +22,9 @@ AROME_HD_MODEL = "meteofrance_arome_france_hd"
 AROME_HD_15M_MODEL = "meteofrance_arome_france_hd_15min"
 ARPEGE_EUROPE_MODEL = "meteofrance_arpege_europe"
 
+# Le disjoncteur de l'adresse de secours, distinct de celui de l'instance principale (`provider_name`).
+FALLBACK_BREAKER = "open-meteo-fallback"
+
 HOURLY_VARS = (
     "temperature_2m,apparent_temperature,relative_humidity_2m,"
     "precipitation,precipitation_probability,wind_speed_10m,wind_gusts_10m,"
@@ -103,6 +106,7 @@ class OpenMeteoCollector(ResilientCollector):
                     url=fallback_url,
                     ttl_seconds=ttl_seconds,
                     params=params,
+                    breaker=FALLBACK_BREAKER,
                 )
 
         return payload, status

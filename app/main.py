@@ -75,6 +75,7 @@ from app.models import (
     EnsembleBlock,
     ForestDepartment,
     ForestsResponse,
+    FreshnessStatus,
     HealthResponse,
     OverseasResponse,
     OverseasStep,
@@ -152,6 +153,20 @@ def proxy_cache_control(status: SourceStatus, ttl_seconds: int) -> str:
     if status.status != "fresh":
         return "no-cache"
     return f"public, max-age={max(0, ttl_seconds - (status.age_seconds or 0))}"
+
+
+# Au-delà, `/v1/health` ne dit plus « fresh ». PIAF publie un run toutes les 5 minutes, relevé en tâche de fond ; une station
+# DPClim n'est relue qu'une fois par jour, à la demande.
+PIAF_FRESH_WITHIN_S = 3600
+DPCLIM_FRESH_WITHIN_S = 2 * 86400
+
+
+def breaker_freshness(last_success_at: datetime | None, max_age_seconds: int) -> FreshnessStatus:
+    """L'état d'une source d'après sa dernière réponse réussie : « fresh » jusqu'à `max_age_seconds`, « stale » au-delà. Un succès
+    vieux de plusieurs jours ne prouve plus rien."""
+    if last_success_at is None:
+        return "unavailable"
+    return "fresh" if (datetime.now(UTC) - last_success_at).total_seconds() <= max_age_seconds else "stale"
 
 
 def ready_until(now: float, max_age: int) -> float:
@@ -605,14 +620,14 @@ def create_app(
         db_ok = await cache.aping()
 
         sources: dict[str, SourceStatus] = {}
-        for provider in ("open-meteo", "meteofrance-nowcast"):
+        for provider, max_age_s in (("open-meteo", cfg.max_stale_seconds), ("meteofrance-nowcast", PIAF_FRESH_WITHIN_S)):
             st = await cache.aget_provider_state(provider)
             if provider.startswith("meteofrance") and cfg.meteofrance_api_key is None:
                 status_val = "not_configured"
             elif st["circuit_open"]:
                 status_val = "stale"
             else:
-                status_val = "fresh" if st["last_success_at"] else "unavailable"
+                status_val = breaker_freshness(st["last_success_at"], max_age_s)
             sources[provider] = SourceStatus(
                 status=status_val,
                 provider=provider,
@@ -690,7 +705,7 @@ def create_app(
         elif dpclim_state["circuit_open"]:
             dpclim_status = "stale"
         else:
-            dpclim_status = "fresh" if dpclim_state["last_success_at"] else "unavailable"
+            dpclim_status = breaker_freshness(dpclim_state["last_success_at"], DPCLIM_FRESH_WITHIN_S)
         sources["meteofrance-dpclim"] = SourceStatus(
             status=dpclim_status,
             provider="meteofrance-dpclim",
