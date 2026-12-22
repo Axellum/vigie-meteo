@@ -149,6 +149,7 @@ def test_piaf_tile_is_drawn_once_then_served_from_the_disk(tmp_path: Path, monke
     wet = make_piaf_grid(rain_at=PARIS, mm_5min=0.4, half=4)
     with api_client(tmp_path, []) as client:
         client.app.state.now_collector._run = PiafRun(run=RUN_TIME, steps=[dry, wet, *[dry] * 10])
+        client.app.state.now_collector._clock = (RUN_TIME + timedelta(minutes=12)).timestamp
         run_epoch = int(RUN_TIME.timestamp())
         wet_epoch = int((RUN_TIME + timedelta(minutes=10)).timestamp())
         tx, ty, px, py = piaf_place(*PARIS, 8)
@@ -177,6 +178,7 @@ def test_a_newer_piaf_run_never_serves_the_tile_of_the_older_run(tmp_path: Path,
         collector = client.app.state.now_collector
         # Run de 12 h : son échéance de 12 h 10 est pluvieuse.
         collector._run = PiafRun(run=RUN_TIME, steps=[dry, wet, *[dry] * 10])
+        collector._clock = (RUN_TIME + timedelta(minutes=12)).timestamp
         epoch = int((RUN_TIME + timedelta(minutes=10)).timestamp())
         tx, ty, px, py = piaf_place(*PARIS, 8)
         url = f"/v1/rain-nowcast/tiles/{epoch}/8/{tx}/{ty}.png"
