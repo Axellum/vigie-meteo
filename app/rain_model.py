@@ -347,7 +347,7 @@ class RainShadow:
         chances = np.rint(probabilities(x) * PROBABILITY_SCALE).astype(np.uint8)
         found = {"station": self.station, "chances": chances, "seen": seen, "rule": rule}
         target.parent.mkdir(parents=True, exist_ok=True)
-        _write(self.directory / LATEST, epoch=epoch, lat=self.lat, lon=self.lon, inputs=x, **found)
+        _write(self.directory / LATEST, epoch=epoch, station=self.station, lat=self.lat, lon=self.lon, inputs=x, seen=seen)
         _write(target, computed_at=time.time(), seconds=time.perf_counter() - started, **found)
         return True
 

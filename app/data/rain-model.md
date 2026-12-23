@@ -23,7 +23,7 @@ Ni la position ni le nom de la station n'en font partie.
 - `rule` : la règle « il pleut » de vigie-api sur la même image ; `computed_at` et `seconds` : quand, et en combien de temps.
 
 `rain-shadow/latest.npz`, réécrit à chaque image et rendu par `GET /v1/rain-model/inputs` : `epoch`, `station`, `lat`, `lon`, `inputs` (les
-52 entrées de chaque pluviomètre, dans l'ordre de l'apprentissage), `seen`, `chances` et `rule`. L'ordre des entrées est un contrat avec
+52 entrées de chaque pluviomètre, dans l'ordre de l'apprentissage) et `seen` : aucune probabilité. L'ordre des entrées est un contrat avec
 vigie-api : le changer demande un autre apprentissage des deux côtés.
 
 ## Données

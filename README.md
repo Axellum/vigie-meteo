@@ -164,7 +164,7 @@ calculs, pas des mesures, et aucune route ne rend ces probabilités pour l'affic
 avec ce que dit la règle « il pleut » de Vigie sur la même image, pour être comparés plus tard aux pluviomètres. Données, notes et limites
 du modèle : [`app/data/rain-model.md`](app/data/rain-model.md).
 
-`GET /v1/rain-model/inputs` rend à vigie-api, et à elle seule, le fichier de la dernière image (`rain-shadow/latest.npz`, ~200 Ko) : les 52 entrées
+`GET /v1/rain-model/inputs` rend à vigie-api, et à elle seule, le fichier de la dernière image (`rain-shadow/latest.npz`, ~100 Ko) : les 52 entrées
 tirées du radar à chaque pluviomètre. Vigie y ajoute l'air et la pluie des stations, qu'elle lit déjà, et refait le calcul, lui aussi en ombre.
 404 quand le calcul est coupé.
 

@@ -126,10 +126,13 @@ def test_the_shadow_writes_one_file_per_image(shadow, frames):
 
 def test_the_inputs_of_the_last_image_are_kept_for_the_api(shadow, reference, computed):
     shadow.run(scene.EPOCH)
+    with np.load(shadow.path(scene.EPOCH)) as day:
+        chances = day["chances"]
     with np.load(shadow.directory / rm.LATEST, allow_pickle=False) as z:
-        assert int(z["epoch"]) == scene.EPOCH
+        assert set(z.files) == {"epoch", "station", "lat", "lon", "inputs", "seen"}  # aucune probabilité n'est servie
+        assert int(z["epoch"]) == scene.EPOCH and not z["seen"].all()
         assert z["inputs"].shape == (len(z["station"]), 52) and z["inputs"].dtype == np.float32
-        np.testing.assert_allclose(rm.probabilities(z["inputs"]), z["chances"] / rm.PROBABILITY_SCALE, atol=0.0026)
+        np.testing.assert_allclose(rm.probabilities(z["inputs"]), chances / rm.PROBABILITY_SCALE, atol=0.0026)
         i = int(np.flatnonzero(z["station"] == GAUGES[0][0])[0])
         assert abs(z["lat"][i] - GAUGES[0][1]) < 0.001 and abs(z["lon"][i] - GAUGES[0][2]) < 0.001
         # L'entrée n0 (la 34e) : la pluie du radar sur la maille du pluviomètre.
@@ -215,3 +218,21 @@ def test_the_api_reads_the_inputs_only_when_the_shadow_is_on(tmp_path, on, writt
     answer = TestClient(app).get("/v1/rain-model/inputs")
     assert answer.status_code == status
     assert (answer.content == b"entrees") == (status == 200)
+    if status == 200:
+        assert answer.headers["cache-control"] == "no-store"
+
+
+def test_a_write_that_fails_leaves_the_file_as_it_was(tmp_path, monkeypatch):
+    target = tmp_path / rm.LATEST
+    rm._write(target, epoch=1)
+
+    def cut(handle, **_):
+        handle.write(b"un morceau")
+        raise OSError("disque plein")
+
+    monkeypatch.setattr(rm.np, "savez_compressed", cut)
+    with pytest.raises(OSError, match="disque plein"):
+        rm._write(target, epoch=2)
+    assert [p.name for p in tmp_path.iterdir()] == [rm.LATEST]
+    with np.load(target) as z:
+        assert int(z["epoch"]) == 1
