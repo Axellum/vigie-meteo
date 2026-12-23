@@ -22,6 +22,10 @@ Ni la position ni le nom de la station n'en font partie.
 - `chances` : quatre octets, dans l'ordre `now`, `0-30`, `30-60`, `60-90` ; diviser par 200 pour avoir la probabilité.
 - `rule` : la règle « il pleut » de vigie-api sur la même image ; `computed_at` et `seconds` : quand, et en combien de temps.
 
+`rain-shadow/latest.npz`, réécrit à chaque image et rendu par `GET /v1/rain-model/inputs` : `epoch`, `station`, `lat`, `lon`, `inputs` (les
+52 entrées de chaque pluviomètre, dans l'ordre de l'apprentissage) et `seen` : aucune probabilité. L'ordre des entrées est un contrat avec
+vigie-api : le changer demande un autre apprentissage des deux côtés.
+
 ## Données
 
 - **Radar** : lame d'eau de Météo-France, 5 min, 1 km, 2020 à 2024 (Licence Ouverte 2.0), lue le 22/12/2026 dans la copie de MLCast,

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from fastapi.testclient import TestClient
 
 from app import rain_model as rm
 from app.config import Settings
@@ -108,7 +109,7 @@ def test_the_shadow_writes_one_file_per_image(shadow, frames):
         assert not z["seen"].all()  # des stations de la pointe bretonne sont hors de la zone mesurée
         station, chances, seen, rule = z["station"], z["chances"], z["seen"], z["rule"]
     assert shadow.run(scene.EPOCH) is False  # déjà calculée
-    assert [p.suffix for p in shadow.directory.rglob("*") if p.is_file()] == [".npz"]
+    assert sorted(p.name for p in shadow.directory.rglob("*") if p.is_file()) == [f"{scene.EPOCH}.npz", rm.LATEST]
 
 
     # Ce qui est rangé pour un pluviomètre est bien le calcul fait à sa place : ni décalé, ni mal mis à l'échelle.
@@ -121,6 +122,22 @@ def test_the_shadow_writes_one_file_per_image(shadow, frames):
     assert seen[where].all()
     np.testing.assert_allclose(chances[where] / 200, expected, atol=0.0026)
     assert rule[where].tolist() == [bool(frames[0].codes[_pixel(a, o)]) for a, o in zip(lat, lon, strict=True)]
+
+
+def test_the_inputs_of_the_last_image_are_kept_for_the_api(shadow, reference, computed):
+    shadow.run(scene.EPOCH)
+    with np.load(shadow.path(scene.EPOCH)) as day:
+        chances = day["chances"]
+    with np.load(shadow.directory / rm.LATEST, allow_pickle=False) as z:
+        assert set(z.files) == {"epoch", "station", "lat", "lon", "inputs", "seen"}  # aucune probabilité n'est servie
+        assert int(z["epoch"]) == scene.EPOCH and not z["seen"].all()
+        assert z["inputs"].shape == (len(z["station"]), 52) and z["inputs"].dtype == np.float32
+        np.testing.assert_allclose(rm.probabilities(z["inputs"]), chances / rm.PROBABILITY_SCALE, atol=0.0026)
+        i = int(np.flatnonzero(z["station"] == GAUGES[0][0])[0])
+        assert abs(z["lat"][i] - GAUGES[0][1]) < 0.001 and abs(z["lon"][i] - GAUGES[0][2]) < 0.001
+        # L'entrée n0 (la 34e) : la pluie du radar sur la maille du pluviomètre.
+        covered = rm.covered_1km(scene.covered())
+        assert z["inputs"][i, 33] == rm.rain_1km(scene.codes(0), covered)[GAUGES[0][3], GAUGES[0][4]] > 0
 
 
 def test_a_missing_image_writes_nothing(shadow):
@@ -188,3 +205,34 @@ def test_the_hook_accepts_a_radar_without_tiles(frames):
 def test_the_setting_changes_nothing_to_the_api():
     off, on = (create_app(Settings(_env_file=None, METEO_DB_PATH=":memory:", METEO_RAIN_MODEL_SHADOW=v)).openapi() for v in (False, True))
     assert on == off
+
+
+@pytest.mark.parametrize(("on", "written", "status"), [(True, True, 200), (True, False, 404), (False, True, 404)])
+def test_the_api_reads_the_inputs_only_when_the_shadow_is_on(tmp_path, on, written, status):
+    folder = tmp_path / "rain-shadow"
+    folder.mkdir()
+    if written:
+        (folder / rm.LATEST).write_bytes(b"entrees")
+    app = create_app(Settings(_env_file=None, METEO_DB_PATH=str(tmp_path / "cache.db"), METEO_RAIN_MODEL_SHADOW=on))
+    app.state.settings = Settings(_env_file=None, METEO_DB_PATH=str(tmp_path / "cache.db"), METEO_RAIN_MODEL_SHADOW=on)
+    answer = TestClient(app).get("/v1/rain-model/inputs")
+    assert answer.status_code == status
+    assert (answer.content == b"entrees") == (status == 200)
+    if status == 200:
+        assert answer.headers["cache-control"] == "no-store"
+
+
+def test_a_write_that_fails_leaves_the_file_as_it_was(tmp_path, monkeypatch):
+    target = tmp_path / rm.LATEST
+    rm._write(target, epoch=1)
+
+    def cut(handle, **_):
+        handle.write(b"un morceau")
+        raise OSError("disque plein")
+
+    monkeypatch.setattr(rm.np, "savez_compressed", cut)
+    with pytest.raises(OSError, match="disque plein"):
+        rm._write(target, epoch=2)
+    assert [p.name for p in tmp_path.iterdir()] == [rm.LATEST]
+    with np.load(target) as z:
+        assert int(z["epoch"]) == 1

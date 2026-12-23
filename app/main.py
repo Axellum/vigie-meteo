@@ -114,7 +114,7 @@ from app.radar_nowcast import STEPS as NOWCAST_STEPS
 from app.radar_nowcast import NowcastStore, OutsideError, speed_and_origin
 from app.radar_scale import TileStyle
 from app.radar_world import WORLD_AREAS
-from app.rain_model import IMAGES_NEEDED_S, RainShadow
+from app.rain_model import IMAGES_NEEDED_S, LATEST, RainShadow
 from app.security import ApiKeyMiddleware
 from app.services.weather import WeatherAggregatorService
 from app.tile_store import Prerenderer, TileStore
@@ -401,8 +401,12 @@ def shadow_after_new_frame(
     prerenderer.submit("pluie apprise", job)
 
 
+def rain_shadow_dir(cfg: Settings) -> Path:
+    return Path(cfg.db_path).resolve().parent / "rain-shadow"
+
+
 def watch_rain_model(cfg: Settings, prerenderer: Prerenderer, radar: RadarCollector) -> RainShadow | None:
-    """Branche le calcul en ombre sur les images de la métropole, si `METEO_RAIN_MODEL_SHADOW` le demande. Rien n'en est servi."""
+    """Branche le calcul en ombre sur les images de la métropole, si `METEO_RAIN_MODEL_SHADOW` le demande. Aucune probabilité n'est servie."""
     if not cfg.rain_model_shadow:
         return None
     folder = radar.store.directory
@@ -411,7 +415,7 @@ def watch_rain_model(cfg: Settings, prerenderer: Prerenderer, radar: RadarCollec
     # Un lecteur à part, sans image en mémoire : celles que gardent les tuiles ne sont pas chassées par les trois plus anciennes.
     images = RadarStore(folder, keep_seconds=radar.store.keep_seconds, memory_frames=0)
     shadow = RainShadow(
-        Path(cfg.db_path).resolve().parent / "rain-shadow",
+        rain_shadow_dir(cfg),
         images.load,
         partial(load_covered, folder / COVERAGE_FILE),
         keep_days=cfg.rain_model_keep_days,
@@ -1330,6 +1334,20 @@ def create_app(
     async def get_radar_frames(request: Request, response: Response) -> RadarFramesResponse:
         """Les images de la mosaïque radar de la métropole (lame d'eau) gardées, toutes les 5 minutes (comme `/v1/radar/france/frames`)."""
         return await frames_of(request, response, METROPOLE.slug)
+
+    @app.get("/v1/rain-model/inputs", tags=["Radar"], response_class=Response)
+    async def get_rain_model_inputs(request: Request) -> Response:
+        """Pour vigie-api : ce que le radar voit autour de chaque pluviomètre public, à la dernière image (`.npz`, voir `app/data/rain-model.md`).
+
+        Des entrées de calcul, pas une mesure de pluie ni une prévision à montrer. 404 quand le calcul en ombre est coupé ou n'a encore rien fait."""
+        cfg: Settings = request.app.state.settings
+        try:
+            if not cfg.rain_model_shadow:
+                raise FileNotFoundError
+            body = await run_in_threadpool((rain_shadow_dir(cfg) / LATEST).read_bytes)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Pluie apprise : calcul coupé, ou rien encore.") from None
+        return Response(body, media_type="application/octet-stream", headers={"Cache-Control": "no-store"})
 
     @app.get("/v1/radar/tiles/{stamp}/{z}/{x}/{y}.png", tags=["Radar"], response_class=Response)
     async def get_radar_tile(
