@@ -1,8 +1,9 @@
 """Pluie au sol maintenant et chances de pluie de 0 à 90 min, apprises sur le radar et les pluviomètres : calcul **en ombre**.
 
-Rien d'ici n'est servi. À chaque image radar de la métropole, et seulement si `METEO_RAIN_MODEL_SHADOW` vaut 1, les quatre
+Aucune de ces probabilités n'est servie aux clients de Vigie. À chaque image radar de la métropole, et seulement si `METEO_RAIN_MODEL_SHADOW` vaut 1, les quatre
 probabilités sont calculées à l'emplacement des pluviomètres publics de Météo-France et rangées sur disque, pour être comparées plus
-tard à ce qu'ils ont mesuré. Une probabilité est un calcul, pas une mesure : elle ne doit jamais remplacer une valeur du radar.
+tard à ce qu'ils ont mesuré. Les entrées tirées du radar sont données à vigie-api (`latest.npz`, `GET /v1/rain-model/inputs`), qui y
+ajoute l'air et la pluie des stations et refait le calcul, lui aussi en ombre. Une probabilité est un calcul, pas une mesure : elle ne doit jamais remplacer une valeur du radar.
 
 Le calcul (données, notes et limites : `app/data/rain-model.md`) :
 
@@ -54,6 +55,7 @@ BLURS_KM = (2.0, 5.5, 13.0)
 WET_MM_H = 0.1
 # Règle « il pleut » de vigie-api (ADR 0082), rangée à côté pour comparer : 0,1 mm/h sur place ou 0,5 mm/h à moins d'1 km.
 RULE_AT_MM_H, RULE_NEAR_MM_H, RULE_RADIUS_PX = 0.1, 0.5, 2
+LATEST = "latest.npz"  # la dernière image seulement : ses entrées pèsent dix fois les probabilités
 PROBABILITY_SCALE = 200  # une probabilité sur disque : un octet, au demi-point près
 
 # Le milieu (géométrique) de chaque palier d'intensité.
@@ -281,8 +283,21 @@ def radar_rule(codes: np.ndarray, lat: np.ndarray, lon: np.ndarray) -> np.ndarra
     return (_CODE_MM_H[codes[row, col]] >= RULE_AT_MM_H) | (near >= RULE_NEAR_MM_H)
 
 
+def _write(target: Path, **arrays: object) -> None:
+    """Un `.npz` écrit à côté puis mis en place d'un coup : un lecteur a l'ancien ou le nouveau, jamais un morceau."""
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    try:
+        with tmp.open("wb") as handle:
+            np.savez_compressed(handle, **arrays)
+        os.replace(tmp, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
 class RainShadow:
-    """Calcule aux pluviomètres, à chaque image, et range `<jour>/<fin du cumul>.npz`. Ne sert rien, ne demande rien à personne."""
+    """Calcule aux pluviomètres, à chaque image, range `<jour>/<fin du cumul>.npz` et les entrées dans `latest.npz`. Ne demande rien à personne."""
 
     def __init__(
         self,
@@ -330,18 +345,10 @@ class RainShadow:
             log.info("pluie apprise : %s, image %d passée", exc, epoch)
             return False
         chances = np.rint(probabilities(x) * PROBABILITY_SCALE).astype(np.uint8)
+        found = {"station": self.station, "chances": chances, "seen": seen, "rule": rule}
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
-        try:
-            with tmp.open("wb") as handle:
-                np.savez_compressed(
-                    handle, station=self.station, chances=chances, seen=seen, rule=rule, computed_at=time.time(), seconds=time.perf_counter() - started
-                )
-            os.replace(tmp, target)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                tmp.unlink()
-            raise
+        _write(self.directory / LATEST, epoch=epoch, lat=self.lat, lon=self.lon, inputs=x, **found)
+        _write(target, computed_at=time.time(), seconds=time.perf_counter() - started, **found)
         return True
 
     def purge(self, now: float) -> None:

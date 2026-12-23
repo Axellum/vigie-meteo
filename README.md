@@ -160,9 +160,13 @@ dans `tile_prerender` de `/v1/health` (`computed-europe`).
 
 Le radar mesure la pluie en l'air : une partie n'atteint pas le sol. `app/rain_model.py` calcule, à l'emplacement des 1 724 pluviomètres
 publics de Météo-France, la probabilité qu'il pleuve au sol maintenant et dans chacune des trois demi-heures qui suivent. **Ce sont des
-calculs, pas des mesures, et aucune route ne les rend** : ils sont rangés dans `rain-shadow/<jour>/<fin du cumul>.npz`, à côté de la base,
+calculs, pas des mesures, et aucune route ne rend ces probabilités pour l'affichage** : elles sont rangées dans `rain-shadow/<jour>/<fin du cumul>.npz`, à côté de la base,
 avec ce que dit la règle « il pleut » de Vigie sur la même image, pour être comparés plus tard aux pluviomètres. Données, notes et limites
 du modèle : [`app/data/rain-model.md`](app/data/rain-model.md).
+
+`GET /v1/rain-model/inputs` rend à vigie-api, et à elle seule, le fichier de la dernière image (`rain-shadow/latest.npz`, ~200 Ko) : les 52 entrées
+tirées du radar à chaque pluviomètre. Vigie y ajoute l'air et la pluie des stations, qu'elle lit déjà, et refait le calcul, lui aussi en ombre.
+404 quand le calcul est coupé.
 
 Coupé par défaut ; `METEO_RAIN_MODEL_SHADOW=1` l'allume. Le calcul suit les tuiles de chaque image de la métropole, dans le même fil de
 priorité basse et dans un seul des deux processus. **Aucune requête de plus** vers le portail : il relit les images déjà gardées. Une image
