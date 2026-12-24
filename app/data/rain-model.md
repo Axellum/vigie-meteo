@@ -29,7 +29,8 @@ vigie-api : le changer demande un autre apprentissage des deux côtés.
 `change` (12 nombres par pluviomètre) dit si les averses qui viennent ont grossi ou faibli en 10 min. Les arbres d'ici ne s'en servent pas : ils sont là
 pour vigie-api, qui essaie un calcul de plus, lui aussi en ombre. Pour chacun des quatre endroits de `CHANGE_STEPS` (le point, puis l'endroit d'où
 vient la pluie 15, 45 et 75 min avant de l'atteindre, en ligne droite), trois écarts entre t et t-10 en suivant l'averse, sur `log(1 + mm/h)` : pluie
-floutée à 2 km, à 5,5 km, puis la plus forte à 5 km. Le deuxième nombre redonne la 43e entrée. Un fichier écrit par une version plus ancienne n'a pas `change`.
+floutée à 2 km, à 5,5 km, puis la plus forte à 5 km. Le deuxième nombre redonne la 43e entrée. Hors de la carte et là où le radar ne
+mesure pas, la pluie vaut 0, comme à l'apprentissage ; `seen` suit le chemin courbe des 52 entrées, pas cette ligne droite. Un fichier écrit par une version plus ancienne n'a pas `change`.
 
 ## Données
 

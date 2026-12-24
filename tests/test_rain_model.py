@@ -72,6 +72,19 @@ def test_a_dry_country_has_no_motion_and_low_chances(reference):
     assert rm.probabilities(x).max() < 0.05
 
 
+def test_beyond_the_map_there_is_no_rain_to_change(monkeypatch):
+    # Partout 1 mm/h puis 3 mm/h, et des averses qui vont vers l'est de 10 mailles en 5 min : l'amont du point le plus à l'ouest sort de la carte.
+    flat = {0: 3.0, -5: 2.0, -10: 1.0, -15: 1.0}
+    east = (np.zeros((rm.ROWS, rm.COLS), np.float32), np.full((rm.ROWS, rm.COLS), 10, np.float32))
+    monkeypatch.setattr(rm, "motion", lambda *_: east)
+    covered = np.ones((rm.ROWS, rm.COLS), bool)
+    _, _, change = rm.features(lambda m: np.full(covered.shape, flat[m], np.float32), covered, scene.EPOCH, np.array([400, 400]), np.array([15, 400]))
+    edge, inside = change.reshape(2, len(rm.CHANGE_STEPS), 3)
+    np.testing.assert_allclose(inside, np.log(4 / 2), atol=1e-5)
+    np.testing.assert_allclose(edge[0], np.log(4), atol=1e-5)  # dix minutes plus tôt, cette averse était hors de la carte : zéro, pas le bord répété
+    assert not edge[1:].any()
+
+
 # Quatre pluviomètres près des averses de la scène, posés à la main sur la grille : numéro, latitude, longitude, ligne, colonne.
 GAUGES = (
     (37253001, 47.2650, 0.9932, 626, 699),  # vie-privee-ok : station publique
