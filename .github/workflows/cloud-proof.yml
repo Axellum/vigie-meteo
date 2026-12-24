@@ -238,7 +238,7 @@ jobs:
           bash scripts/cloud_setup.sh
           .venv/bin/python -m pytest -q -n 4 tests/test_deploy_config.py
           INSIDE
-          docker run --rm --network cloud --cpus 4 --memory 15g --shm-size 1g -v "$PWD:/repo" -v "$RUNNER_TEMP/p:/p:ro" -w /repo \
+          docker run --rm --network cloud --shm-size 1g -v "$PWD:/repo" -v "$RUNNER_TEMP/p:/p:ro" -w /repo \
             -e http_proxy=http://proxy:3128 -e https_proxy=http://proxy:3128 -e HTTP_PROXY=http://proxy:3128 -e HTTPS_PROXY=http://proxy:3128 \
             -e no_proxy=localhost,127.0.0.1 -e NO_PROXY=localhost,127.0.0.1 -e CLAUDE_CODE_REMOTE=true  \
             ubuntu:24.04 bash /p/inside.sh
@@ -246,7 +246,7 @@ jobs:
         if: always()
         run: docker exec proxy sh -c "grep -E 'DENIED' /var/log/squid/access.log | awk '{print \$7}' | sort | uniq -c | sort -rn | head -30" || true
   runner:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
