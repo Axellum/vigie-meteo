@@ -3,7 +3,8 @@
 Aucune de ces probabilités n'est servie aux clients de Vigie. À chaque image radar de la métropole, et seulement si `METEO_RAIN_MODEL_SHADOW` vaut 1, les quatre
 probabilités sont calculées à l'emplacement des pluviomètres publics de Météo-France et rangées sur disque, pour être comparées plus
 tard à ce qu'ils ont mesuré. Les entrées tirées du radar sont données à vigie-api (`latest.npz`, `GET /v1/rain-model/inputs`), qui y
-ajoute l'air et la pluie des stations et refait le calcul, lui aussi en ombre. Une probabilité est un calcul, pas une mesure : elle ne doit jamais remplacer une valeur du radar.
+ajoute l'air et la pluie des stations et refait le calcul, lui aussi en ombre. Il y joint 12 nombres qui ne servent pas aux arbres d'ici : si les
+averses qui viennent ont grossi ou faibli depuis t-10 (`CHANGE_STEPS`). Une probabilité est un calcul, pas une mesure : elle ne doit jamais remplacer une valeur du radar.
 
 Le calcul (données, notes et limites : `app/data/rain-model.md`) :
 
@@ -53,6 +54,10 @@ IMAGES_NEEDED_S = 1800  # l'image de t-15 min doit être encore gardée quand le
 ARCHIVE_STEP_MM_H = 0.12  # 0,01 mm en 5 min, le pas des images d'archives
 BLURS_KM = (2.0, 5.5, 13.0)
 WET_MM_H = 0.1
+# Où lire si les averses grossissent ou faiblissent : au point, puis d'où vient la pluie du milieu de chaque demi-heure, en pas de 5 min.
+CHANGE_STEPS = (0, 3, 9, 15)
+CHANGE_BLURS_KM, CHANGE_HIGHEST_KM = BLURS_KM[:2], 5.0
+CHANGES = len(CHANGE_STEPS) * (len(CHANGE_BLURS_KM) + 1)
 # Règle « il pleut » de vigie-api (ADR 0082), rangée à côté pour comparer : 0,1 mm/h sur place ou 0,5 mm/h à moins d'1 km.
 RULE_AT_MM_H, RULE_NEAR_MM_H, RULE_RADIUS_PX = 0.1, 0.5, 2
 LATEST = "latest.npz"  # la dernière image seulement : ses entrées pèsent dix fois les probabilités
@@ -175,8 +180,10 @@ def motion(before: np.ndarray, now: np.ndarray) -> tuple[np.ndarray, np.ndarray]
 
 def features(
     images: Callable[[int], np.ndarray], covered: np.ndarray, epoch: int, row: np.ndarray, col: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Les 52 entrées de chaque point, dans l'ordre de l'apprentissage, et les points dont tout le chemin est couvert par le radar.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Les 52 entrées de chaque point, dans l'ordre de l'apprentissage, les points dont tout le chemin est couvert par le radar, et les
+    12 nombres de l'évolution en amont : pour chaque pas de `CHANGE_STEPS`, l'écart entre t et t-10 le long du mouvement, sur la carte
+    floutée à 2 puis 5,5 km et sur le plus fort à 5 km.
 
     `images(minutes)` rend l'image à 1 km de 0, -5, -10 ou -15 min."""
     now, old = images(0), images(-10)
@@ -194,19 +201,31 @@ def features(
         """La carte lue sur les 18 pas du chemin, rangée par demi-heure : (3, 6, points)."""
         return np.stack([sample(field, path_y[k], path_x[k]) for k in range(STEPS)]).reshape(3, 6, -1)
 
-    paths, here = [along(now)], [now[row, col]]
+    def upstream(field: np.ndarray, earlier: int = 0) -> np.ndarray:
+        """La carte lue en amont, en ligne droite avec le mouvement au point : (4, points). `earlier` : de combien de pas elle est plus vieille."""
+        steps = [k + earlier for k in CHANGE_STEPS]
+        return np.stack([np.log1p(sample(field, row - k * here_vy, col - k * here_vx)) for k in steps])
+
+    paths, here, change = [along(now)], [now[row, col]], []
     for km in BLURS_KM:
         blurred = gaussian(now, (km / KM_PIXEL[0], km / KM_PIXEL[1]))
         paths.append(along(blurred))
         here.append(blurred[row, col])
-    for km in (5.0, 15.0):
+        if km in CHANGE_BLURS_KM:
+            change.append(upstream(blurred))
+    for km in (CHANGE_HIGHEST_KM, 15.0):
         highest = highest_around(now, km)
         paths.append(along(highest))
         here.append(highest[row, col])
+        if km == CHANGE_HIGHEST_KM:
+            change.append(upstream(highest))
     wet = (now >= WET_MM_H).astype(np.float32)
     for km in (5.5, 13.0):
         paths.append(along(gaussian(wet, (km / KM_PIXEL[0], km / KM_PIXEL[1]))))
-    past = gaussian(old, (5.5 / KM_PIXEL[0], 5.5 / KM_PIXEL[1]))
+    change[2] -= upstream(highest_around(old, CHANGE_HIGHEST_KM), earlier=2)
+    for i, km in enumerate(CHANGE_BLURS_KM):
+        past = gaussian(old, (km / KM_PIXEL[0], km / KM_PIXEL[1]))  # la dernière, à 5,5 km, sert aussi aux 52 entrées
+        change[i] -= upstream(past, earlier=2)
     came_from = sample(past, row - 2 * here_vy, col - 2 * here_vx)
 
     out: list[np.ndarray] = []
@@ -224,7 +243,7 @@ def features(
     share = float((now[covered] >= 0.5).mean()) if covered.any() else 0.0
     out += [np.full(len(row), v) for v in (np.sin(hour), np.cos(hour), np.sin(day), np.cos(day), share)]
     seen = covered[row, col] & (along(covered.astype(np.float32)).min(axis=(0, 1)) > 0.5)
-    return np.stack(out, axis=1).astype(np.float32), seen
+    return np.stack(out, axis=1).astype(np.float32), seen, np.stack(change, axis=1).reshape(CHANGES, -1).T.astype(np.float32)
 
 
 # ------------------------------------------------------------------------------------------------ arbres
@@ -340,14 +359,15 @@ class RainShadow:
             return rain_1km(frame.codes, covered)
 
         try:
-            x, seen = features(image, covered, epoch, self.row, self.col)
+            x, seen, change = features(image, covered, epoch, self.row, self.col)
         except LookupError as exc:  # après un arrêt ou une panne du radar : rien n'est rangé, jamais une valeur inventée
             log.info("pluie apprise : %s, image %d passée", exc, epoch)
             return False
         chances = np.rint(probabilities(x) * PROBABILITY_SCALE).astype(np.uint8)
         found = {"station": self.station, "chances": chances, "seen": seen, "rule": rule}
         target.parent.mkdir(parents=True, exist_ok=True)
-        _write(self.directory / LATEST, epoch=epoch, station=self.station, lat=self.lat, lon=self.lon, inputs=x, seen=seen)
+        radar = {"inputs": x, "seen": seen, "change": change}
+        _write(self.directory / LATEST, epoch=epoch, station=self.station, lat=self.lat, lon=self.lon, **radar)
         _write(target, computed_at=time.time(), seconds=time.perf_counter() - started, **found)
         return True
 

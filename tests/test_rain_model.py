@@ -37,15 +37,19 @@ def computed(reference, frames):
 
 
 def test_the_inputs_are_those_of_the_training(reference, computed):
-    x, seen = computed
+    x, seen, change = computed
     assert np.array_equal(seen, reference["seen"])
     assert 0 < seen.sum() < len(seen)  # la scène a des points hors de la zone mesurée
     assert x.shape == (len(seen), 52)
     np.testing.assert_allclose(x[seen], reference["x"][seen], atol=2e-3)
+    assert change.shape == (len(seen), rm.CHANGES) and change.dtype == np.float32
+    np.testing.assert_allclose(change[seen], reference["change"][seen], atol=2e-3)
+    assert (np.abs(change[seen]).max(axis=0) > 0.05).all()  # chaque nombre bouge dans la scène : l'ordre des colonnes est bien contrôlé
+    np.testing.assert_allclose(change[:, 1], x[:, 42], atol=1e-5)  # au point et à 5,5 km, c'est la 43e entrée
 
 
 def test_the_probabilities_are_those_of_the_training(reference, computed):
-    x, seen = computed
+    x, seen, _ = computed
     expected = reference["probabilities"][seen]
     assert expected.max() > 0.8 and expected.min() < 0.05  # du sec et du mouillé
     np.testing.assert_allclose(rm.probabilities(reference["x"][seen]), expected, atol=1e-6)
@@ -62,9 +66,9 @@ def test_the_gaussian_keeps_a_constant_field_and_the_highest_reads_its_rectangle
 
 def test_a_dry_country_has_no_motion_and_low_chances(reference):
     dry = np.zeros((rm.ROWS, rm.COLS), np.float32)
-    x, seen = rm.features(lambda _m: dry, np.ones_like(dry, bool), scene.EPOCH, reference["row"], reference["col"])
+    x, seen, change = rm.features(lambda _m: dry, np.ones_like(dry, bool), scene.EPOCH, reference["row"], reference["col"])
     assert seen.all() and np.isfinite(x).all()
-    assert not x[:, :46].any()
+    assert not x[:, :46].any() and not change.any()
     assert rm.probabilities(x).max() < 0.05
 
 
@@ -116,7 +120,7 @@ def test_the_shadow_writes_one_file_per_image(shadow, frames):
     numbers, lat, lon, row, col = (np.array(v) for v in zip(*GAUGES, strict=True))
     where = [int(np.flatnonzero(station == number)[0]) for number in numbers]
     covered = rm.covered_1km(scene.covered())
-    x, _ = rm.features(lambda m: rm.rain_1km(frames[m].codes, covered), covered, scene.EPOCH, row, col)
+    x, _, _ = rm.features(lambda m: rm.rain_1km(frames[m].codes, covered), covered, scene.EPOCH, row, col)
     expected = rm.probabilities(x)
     assert np.ptp(expected[:, 0]) > 0.2
     assert seen[where].all()
@@ -129,7 +133,7 @@ def test_the_inputs_of_the_last_image_are_kept_for_the_api(shadow, reference, co
     with np.load(shadow.path(scene.EPOCH)) as day:
         chances = day["chances"]
     with np.load(shadow.directory / rm.LATEST, allow_pickle=False) as z:
-        assert set(z.files) == {"epoch", "station", "lat", "lon", "inputs", "seen"}  # aucune probabilité n'est servie
+        assert set(z.files) == {"epoch", "station", "lat", "lon", "inputs", "seen", "change"}  # aucune probabilité n'est servie
         assert int(z["epoch"]) == scene.EPOCH and not z["seen"].all()
         assert z["inputs"].shape == (len(z["station"]), 52) and z["inputs"].dtype == np.float32
         np.testing.assert_allclose(rm.probabilities(z["inputs"]), chances / rm.PROBABILITY_SCALE, atol=0.0026)
@@ -138,6 +142,9 @@ def test_the_inputs_of_the_last_image_are_kept_for_the_api(shadow, reference, co
         # L'entrée n0 (la 34e) : la pluie du radar sur la maille du pluviomètre.
         covered = rm.covered_1km(scene.covered())
         assert z["inputs"][i, 33] == rm.rain_1km(scene.codes(0), covered)[GAUGES[0][3], GAUGES[0][4]] > 0
+        # L'évolution est rangée sur la même ligne que les entrées du même pluviomètre.
+        assert z["change"].shape == (len(z["station"]), rm.CHANGES)
+        np.testing.assert_allclose(z["change"][:, 1], z["inputs"][:, 42], atol=1e-5)
 
 
 def test_a_missing_image_writes_nothing(shadow):
