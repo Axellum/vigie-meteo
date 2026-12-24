@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Prépare une machine Linux neuve pour ce dépôt : session cloud de Claude Code (Ubuntu 24.04) ou conteneur.
-# Se relance sans risque : ce qui est installé et n'a pas changé depuis est sauté.
+# Se relance sans risque : ce qui est installé et n'a pas changé depuis est sauté. Au moindre doute :
+# rm -rf .venv, puis relancer.
 #
 #   bash scripts/cloud_setup.sh    la passerelle, ses tests et ruff, dans .venv/
 #
@@ -36,6 +37,7 @@ wanted=$(cat requirements.txt pyproject.toml scripts/cloud_setup.sh | sha256sum)
 if [ "$(cat "$stamp" 2>/dev/null)" = "$wanted" ]; then
   echo ".venv : rien à faire"
 else
+  rm -f "$stamp" # une installation coupée ne doit pas passer pour la précédente
   .venv/bin/python -m pip install -q --disable-pip-version-check -r requirements.txt -e ".[dev]"
   echo "$wanted" >"$stamp"
   echo ".venv : installé"

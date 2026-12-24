@@ -13,8 +13,9 @@ GraphQL): use the GitHub tools of the session, or `gh api`.
    If an open pull request already does it, or edits the same files, say so and stop.
 2. **Branch** from `origin/main` (keep the branch the session gave you, if any). One topic. A second topic is a second pull request.
 3. **Change and test**: `.venv/bin/python -m ruff check .`, then `.venv/bin/python -m pytest -q -n 4` (a minute or two).
-4. **Read your own diff** (`git diff origin/main`) for what must not be public: a key, the place where somebody lives, an address or
-   a path of a private machine.
+4. **Commit**, files staged one by one, until `git status --short` is empty: a file that is not committed is not in the diff.
+   Then **read your own diff** (`git fetch origin`, `git diff origin/main...HEAD`) for what must not be public: a key, the place
+   where somebody lives, an address or a path of a private machine.
 5. **Pull request** against `main`: what changes, why, how many requests to the portal it adds, what was run and its result, what was
    not checked. If `vigie-api` must follow, say which field.
 6. **Review**, required here (rule 12). Give the whole diff and the claim of the pull request, not your opinion of it, to a subagent
