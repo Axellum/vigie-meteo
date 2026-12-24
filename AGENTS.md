@@ -30,8 +30,9 @@ python -m pytest -q
 uvicorn app.main:app --reload --port 8000
 ```
 
-CI runs ruff and pytest on Python 3.12 and 3.13. The branch `main` does not require these checks: wait for
-them yourself, and never merge a red pull request. On Windows, a checkout with CRLF line endings makes a
+CI runs ruff and pytest on Python 3.12 and 3.13. The branch `main` requires both and the secret scan
+(`Python 3.12`, `Python 3.13`, `Gitleaks, full history`): never merge a red pull request. On Windows, a checkout with CRLF
+line endings makes a
 test of `tests/test_deploy_config.py` fail on a shell script; it passes in CI.
 
 ## Rules
