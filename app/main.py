@@ -866,8 +866,10 @@ def create_app(
         record_cache_request("sqlite_ready", "miss")
         service: WeatherAggregatorService = request.app.state.weather_service
         result = await service.get_compact_weather(lat=lat, lon=lon)
+        if "forecast" in result.missing:  # comme `/v1/weather` : un 200 rempli de `null` ne dit pas la panne
+            raise HTTPException(status_code=503, detail="Source de prévision indisponible et aucun cache valide.")
         response.headers["Cache-Control"] = "public, max-age=180"
-        if not result.stale and result.temp_c is not None:
+        if not result.stale and not result.missing and result.temp_c is not None:
             now = time.time()
             expires = ready_until(now, 180)
             body = await run_in_threadpool(render_ready, result)

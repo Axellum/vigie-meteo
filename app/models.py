@@ -361,6 +361,10 @@ class CompactWeatherResponse(BaseModel):
     wmo: int | None = None
     rain_1h_max: int | None = Field(default=None, description="Niveau max de pluie de maintenant à +60 min (1..4).")
     stale: bool = False
+    missing: list[str] = Field(
+        default_factory=list,
+        description="Sources sans réponse, ou sans valeur pour l'heure qui vient (`rain_nowcast`) : leurs champs sont `null` parce qu'on ne sait pas, pas parce qu'il fait sec.",
+    )
     next_hours: list[dict[str, Any]] = Field(default_factory=list, description="Prochaines 12h condensées, à partir de l'heure en cours (`t` : UNIX UTC).")
 
 

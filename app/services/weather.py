@@ -97,8 +97,10 @@ class WeatherAggregatorService:
         """Construit un payload condensé (< 4 Ko) adapté aux microcontrôleurs (ESP32 / LVGL)."""
         full = await self.get_unified_weather(lat=lat, lon=lon, days=2)
         now_ts = int(full.generated_at.timestamp())
-
+        missing = [name for name, src in full.sources.items() if src.status in ("unavailable", "not_configured")]
         rain_1h_max = rain_level_within_the_hour(full.rain_nowcast.slices, full.generated_at)
+        if rain_1h_max is None and "rain_nowcast" not in missing:
+            missing.append("rain_nowcast")  # la source a répondu, mais sans valeur pour l'heure qui vient
 
         stale = any(src.status == "stale" for src in full.sources.values())
 
@@ -125,6 +127,7 @@ class WeatherAggregatorService:
             wmo=full.current.weather_code if full.current else None,
             rain_1h_max=rain_1h_max,
             stale=stale,
+            missing=missing,
             next_hours=next_hours,
         )
 

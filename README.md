@@ -68,7 +68,8 @@ qui vient. `/v1/rain-nowcast` dit alors `stale` et donne l'heure du calcul (`run
 par les deux processus) le temps de leur `Cache-Control` (180 s) et jamais au-delà de l'heure ronde suivante : la requête suivante sur
 le même point (mêmes `lat`, `lon`, `days`) reçoit ces octets tels quels, sans relire la prévision ni la réencoder (banc local du 29/11/2026
 avec une vraie réponse Open-Meteo : 5,6 ms au lieu de 13,9 ms pour `/v1/weather`, client de test compris). Une réponse dont une source est
-périmée ou absente n'est pas gardée. Le `Cache-Control` d'une réponse prête est le temps qui lui reste.
+périmée ou absente n'est pas gardée. Sans prévision du tout, les deux routes répondent 503. Si seule la pluie manque, `/v1/compact`
+répond avec `rain_1h_max` à `null` et `"missing": ["rain_nowcast"]`. Le `Cache-Control` d'une réponse prête est le temps qui lui reste.
 
 **`Cache-Control` des proxys** : `/v1/forecast` et `/v1/marine` disent le temps qui reste à leur entrée de cache (`METEO_PROXY_FORECAST_TTL_SECONDS`, si > 0,
 et `METEO_FORECAST_TTL_SECONDS`, 15 min, moins son âge) ; une réponse périmée, servie en panne, est en `no-cache`. Sans cache (`METEO_PROXY_FORECAST_TTL_SECONDS=0`,
