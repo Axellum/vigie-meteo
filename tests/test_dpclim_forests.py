@@ -273,6 +273,29 @@ def test_a_line_cut_short_is_not_a_day_without_measures(tmp_path: Path, monkeypa
     asyncio.run(scenario())
 
 
+def test_a_file_cut_in_its_newest_day_is_asked_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    portal = Portal()
+    dp, _ = collector(tmp_path, portal, monkeypatch)
+    whole = CLIM_CSV
+    start = whole.index("20261117")
+
+    async def scenario() -> None:
+        monkeypatch.setitem(globals(), "CLIM_CSV", whole[:whole.rindex("\n", 0, start) + 1])  # connus jusqu'au 16
+        assert len((await dp.daily(STATION, 14, datetime(2026, 11, 17, 12, 30, tzinfo=UTC)))[0]) == 7
+        monkeypatch.setitem(globals(), "CLIM_CSV", whole[: start + 14])  # coupé dans la ligne du 17
+        assert len((await dp.daily(STATION, 14, NOW))[0]) == 7 and dp.last_error is not None
+        monkeypatch.setitem(globals(), "CLIM_CSV", whole)
+        assert len((await dp.daily(STATION, 14, NOW + timedelta(minutes=59)))[0]) == 7 and orders(portal) == 2
+        assert len((await dp.daily(STATION, 14, NOW + timedelta(minutes=61)))[0]) == 8 and orders(portal) == 3
+
+        # Une station neuve, coupée dès son premier jour : une erreur, pas une station vide pour la journée
+        monkeypatch.setitem(globals(), "CLIM_CSV", whole[: whole.index("20261110") + 14])
+        with pytest.raises(UpstreamError):
+            await dp.daily("12345678", 14, NOW)
+
+    asyncio.run(scenario())
+
+
 def test_a_failure_does_not_undo_what_the_other_process_just_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     good, bad = Portal(), Portal(file_codes=(500,))
     one, _ = collector(tmp_path, good, monkeypatch)

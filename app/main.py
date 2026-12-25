@@ -1120,7 +1120,7 @@ def create_app(
     ) -> StationDailyResponse:
         """Les derniers jours mesurés par une station (température minimale et maximale, pluie, vent moyen et rafale), depuis les relevés quotidiens de Météo-France (DPClim).
 
-        Hier n'est disponible qu'après 11 h 30 UTC. Le portail est interrogé une fois par station et par jour au plus. 503 si le portail ne répond pas
+        Hier n'est disponible qu'après 11 h 30 UTC. Le portail est interrogé une fois par station et par jour, et au plus une fois par heure tant que sa réponse manque ou est incomplète. 503 si le portail ne répond pas
         ou si trop de commandes attendent ; une station sans mesure donne `days` vide."""
         collector: StationDailyCollector = request.app.state.dpclim
         if not collector.enabled():

@@ -10,7 +10,7 @@ du fichier, une station inconnue un 400 à la commande (404 relevé le 18/11/202
 
 Cache : une entrée par station (`dpclim:<id>`, dans la base SQLite) qui garde les 14 derniers jours jusqu'au dernier jour disponible ; elle est refaite au plus une
 fois par jour (quand le dernier jour disponible avance). Une station sans donnée est gardée vide pour la journée, sans réinterroger. Un jour déjà mesuré n'est
-jamais effacé par une réponse vide, incomplète ou illisible : tant qu'il est dans les 14 jours, le portail devrait encore le donner, son silence est donc une panne (l'erreur
+jamais effacé par une réponse vide, incomplète ou illisible (une ligne entière aux valeurs vides, elle, est une correction de la source) : tant qu'il est dans les 14 jours, le portail devrait encore le donner, son silence est donc une panne (l'erreur
 500 « sans mesure » est aussi celle d'une panne). L'entrée est gardée et la station redemandée au plus une fois par `RETRY_AFTER_S`. Une station devenue muette
 perd ses jours un à un, quand ils sortent de la fenêtre. Les commandes sont étalées
 (`METEO_DPCLIM_COMMANDS_PER_MINUTE`) pour laisser le quota de 50 requêtes par minute aux autres sources ; une commande qui devrait attendre trop longtemps
@@ -115,6 +115,12 @@ def parse_daily_csv(text: str) -> list[StationDay]:
     return days
 
 
+def is_cut(text: str) -> bool:
+    """Vrai si la dernière ligne du fichier s'arrête avant sa fin (moins de champs que l'en-tête)."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    return len(lines) > 1 and lines[-1].count(";") < lines[0].count(";")
+
+
 class StationDailyCollector:
     """Les relevés quotidiens d'une station, avec un cache par station et par jour."""
 
@@ -210,13 +216,16 @@ class StationDailyCollector:
             if await self._cache.ais_circuit_open(PROVIDER):
                 return self._kept(cached, days, first, last, UpstreamError("circuit ouvert"))
             try:
-                rows = parse_daily_csv(await self._download(station, first, last))
+                text = await self._download(station, first, last)
+                rows, cut = parse_daily_csv(text), is_cut(text)
+                if cut and not rows:
+                    raise ValueError("fichier DPClim coupé avant le premier jour")
                 if not rows:
                     raise NoDataError("fichier sans aucun jour")
                 known = [StationDay.model_validate(raw) for raw in self._known(cached, first)]
                 newest = max(d.date for d in rows)
                 rows = sorted({d.date: d for d in [*known, *rows]}.values(), key=lambda d: d.date)  # la nouvelle lecture l'emporte
-                if rows[-1].date > newest:  # un fichier coupé : ses jours sont pris, la suite est redemandée plus tard
+                if cut or rows[-1].date > newest:  # un fichier incomplet : ses jours sont pris, la suite est redemandée plus tard
                     self.last_error = "jours déjà mesurés absents de la réponse : fichier incomplet"
                     log.warning("DPClim: %s", self.last_error)
                     entry = await self._retry_later(key, cached, first, now, rows)
