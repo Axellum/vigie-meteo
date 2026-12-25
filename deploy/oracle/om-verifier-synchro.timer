@@ -1,10 +1,11 @@
-# Toutes les 6 heures. La sonde Gatus attend un résultat toutes les 13 heures : deux passages manqués la font tomber.
+# À 8 h, 14 h et 20 h (heure du serveur : Paris) : une alerte ne sonne pas la nuit. La sonde Gatus attend un résultat
+# toutes les 13 heures, soit plus que le plus long écart (20 h → 8 h).
 [Unit]
-Description=Veille de la synchro d'Open-Meteo toutes les 6 heures
+Description=Veille de la synchro d'Open-Meteo, trois fois par jour
 
 [Timer]
-OnBootSec=15min
-OnUnitActiveSec=6h
+OnCalendar=*-*-* 08,14,20:00:00
+Persistent=true
 
 [Install]
 WantedBy=timers.target

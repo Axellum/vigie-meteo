@@ -563,7 +563,7 @@ journalctl -u om-prechauffer.service                                            
 ## Veille de la synchro d'Open-Meteo
 
 Le quart d'heure allemand n'a plus été publié à partir du 30/11/2026 et rien ne l'a signalé avant le 25/12 : l'API
-répondait toujours, avec une autre donnée à la place. `om_verifier_synchro.py` regarde donc, toutes les 6 h, la date du
+répondait toujours, avec une autre donnée à la place. `om_verifier_synchro.py` regarde donc, à 8 h, 14 h et 20 h, la date du
 fichier le plus récent de chaque variable que les trois synchros demandent et qui est déjà arrivée un jour sur le disque
 (le dossier du modèle et son dossier `_native`). Plus vieille que 48 h : la sonde « Oracle / Synchro Open-Meteo » de
 Gatus (dans vigie-web) tombe et le détail est dans le journal. Le 25/12/2026, tout ce qui arrive datait de moins de 4 h ;
@@ -583,7 +583,7 @@ sudo install -m 0755 om_verifier_synchro.py /usr/local/sbin/
 sudo install -m 0644 om-verifier-synchro.service om-verifier-synchro.timer /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo python3 -I /usr/local/sbin/om_verifier_synchro.py               # à la main : affiche, ne pousse rien à Gatus
-sudo systemctl enable --now om-verifier-synchro.timer                # toutes les 6 heures
+sudo systemctl enable --now om-verifier-synchro.timer                # à 8 h, 14 h et 20 h
 journalctl -u om-verifier-synchro.service
 ```
 

@@ -13,7 +13,7 @@ température ressentie) ou absentes du modèle.
 Lit seulement (docker inspect et les dates des fichiers). Résultat sur la sortie standard, et poussé à Gatus quand
 ORACLE_GATUS_PUSH_TOKEN est posé (sonde « Oracle / Synchro Open-Meteo » de vigie-web).
 
-Installé sur Oracle dans /usr/local/sbin, lancé par om-verifier-synchro.timer (voir le README).
+Installé sur Oracle dans /usr/local/sbin, lancé par om-verifier-synchro.timer à 8 h, 14 h et 20 h (voir le README).
 """
 
 import json
