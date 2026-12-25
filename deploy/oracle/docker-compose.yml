@@ -159,6 +159,32 @@ services:
           cpus: "1.0"
           memory: 1536M
 
+  # La pluie seule de deux modèles de plus (25/12/2026), pour le calcul de chance de pluie à six modèles que Vigie fait en
+  # silence (vigie-api, ADR 0122) : l'IA européenne (AIFS) et le modèle canadien (GEM, 15 km ; l'API le sert sous le nom
+  # gem_global). À part, parce qu'une synchro demande les mêmes variables à tous ses modèles : dans l'une des deux du
+  # dessus, ces deux-là recevraient toute la liste. best_match d'Open-Meteo 1.8.0 ne lit ni l'un ni l'autre : la météo
+  # servie ne change pas. 512 Mo : au plus 334 Mo mesurés (57 et 277), cache disque compris. Quelques secondes par passage,
+  # en plus des deux téléchargements à la fois des synchros du dessus.
+  open-meteo-world-sync-pluie:
+    image: ${OPEN_METEO_IMAGE:-ghcr.io/open-meteo/open-meteo@sha256:bf94e8b39761b59a91bd04bb926b3834cad00eaf71f1aa64b2fd17fbe987846a}
+    container_name: open-meteo-world-sync-pluie
+    profiles: ["monde"]
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: info
+      CACHE_SIZE: 2GB
+    volumes:
+      - ${OM_WORLD_DATA:-/mnt/om-monde/data}:/app/data
+    command: >
+      sync ecmwf_aifs025_single,cmc_gem_gdps_15km
+      precipitation
+      --past-days 2 --repeat-interval 60 --concurrent 1
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
   open-meteo-world:
     image: ${OPEN_METEO_IMAGE:-ghcr.io/open-meteo/open-meteo@sha256:bf94e8b39761b59a91bd04bb926b3834cad00eaf71f1aa64b2fd17fbe987846a}
     container_name: open-meteo-world
@@ -178,7 +204,7 @@ services:
     # La limite compte aussi le cache disque : à 5 Go, 11 à 56 req/s (lecture du disque) ; à 14 Go, 840 req/s
     # (mesuré le 22/11/2026 sur 2 000 points au hasard). 4,5 Go de cache suffisent pour 2 000 points.
     # 9 Go couvrent le processus (~1,8 Go) + le préchauffage ciblé ECMWF plafonné à 5,5 Go (om_prechauffer.sh) tout en
-    # gardant le cumul des limites de la pile à 21 Go (<= 22 Go sur les 24 Go d'Oracle).
+    # gardant le cumul des limites de la pile à 21,5 Go (<= 22 Go sur les 24 Go d'Oracle).
     deploy:
       resources:
         limits:

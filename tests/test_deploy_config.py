@@ -199,7 +199,7 @@ def _memory_to_mib(raw: str) -> float:
 
 
 def test_compose_pins_open_meteo_images_by_digest() -> None:
-    """No Open-Meteo service may float on :latest; all five must pin an explicit sha256 digest."""
+    """No Open-Meteo service may float on :latest; all six must pin an explicit sha256 digest."""
     compose_path = ROOT / "deploy" / "oracle" / "docker-compose.yml"
     non_comment_lines = [
         line.split("#", 1)[0]
@@ -216,6 +216,7 @@ def test_compose_pins_open_meteo_images_by_digest() -> None:
         "open-meteo",
         "open-meteo-world-sync",
         "open-meteo-world-sync-lourds",
+        "open-meteo-world-sync-pluie",
         "open-meteo-world",
     }
     assert om_services.issubset(services)
@@ -233,6 +234,7 @@ def test_compose_memory_limits_stay_within_22_gib_and_syncs_cap_cpus() -> None:
         "open-meteo",
         "open-meteo-world-sync",
         "open-meteo-world-sync-lourds",
+        "open-meteo-world-sync-pluie",
         "open-meteo-world",
         "meteo-api",
     }
@@ -245,7 +247,7 @@ def test_compose_memory_limits_stay_within_22_gib_and_syncs_cap_cpus() -> None:
 
     assert total_mib <= 22 * 1024, f"Total compose memory limits exceed 22 GiB: {total_mib / 1024:.2f} GiB"
 
-    for sync_name in ("open-meteo-sync", "open-meteo-world-sync", "open-meteo-world-sync-lourds"):
+    for sync_name in sorted(name for name in expected if "sync" in name):
         assert "cpus" in services[sync_name], f"{sync_name} must cap CPU usage"
         assert float(services[sync_name]["cpus"]) <= 1.0
 
@@ -277,6 +279,20 @@ def test_world_sync_asks_the_icon_d2_quarter_hours_under_their_native_name() -> 
     models = words[words.index("sync") + 1].split(",")
     assert "dwd_icon_d2_native_15min" in models
     assert "dwd_icon_d2_15min" not in models
+
+
+def test_the_two_models_of_the_rain_shadow_are_copied_alone_and_for_their_rain_only() -> None:
+    """`sync` asks every one of its models for the same variables: next to the others, these two would receive the whole list."""
+    compose = (ROOT / "deploy" / "oracle" / "docker-compose.yml").read_text(encoding="utf-8")
+    lines = [line for line in compose.splitlines() if not line.strip().startswith("#")]
+    asked = [line.split() for line in lines if "ecmwf_aifs025_single" in line or "cmc_gem_gdps_15km" in line]
+    assert asked == [["sync", "ecmwf_aifs025_single,cmc_gem_gdps_15km"]]
+    block = "\n".join(lines).split("\n  open-meteo-world-sync-pluie:\n", 1)[1].split("\n  open-meteo-world:\n", 1)[0].split()
+    assert block[block.index("sync") + 2 : block.index("sync") + 4] == ["precipitation", "--past-days"]
+    assert "${OM_WORLD_DATA:-/mnt/om-monde/data}:/app/data" in block  # the folder the world API reads
+    assert block[block.index("profiles:") + 1] == '["monde"]'  # an instance for France alone does not start it
+    assert block[block.index("restart:") + 1] == "unless-stopped"
+    assert block[block.index("--repeat-interval") + 1] == "60"
 
 
 def test_requirements_txt_pins_exact_versions() -> None:

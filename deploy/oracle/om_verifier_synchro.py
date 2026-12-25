@@ -4,7 +4,7 @@
 Pourquoi : le quart d'heure allemand (`dwd_icon_d2_15min`) n'a plus été publié à partir du 30/11/2026, et rien ne l'a
 signalé avant le 25/12 : l'API répondait toujours, avec l'heure coupée en quatre à la place.
 
-Règle : pour chacun des trois conteneurs qui lancent `sync` (un absent est signalé), chaque modèle demandé (son dossier et, s'il existe, `<modèle>_native`, où
+Règle : pour chacun des quatre conteneurs qui lancent `sync` (un absent est signalé), chaque modèle demandé (son dossier et, s'il existe, `<modèle>_native`, où
 `sync` écrit ICON-D2 et ICON-EU) et chaque variable demandée déjà reçue un jour sur ce disque, la date du fichier le plus
 récent des deux. Plus vieille qu'OM_VEILLE_MAX_HEURES (48 ; au plus 4 h le 25/12/2026 pour tout ce qui arrive) : alerte.
 Une variable jamais reçue n'est pas suivie : beaucoup sont calculées par l'API (vent en vitesse et direction,
@@ -29,7 +29,7 @@ MAX_AGE_HOURS = 48
 GATUS_URL = "http://127.0.0.1:3001/api/v1/endpoints/oracle_synchro-open-meteo/external"
 ERROR_MAX_CHARS = 900  # le message part dans l'adresse de la requête
 # Les conteneurs de deploy/oracle/docker-compose.yml qui lancent `sync` : un absent ferait sortir ses modèles de la veille.
-CONTENEURS = ("open-meteo-sync", "open-meteo-world-sync", "open-meteo-world-sync-lourds")
+CONTENEURS = ("open-meteo-sync", "open-meteo-world-sync", "open-meteo-world-sync-lourds", "open-meteo-world-sync-pluie")
 
 # Arrêtées à la source, sans effet sur ce que Vigie sert (mesuré le 25/12/2026) : (modèle demandé, variable).
 ARRETEES = frozenset(
