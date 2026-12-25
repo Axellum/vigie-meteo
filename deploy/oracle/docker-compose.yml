@@ -163,7 +163,8 @@ services:
   # silence (vigie-api, ADR 0122) : l'IA européenne (AIFS) et le modèle canadien (GEM, 15 km ; l'API le sert sous le nom
   # gem_global). À part, parce qu'une synchro demande les mêmes variables à tous ses modèles : dans l'une des deux du
   # dessus, ces deux-là recevraient toute la liste. best_match d'Open-Meteo 1.8.0 ne lit ni l'un ni l'autre : la météo
-  # servie ne change pas. 512 Mo : au plus 277 Mo mesurés, cache disque compris.
+  # servie ne change pas. 512 Mo : au plus 334 Mo mesurés (57 et 277), cache disque compris. Quelques secondes par passage,
+  # en plus des deux téléchargements à la fois des synchros du dessus.
   open-meteo-world-sync-pluie:
     image: ${OPEN_METEO_IMAGE:-ghcr.io/open-meteo/open-meteo@sha256:bf94e8b39761b59a91bd04bb926b3834cad00eaf71f1aa64b2fd17fbe987846a}
     container_name: open-meteo-world-sync-pluie

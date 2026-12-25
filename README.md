@@ -432,7 +432,7 @@ Mise en service :
    ```
 4. Le port 8081 ne doit être ouvert qu'au tunnel du client (même règle que 8080) ; l'interface publique reste fermée.
 
-Les modèles gardés sont dans les commandes de `open-meteo-world-sync` et de `open-meteo-world-sync-lourds` (ECMWF IFS
+Les modèles servis sont dans les commandes de `open-meteo-world-sync` et de `open-meteo-world-sync-lourds` (ECMWF IFS
 9 km et GFS 0,11°, les trois quarts du volume, synchronisés à part : deux téléchargements à la fois). Les variables ont été triées le
 24/11/2026 par un essai champ par champ : une API d'essai, où la variable est masquée par un dossier vide, comparée à la
 production sur les requêtes exactes de Vigie en 104 points. `lifted_index`, `uv_index_clear_sky`, le direct d'ECMWF et
@@ -530,11 +530,14 @@ pluie à six modèles que Vigie fait en silence, sans l'afficher (`VIGIE_RAIN_SI
   recevraient toute la liste.
 - **La météo servie n'en dépend pas** : `best_match` d'Open-Meteo 1.8.0 ne lit aucun des deux, dans aucune région (lu dans
   `ForecastapiController.swift`), et aucune route de Vigie ne les demande.
-- **Coût**, mesuré hors du serveur sur la même image (arm64, un cœur) : AIFS 34 Mo la première fois, puis 27 à 54 Mo par
-  passage, quatre fois par jour ; GEM 203 Mo, puis 85 à 236 Mo, deux fois par jour. Soit 0,3 à 0,7 Go par jour et 0,5 Go de
-  disque. Quelques secondes par passage, 277 Mo de mémoire au plus, cache disque compris.
+- **Première copie**, mesurée hors du serveur sur la même image (arm64, un cœur) : AIFS 34 Mo en 2 s, GEM 203 Mo en 4 s.
+  Mémoire au plus haut, cache disque compris : 57 et 277 Mo. Les deux se copient en même temps : 334 Mo au plus, sous la
+  limite de 512 Mo.
+- **Ensuite**, estimé d'après la taille des morceaux : AIFS 27 à 54 Mo par passage, quatre fois par jour ; GEM 85 à 280 Mo,
+  deux fois par jour. Soit 0,3 à 0,8 Go par jour et 0,5 Go de disque.
 - **Pour l'arrêter** : `docker compose stop open-meteo-world-sync-pluie`. Le calcul de Vigie continue avec les quatre autres
-  modèles. La veille de la synchro le signale, tant qu'il est dans sa liste.
+  modèles. La veille de la synchro tombe au bout de 48 h : pour un arrêt durable, retirer aussi le conteneur du fichier de
+  composition et de `CONTENEURS` (`om_verifier_synchro.py`), et réinstaller le script.
 
 ## Ménage des vieux morceaux d'Open-Meteo (France et monde)
 

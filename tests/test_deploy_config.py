@@ -290,6 +290,9 @@ def test_the_two_models_of_the_rain_shadow_are_copied_alone_and_for_their_rain_o
     block = "\n".join(lines).split("\n  open-meteo-world-sync-pluie:\n", 1)[1].split("\n  open-meteo-world:\n", 1)[0].split()
     assert block[block.index("sync") + 2 : block.index("sync") + 4] == ["precipitation", "--past-days"]
     assert "${OM_WORLD_DATA:-/mnt/om-monde/data}:/app/data" in block  # the folder the world API reads
+    assert block[block.index("profiles:") + 1] == '["monde"]'  # an instance for France alone does not start it
+    assert block[block.index("restart:") + 1] == "unless-stopped"
+    assert block[block.index("--repeat-interval") + 1] == "60"
 
 
 def test_requirements_txt_pins_exact_versions() -> None:
