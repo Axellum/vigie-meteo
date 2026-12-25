@@ -7,10 +7,19 @@ from app.collectors.meteofrance import MeteoFranceNowcastCollector
 from app.collectors.open_meteo import OpenMeteoCollector
 from app.models import (
     CompactWeatherResponse,
+    HourlyForecastPoint,
     RainNowcastBlock,
     SourceStatus,
     UnifiedWeatherResponse,
 )
+
+COMPACT_HOURS = 12
+
+
+def hours_from_now(hourly: list[HourlyForecastPoint], now: datetime) -> list[HourlyForecastPoint]:
+    """Les 12 heures à partir de l'heure en cours : la série d'Open-Meteo commence à minuit, pas maintenant."""
+    start = now.replace(minute=0, second=0, microsecond=0)
+    return [h for h in hourly if h.time >= start][:COMPACT_HOURS]
 
 
 class WeatherAggregatorService:
@@ -91,7 +100,7 @@ class WeatherAggregatorService:
                 "wmo": h.weather_code,
                 "w": h.wind_speed_kmh,
             }
-            for h in full.hourly[:12]
+            for h in hours_from_now(full.hourly, full.generated_at)
         ]
 
         return CompactWeatherResponse(

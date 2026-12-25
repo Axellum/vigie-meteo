@@ -357,7 +357,7 @@ class CompactWeatherResponse(BaseModel):
     wmo: int | None = None
     rain_1h_max: int | None = Field(default=None, description="Niveau max pluie dans l'heure (1..4).")
     stale: bool = False
-    next_hours: list[dict[str, Any]] = Field(default_factory=list, description="Prochaines 12h condensées.")
+    next_hours: list[dict[str, Any]] = Field(default_factory=list, description="Prochaines 12h condensées, à partir de l'heure en cours (`t` : UNIX UTC).")
 
 
 class TilePrerender(BaseModel):

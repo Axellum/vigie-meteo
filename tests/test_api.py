@@ -197,6 +197,40 @@ def test_compact_endpoint_under_4kb_for_esp32(tmp_path: Path) -> None:
         assert data["rain_1h_max"] == 3
 
 
+def test_compact_next_hours_start_at_the_current_hour() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from app.models import HourlyForecastPoint
+    from app.services.weather import hours_from_now
+
+    midnight = datetime(2026, 11, 15, tzinfo=UTC)
+    hourly = [HourlyForecastPoint(time=midnight + timedelta(hours=h), source_model="m") for h in range(48)]
+    for now_h, minute in ((0, 0), (11, 59), (18, 22), (23, 59)):
+        found = hours_from_now(hourly, midnight + timedelta(hours=now_h, minutes=minute))
+        assert [h.time for h in found] == [midnight + timedelta(hours=now_h + k) for k in range(12)]
+    assert hours_from_now(hourly, midnight + timedelta(hours=48)) == []  # une vieille prévision ne donne pas d'heure passée
+
+
+def test_compact_route_gives_only_hours_to_come(tmp_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    first = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=18)
+    payload = _sample_open_meteo_payload()
+    payload["hourly"] = {
+        "time": [f"{first + timedelta(hours=h):%Y-%m-%dT%H:%M}" for h in range(48)],
+        "temperature_2m_meteofrance_arome_france_hd": [float(h) for h in range(48)],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload) if "/v1/meteofrance" in str(request.url) else httpx.Response(404)
+
+    with _make_client(tmp_path, handler, mf_key=None) as client:
+        hours = client.get("/v1/compact", params={"lat": 48.85, "lon": 2.35}).json()["next_hours"]
+    assert len(hours) == 12 and hours[0]["tc"] in (18.0, 19.0)  # 19 si l'heure a tourné pendant le test
+    assert all(h["t"] > now.timestamp() - 3600 for h in hours)
+
+
 def test_vigilance_and_observation_routes_are_gone(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError(f"aucun appel amont attendu : {request.url}")
