@@ -31,6 +31,7 @@ Sans image France à cette date, OPERA abaissé partout.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import threading
@@ -69,6 +70,9 @@ FEATHER_TO = 0.98
 MAX_EPOCH_GAP_S = 150
 
 COVERAGE_FILE = "coverage.cov"
+# Le dossier des choix de `MergedEurope._france_for`, à côté des images d'Europe : un petit fichier par image. En mémoire, les derniers.
+CHOICES_DIR = "france-choice"
+MAX_CHOICES = 200
 
 
 def shift_opera(classes: np.ndarray) -> np.ndarray:
@@ -274,7 +278,8 @@ class MergedEurope:
     deux collecteurs qu'il lit (`europe` pour OPERA, `france` pour la métropole) gardent leurs images dans leurs dossiers.
     Une image d'Europe n'est annoncée que lorsque sa lame d'eau est là (elle arrive 2 min après sa fin, OPERA 4) ou, si la
     métropole ne publie plus, après `WAIT_FRANCE_S` : l'adresse d'une tuile ne change plus jamais, elle ne doit pas être donnée
-    avant d'être complète."""
+    avant d'être complète. Passé ce délai le choix (avec quelle lame d'eau, ou sans) est fait une fois pour toutes, pour les deux
+    processus (`_france_for`) : une lame d'eau arrivée après n'entre plus dans une image déjà servie sans elle."""
 
     WAIT_FRANCE_S = 600
     FRANCE_FALLBACK_SECONDS = 3600
@@ -284,6 +289,7 @@ class MergedEurope:
         self.france = france
         self._now = now
         self._coverage_cache: tuple[int, FranceCoverage] | None = None
+        self._choices: dict[int, int | None] = {}
         self._lock = threading.RLock()
         # Lus par les routes comme ceux d'un collecteur. `source_model` reste celui d'OPERA : l'API le vérifie.
         self.area = europe.area
@@ -309,6 +315,43 @@ class MergedEurope:
         pool = self._readable_epochs(self.europe.store) if candidates is None else candidates
         near = min(pool, key=lambda e: abs(e - epoch), default=None)
         return near if near is not None and abs(near - epoch) <= MAX_EPOCH_GAP_S else None
+
+    def _france_for(self, epoch: int) -> int | None:
+        """La lame d'eau de l'image complète d'Europe `epoch` ; None : OPERA seul. Ne change plus une fois `WAIT_FRANCE_S` passé."""
+        # L'heure est prise avant de regarder les images : une lame d'eau écrite dans le délai est toujours vue par qui décide après.
+        now = self._now()
+        if epoch in self._choices:
+            return self._choices[epoch]
+        found = self._france_epoch(epoch)
+        if now - epoch <= self.WAIT_FRANCE_S:
+            return found
+        # Un disque qui refuse ne coûte pas l'image : le choix ne vaut alors que pour ce processus.
+        with contextlib.suppress(OSError, ValueError):
+            found = self._shared_choice(epoch, found)
+        self._choices[epoch] = found
+        for old in sorted(self._choices)[:-MAX_CHOICES]:
+            del self._choices[old]
+        return found
+
+    def _shared_choice(self, epoch: int, found: int | None) -> int | None:
+        """Le choix écrit par le premier des processus à servir cette image : `found` si c'est celui-ci, le sien sinon."""
+        folder = Path(self.europe.store.directory) / CHOICES_DIR
+        path = folder / str(epoch)
+        if not path.exists():
+            folder.mkdir(parents=True, exist_ok=True)
+            kept = set(self.europe.store.epochs()) | {epoch}
+            for old in folder.iterdir():  # les choix des images qui ne sont plus gardées
+                if old.name.isdigit() and int(old.name) not in kept:
+                    old.unlink(missing_ok=True)
+            tmp = folder / f"{epoch}.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                tmp.write_text("" if found is None else str(found), encoding="ascii")
+                with contextlib.suppress(FileExistsError):
+                    os.link(tmp, path)  # échoue si l'autre processus a déjà choisi, et n'apparaît qu'écrit en entier
+            finally:
+                tmp.unlink(missing_ok=True)
+        text = path.read_text(encoding="ascii")
+        return int(text) if text else None
 
     def is_complete(self, epoch: int) -> bool:
         """Vrai quand l'image OPERA de cette date est présente et décodable ; faux si servie provisoirement avec la France seule."""
@@ -374,7 +417,8 @@ class MergedEurope:
             europe_frame = self.europe.store.load(ee) if ee is not None else None
             europe_stamp = self.europe.store.stamp(ee) if europe_frame is not None and ee is not None else None
 
-            fe = self._france_epoch(epoch)
+            as_complete = want_complete == 1 or (want_complete is None and europe_frame is not None)
+            fe = self._france_for(epoch) if as_complete and europe_frame is not None else self._france_epoch(epoch)
             france_frame = self.france.store.load(fe) if fe is not None else None
             france_stamp = self.france.store.stamp(fe) if france_frame is not None and fe is not None else None
             france_key = fe if france_frame is not None else None
@@ -438,7 +482,7 @@ class MergedEurope:
             europe_stamp = self.europe.store.stamp(ee) if ee is not None else None
             if europe_stamp is None:
                 return None
-            fe = self._france_epoch(epoch)
+            fe = self._france_for(epoch)
             france_stamp = self.france.store.stamp(fe) if fe is not None else None
             return combined_stamp(1, europe_stamp, fe if france_stamp is not None else None, france_stamp, self.coverage() is not None)
 

@@ -671,6 +671,10 @@ def create_app(
                 status_val = "stale"
             else:
                 status_val = breaker_freshness(st["last_success_at"], max_age_s)
+                if status_val == "fresh" and provider == "meteofrance-nowcast":
+                    now_collector: MeteoFranceNowcastCollector = request.app.state.now_collector
+                    if await now_collector.latest_run_too_old(datetime.now(UTC)):  # le portail répond, mais ne publie plus
+                        status_val = "stale"
             sources[provider] = SourceStatus(
                 status=status_val,
                 provider=provider,
@@ -862,8 +866,10 @@ def create_app(
         record_cache_request("sqlite_ready", "miss")
         service: WeatherAggregatorService = request.app.state.weather_service
         result = await service.get_compact_weather(lat=lat, lon=lon)
+        if "forecast" in result.missing:  # comme `/v1/weather` : un 200 rempli de `null` ne dit pas la panne
+            raise HTTPException(status_code=503, detail="Source de prévision indisponible et aucun cache valide.")
         response.headers["Cache-Control"] = "public, max-age=180"
-        if not result.stale and result.temp_c is not None:
+        if not result.stale and not result.missing and result.temp_c is not None:
             now = time.time()
             expires = ready_until(now, 180)
             body = await run_in_threadpool(render_ready, result)
@@ -1114,7 +1120,7 @@ def create_app(
     ) -> StationDailyResponse:
         """Les derniers jours mesurés par une station (température minimale et maximale, pluie, vent moyen et rafale), depuis les relevés quotidiens de Météo-France (DPClim).
 
-        Hier n'est disponible qu'après 11 h 30 UTC. Le portail est interrogé une fois par station et par jour au plus. 503 si le portail ne répond pas
+        Hier n'est disponible qu'après 11 h 30 UTC. Le portail est interrogé une fois par station et par jour, et au plus une fois par heure tant que sa réponse manque ou est incomplète. 503 si le portail ne répond pas
         ou si trop de commandes attendent ; une station sans mesure donne `days` vide."""
         collector: StationDailyCollector = request.app.state.dpclim
         if not collector.enabled():

@@ -22,6 +22,7 @@ from app.main import create_app
 from app.metrics import RuntimeStatsCollector, render_metrics
 from app.piaf_grid import grid_bounds, piaf_tile_png
 from app.tile_store import Prerenderer, TileStore
+from tests.test_api import _sample_arome_15m_payload
 from tests.test_piaf_tiles import PARIS as PIAF_PARIS
 from tests.test_piaf_tiles import RUN_TIME, make_piaf_grid
 from tests.test_piaf_tiles import place_in_tile as piaf_place
@@ -54,7 +55,8 @@ def _make_api_client(
         if request.url.host == "open-meteo.local":
             if mode["open_meteo"] == "fail":
                 return httpx.Response(503)
-            return httpx.Response(200, json=_sample_open_meteo_payload())
+            # La pluie des quarts d'heure à venir comprise : sans elle, `/v1/compact` dit ce qui manque et sa réponse n'est pas gardée prête.
+            return httpx.Response(200, json=_sample_open_meteo_payload() | {"minutely_15": _sample_arome_15m_payload()["minutely_15"]})
         return httpx.Response(404)
 
     async_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))

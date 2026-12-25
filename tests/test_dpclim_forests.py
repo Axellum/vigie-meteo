@@ -7,7 +7,7 @@ Les fichiers de `tests/fixtures/` sont de vrais fichiers relevés le 18/11/2026 
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -192,6 +192,159 @@ def test_a_failing_portal_serves_the_old_entry_or_raises(tmp_path: Path, monkeyp
         assert dp.last_error is not None and KEY not in dp.last_error
         with pytest.raises(UpstreamError):
             await dp.daily("12345678", 2, NOW)  # aucune entrée à servir
+
+    asyncio.run(scenario())
+
+
+def orders(portal: Portal) -> int:
+    return sum(1 for path in portal.calls if path.endswith("/commande-station/quotidienne"))
+
+
+@pytest.mark.parametrize("failure", ["file 500", "order 404", "maintenance page", "header only"])
+def test_a_failure_never_replaces_measured_days_by_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    portal = Portal()
+    dp, cache = collector(tmp_path, portal, monkeypatch)
+    body = {"maintenance page": "<html>maintenance</html>", "header only": CLIM_CSV.splitlines()[0]}
+
+    def broken(request: httpx.Request) -> httpx.Response:
+        response = portal(request)
+        if failure in body and response.status_code == 201:
+            return httpx.Response(201, text=body[failure])
+        return response
+
+    async def scenario() -> None:
+        before, _, fetched = await dp.daily(STATION, 14, datetime(2026, 11, 17, 12, 30, tzinfo=UTC))
+        assert len(before) == 8 and orders(portal) == 1
+        dp._client = httpx.AsyncClient(transport=httpx.MockTransport(broken))
+        portal.order = 404 if failure == "order 404" else 202
+        portal.file_codes = [500 if failure == "file 500" else 201]
+
+        rows, last, still = await dp.daily(STATION, 14, NOW)
+        assert rows == before and last == date(2026, 11, 17)
+        assert still == fetched  # la date de la vraie lecture, pas celle de la panne
+        assert dp.last_error is not None
+        # La station n'est pas recommandée avant une heure, même par l'autre processus (un autre collecteur, la même base)
+        other = StationDailyCollector(dp._client, CacheStore(str(tmp_path / "cache.db")), settings_for(tmp_path))
+        for reader in (dp, other):
+            assert (await reader.daily(STATION, 14, NOW + timedelta(minutes=59)))[0] == before
+        assert orders(portal) == 2
+
+        portal.order, portal.file_codes = 202, [201]
+        dp._client = httpx.AsyncClient(transport=httpx.MockTransport(portal))
+        rows, _, renewed = await dp.daily(STATION, 14, NOW + timedelta(minutes=61))  # le portail est revenu
+        assert rows == before and orders(portal) == 3 and renewed > fetched
+        assert dp.last_error is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("kept_lines", "asked_again"), [(slice(1, 2), True), (slice(-1, None), False)])
+def test_a_partial_file_adds_to_the_measured_days(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kept_lines: slice, asked_again: bool
+) -> None:
+    portal = Portal()
+    dp, _ = collector(tmp_path, portal, monkeypatch)
+    lines = CLIM_CSV.strip().splitlines()
+
+    async def scenario() -> None:
+        before, _, _ = await dp.daily(STATION, 14, datetime(2026, 11, 17, 12, 30, tzinfo=UTC))
+        assert len(before) == 8
+        monkeypatch.setitem(globals(), "CLIM_CSV", "\n".join([lines[0], *lines[kept_lines]]))  # le premier jour seul, ou le dernier
+        assert (await dp.daily(STATION, 14, NOW))[0] == before
+        assert (await dp.daily(STATION, 14, NOW + timedelta(minutes=61)))[0] == before
+        assert orders(portal) == (3 if asked_again else 2)
+
+    asyncio.run(scenario())
+
+
+def test_a_line_cut_short_is_not_a_day_without_measures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    portal = Portal()
+    dp, _ = collector(tmp_path, portal, monkeypatch)
+
+    async def scenario() -> None:
+        before, _, _ = await dp.daily(STATION, 14, datetime(2026, 11, 17, 12, 30, tzinfo=UTC))
+        cut = CLIM_CSV.index("20261113") + 14  # la pluie du 13 novembre, puis plus rien
+        monkeypatch.setitem(globals(), "CLIM_CSV", CLIM_CSV[:cut])
+        assert (await dp.daily(STATION, 14, NOW))[0] == before
+        assert parse_daily_csv(CLIM_CSV)[-1].date == date(2026, 11, 12)
+
+    asyncio.run(scenario())
+
+
+def test_a_file_cut_in_its_newest_day_is_asked_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    portal = Portal()
+    dp, _ = collector(tmp_path, portal, monkeypatch)
+    whole = CLIM_CSV
+    start = whole.index("20261117")
+
+    async def scenario() -> None:
+        monkeypatch.setitem(globals(), "CLIM_CSV", whole[:whole.rindex("\n", 0, start) + 1])  # connus jusqu'au 16
+        assert len((await dp.daily(STATION, 14, datetime(2026, 11, 17, 12, 30, tzinfo=UTC)))[0]) == 7
+        monkeypatch.setitem(globals(), "CLIM_CSV", whole[: start + 14])  # coupé dans la ligne du 17
+        assert len((await dp.daily(STATION, 14, NOW))[0]) == 7 and dp.last_error is not None
+        monkeypatch.setitem(globals(), "CLIM_CSV", whole)
+        assert len((await dp.daily(STATION, 14, NOW + timedelta(minutes=59)))[0]) == 7 and orders(portal) == 2
+        assert len((await dp.daily(STATION, 14, NOW + timedelta(minutes=61)))[0]) == 8 and orders(portal) == 3
+
+        # Une station neuve, coupée dès son premier jour : une erreur, pas une station vide pour la journée
+        monkeypatch.setitem(globals(), "CLIM_CSV", whole[: whole.index("20261110") + 14])
+        with pytest.raises(UpstreamError):
+            await dp.daily("12345678", 14, NOW)
+
+    asyncio.run(scenario())
+
+
+def test_a_failure_does_not_undo_what_the_other_process_just_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    good, bad = Portal(), Portal(file_codes=(500,))
+    one, _ = collector(tmp_path, good, monkeypatch)
+    two, _ = collector(tmp_path, bad, monkeypatch)
+    slow = two._download
+
+    async def overtaken(station: str, first: date, last: date) -> str:
+        await one.daily(STATION, 14, NOW)  # l'autre processus réussit pendant que celui-ci attend
+        return await slow(station, first, last)
+
+    async def scenario() -> None:
+        await one.daily(STATION, 14, datetime(2026, 11, 17, 12, 30, tzinfo=UTC))
+        monkeypatch.setattr(two, "_download", overtaken)
+        assert len((await two.daily(STATION, 14, NOW))[0]) == 8
+        await one.daily(STATION, 14, NOW + timedelta(minutes=61))
+        assert orders(good) == 2  # la bonne lecture est restée : rien n'est redemandé
+
+    asyncio.run(scenario())
+
+
+def test_a_station_gone_silent_loses_its_days_as_they_leave_the_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    portal = Portal()
+    dp, _ = collector(tmp_path, portal, monkeypatch)
+
+    async def scenario() -> None:
+        await dp.daily(STATION, 14, NOW)
+        portal.file_codes = [500]
+        rows, _, _ = await dp.daily(STATION, 14, datetime(2026, 12, 1, 12, 30, tzinfo=UTC))
+        assert [d.date for d in rows] == [date(2026, 11, 17)]  # le seul jour encore dans les 14 derniers
+        for _ in range(2):
+            rows, _, _ = await dp.daily(STATION, 14, datetime(2026, 12, 2, 12, 30, tzinfo=UTC))
+            assert rows == []
+        assert orders(portal) == 3  # vraiment muette : vide pour la journée, sans redemander
+
+    asyncio.run(scenario())
+
+
+def test_an_unreadable_file_without_known_days_is_an_error_and_not_an_empty_station(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    portal = Portal()
+    dp, _ = collector(tmp_path, portal, monkeypatch)
+    monkeypatch.setitem(globals(), "CLIM_CSV", "POSTE;JOUR;PLUIE\n59343001;20261117;1,0\n")
+
+    async def scenario() -> None:
+        for _ in range(3):
+            with pytest.raises(UpstreamError):
+                await dp.daily(STATION, 3, NOW)
+        assert orders(portal) == 1  # un fichier livré mais illisible n'est pas recommandé à chaque requête
 
     asyncio.run(scenario())
 

@@ -9,7 +9,10 @@ cela le dernier jour est J-2. Les stations fermées gardent leurs archives. Une 
 du fichier, une station inconnue un 400 à la commande (404 relevé le 18/11/2026 pour un numéro inexistant).
 
 Cache : une entrée par station (`dpclim:<id>`, dans la base SQLite) qui garde les 14 derniers jours jusqu'au dernier jour disponible ; elle est refaite au plus une
-fois par jour (quand le dernier jour disponible avance). Une station sans donnée est gardée vide pour la journée, sans réinterroger. Les commandes sont étalées
+fois par jour (quand le dernier jour disponible avance). Une station sans donnée est gardée vide pour la journée, sans réinterroger. Un jour déjà mesuré n'est
+jamais effacé par une réponse vide, incomplète ou illisible (une ligne entière aux valeurs vides, elle, est une correction de la source) : tant qu'il est dans les 14 jours, le portail devrait encore le donner, son silence est donc une panne (l'erreur
+500 « sans mesure » est aussi celle d'une panne). L'entrée est gardée et la station redemandée au plus une fois par `RETRY_AFTER_S`. Une station devenue muette
+perd ses jours un à un, quand ils sortent de la fenêtre. Les commandes sont étalées
 (`METEO_DPCLIM_COMMANDS_PER_MINUTE`) pour laisser le quota de 50 requêtes par minute aux autres sources ; une commande qui devrait attendre trop longtemps
 est refusée (`BusyError`, la route répond 503).
 """
@@ -39,6 +42,7 @@ WINDOW_DAYS = 14
 AVAILABLE_AFTER_UTC = (11, 30)  # hier n'est disponible qu'à partir de cette heure UTC
 POLL_EVERY_S = 1.5
 MAX_POLLS = 10
+RETRY_AFTER_S = 3600  # après une réponse vide ou illisible : une commande par heure et par station au plus (la durée du cache de Vigie)
 
 # colonne du CSV -> champ de StationDay (les colonnes qualité s'appellent `Q` + le nom)
 COLUMNS = {
@@ -82,10 +86,17 @@ def _number(raw: str) -> float | None:
 
 
 def parse_daily_csv(text: str) -> list[StationDay]:
-    """Les jours d'un CSV de commande quotidienne, du plus ancien au plus récent. Une valeur au code qualité 2 est écartée et nommée dans `doubtful`."""
+    """Les jours d'un CSV de commande quotidienne, du plus ancien au plus récent. Une valeur au code qualité 2 est écartée et nommée dans `doubtful`.
+
+    `ValueError` si le texte n'est pas ce fichier (page de maintenance, colonnes renommées) : ce n'est pas une station sans mesure."""
     reader = csv.DictReader(io.StringIO(text.lstrip("﻿")), delimiter=";")
+    header = {(name or "").strip() for name in reader.fieldnames or ()}
+    if "DATE" not in header or not header & COLUMNS.keys():
+        raise ValueError("fichier DPClim illisible : colonnes attendues absentes")
     days: list[StationDay] = []
     for row in reader:
+        if None in row.values():
+            continue  # une ligne coupée avant sa fin : ses champs absents ne sont pas des mesures manquantes
         stamp = (row.get("DATE") or "").strip()
         try:
             day = datetime.strptime(stamp, "%Y%m%d").date()
@@ -102,6 +113,12 @@ def parse_daily_csv(text: str) -> list[StationDay]:
         days.append(StationDay(date=day, doubtful=doubtful, **values))
     days.sort(key=lambda d: d.date)
     return days
+
+
+def is_cut(text: str) -> bool:
+    """Vrai si la dernière ligne du fichier s'arrête avant sa fin (moins de champs que l'en-tête)."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    return len(lines) > 1 and lines[-1].count(";") < lines[0].count(";")
 
 
 class StationDailyCollector:
@@ -185,44 +202,95 @@ class StationDailyCollector:
         now = now or datetime.now(UTC)
         last = last_available_day(now)
         key = f"dpclim:{station}"
+        first = last - timedelta(days=WINDOW_DAYS - 1)
         cached = await self._cache.aget_cache(key)
         if cached is not None and cached[0].get("last") == last.isoformat():
-            return self._slice(cached[0], days), last, datetime.fromtimestamp(cached[1], tz=UTC)
+            return self._answer(cached, days, last)
         lock = self._locks.setdefault(station, asyncio.Lock())
         async with lock:
             cached = await self._cache.aget_cache(key)  # une autre requête vient peut-être de le remplir
             if cached is not None and cached[0].get("last") == last.isoformat():
-                return self._slice(cached[0], days), last, datetime.fromtimestamp(cached[1], tz=UTC)
+                return self._answer(cached, days, last)
+            if cached is not None and now.timestamp() < cached[0].get("retry_at", 0.0):
+                return self._kept(cached, days, first, last, UpstreamError("station redemandée plus tard"))
             if await self._cache.ais_circuit_open(PROVIDER):
-                return self._stale(cached, days, last, UpstreamError("circuit ouvert"))
+                return self._kept(cached, days, first, last, UpstreamError("circuit ouvert"))
             try:
-                text = await self._download(station, last - timedelta(days=WINDOW_DAYS - 1), last)
-                rows = parse_daily_csv(text)
+                text = await self._download(station, first, last)
+                rows, cut = parse_daily_csv(text), is_cut(text)
+                if cut and not rows:
+                    raise ValueError("fichier DPClim coupé avant le premier jour")
+                if not rows:
+                    raise NoDataError("fichier sans aucun jour")
+                known = [StationDay.model_validate(raw) for raw in self._known(cached, first)]
+                newest = max(d.date for d in rows)
+                rows = sorted({d.date: d for d in [*known, *rows]}.values(), key=lambda d: d.date)  # la nouvelle lecture l'emporte
+                if cut or rows[-1].date > newest:  # un fichier incomplet : ses jours sont pris, la suite est redemandée plus tard
+                    self.last_error = "jours déjà mesurés absents de la réponse : fichier incomplet"
+                    log.warning("DPClim: %s", self.last_error)
+                    entry = await self._retry_later(key, cached, first, now, rows)
+                    return self._kept(entry, days, first, last, UpstreamError(self.last_error))
             except NoDataError as exc:
                 log.info("DPClim: %s", exc)
+                if self._known(cached, first):
+                    # Le portail devrait encore donner ces jours : c'est une panne. Ni succès, ni échec dans le disjoncteur, commun à
+                    # toutes les stations.
+                    self.last_error = f"jours déjà mesurés absents de la réponse : {exc}"
+                    log.warning("DPClim: %s", self.last_error)
+                    cached = await self._retry_later(key, cached, first, now)
+                    return self._kept(cached, days, first, last, exc)
                 rows = []
             except BusyError:
                 raise
-            except (httpx.HTTPError, UpstreamError) as exc:
+            except (httpx.HTTPError, UpstreamError, ValueError) as exc:
                 message = redact_secret(str(exc) or type(exc).__name__, self._settings)
                 self.last_error = message
                 await self._cache.arecord_failure(
                     PROVIDER, message, self._settings.circuit_fail_threshold, self._settings.circuit_cooldown_seconds
                 )
-                return self._stale(cached, days, last, exc)
+                if isinstance(exc, ValueError):  # le fichier a été commandé et livré : ne pas le recommander à chaque requête
+                    cached = await self._retry_later(key, cached, first, now)
+                return self._kept(cached, days, first, last, exc)
             payload = {"last": last.isoformat(), "days": [d.model_dump(mode="json") for d in rows]}
             stamp = await self._cache.aset_cache(key, PROVIDER, payload)
             await self._cache.arecord_success(PROVIDER)
             self.last_error = None
-            return self._slice(payload, days), last, datetime.fromtimestamp(stamp, tz=UTC)
+            return self._answer((payload, stamp), days, last)
 
-    def _stale(
-        self, cached: tuple[Any, float] | None, days: int, last: date, exc: Exception
+    @staticmethod
+    def _known(cached: tuple[Any, float] | None, first: date) -> list[dict[str, Any]]:
+        """Les jours déjà mesurés qui sont encore dans la fenêtre (à partir de `first`)."""
+        return [] if cached is None else [raw for raw in cached[0].get("days", []) if raw["date"] >= first.isoformat()]
+
+    async def _retry_later(
+        self, key: str, cached: tuple[Any, float] | None, first: date, now: datetime, rows: list[StationDay] | None = None
+    ) -> tuple[Any, float]:
+        """Garde les jours connus (ou `rows`), leur date de lecture et l'heure avant laquelle la station n'est pas redemandée, sur disque : pour les
+        deux processus. Rend l'entrée à servir : celle de l'autre processus s'il a réussi pendant ce temps."""
+        current = await self._cache.aget_cache(key)
+        if current is not None and (current[0].get("last") or "") > ("" if cached is None else cached[0].get("last") or ""):
+            return current
+        cached = current or cached  # sans succès, l'autre processus a pu tout de même ajouter des jours
+        payload = {
+            "last": None if cached is None else cached[0].get("last"),
+            "days": self._known(cached, first) if rows is None else [d.model_dump(mode="json") for d in rows],
+            "fetched_at": None if cached is None else cached[0].get("fetched_at", cached[1]),
+            "retry_at": now.timestamp() + RETRY_AFTER_S,
+        }
+        return payload, await self._cache.aset_cache(key, PROVIDER, payload)
+
+    def _kept(
+        self, cached: tuple[Any, float] | None, days: int, first: date, last: date, exc: Exception
     ) -> tuple[list[StationDay], date, datetime | None]:
-        """Le portail a échoué : la dernière entrée connue si elle existe, sinon l'erreur."""
-        if cached is not None and time.time() - cached[1] <= self._settings.max_stale_seconds:
-            return self._slice(cached[0], days), last, datetime.fromtimestamp(cached[1], tz=UTC)
-        raise UpstreamError(str(exc) or type(exc).__name__) from exc
+        """Le portail n'a rien donné : les jours connus encore dans la fenêtre (une mesure datée ne périme pas), sinon l'erreur."""
+        known = self._known(cached, first)
+        if cached is None or not known:
+            raise UpstreamError(str(exc) or type(exc).__name__) from exc
+        return self._answer(({**cached[0], "days": known}, cached[1]), days, last)
+
+    def _answer(self, entry: tuple[Any, float], days: int, last: date) -> tuple[list[StationDay], date, datetime | None]:
+        payload, stamp = entry
+        return self._slice(payload, days), last, datetime.fromtimestamp(payload.get("fetched_at") or stamp, tz=UTC)
 
     @staticmethod
     def _slice(payload: dict[str, Any], days: int) -> list[StationDay]:

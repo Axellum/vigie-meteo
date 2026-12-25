@@ -5,7 +5,7 @@ avec bascule automatique sur l'URL de secours si configurée.
 Fusionne AROME HD (~1,5 km, 0-48 h) et ARPEGE Europe (~11 km, J+2 à J+4) en une seule série.
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 from app.collectors.base import ResilientCollector, snap_coord
@@ -40,14 +40,23 @@ DAILY_VARS = (
 )
 
 
-def _parse_iso_dt(raw: str | None) -> datetime | None:
+# Le jour des prévisions journalières : celui de la France, pas le jour UTC (qui va de 1 h ou 2 h à 1 h ou 2 h le lendemain).
+DAY_TIMEZONE = "Europe/Paris"
+
+
+def _parse_iso_dt(raw: str | None, offset_s: int = 0) -> datetime | None:
+    """L'instant UTC d'une heure d'Open-Meteo, écrite sans fuseau à l'heure locale demandée (`offset_s` : son `utc_offset_seconds`)."""
     if not raw:
         return None
-    # Open-Meteo retourne parfois "2026-11-15T12:00" sans fuseau lorsqu'un timezone est précisé
     dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=UTC)
-    return dt
+        dt = dt.replace(tzinfo=timezone(timedelta(seconds=offset_s)))
+    return dt.astimezone(UTC)
+
+
+def _utc_offset(payload: dict[str, Any]) -> int:
+    """Le décalage unique de toutes les heures d'une réponse, même un jour de changement d'heure ; 0 pour une réponse demandée en UTC."""
+    return int(payload.get("utc_offset_seconds") or 0)
 
 
 def _pick_series_value(
@@ -97,17 +106,20 @@ class OpenMeteoCollector(ResilientCollector):
             params=params,
         )
 
-        # Repli vers l'API publique Open-Meteo si l'instance locale n'est pas joignable
-        if payload is None and self._settings.open_meteo_fallback_url:
+        # Repli vers l'API publique si l'instance locale n'a pas répondu : avant de servir une vieille réponse gardée pour ce point
+        # (`stale`), pas seulement quand il n'y en a aucune. Le secours en panne aussi, la vieille réponse reste.
+        if status.status != "fresh" and self._settings.open_meteo_fallback_url:
             fallback_url = f"{self._settings.open_meteo_fallback_url.rstrip('/')}/v1/meteofrance"
             if fallback_url != primary_url:
-                payload, status = await self.fetch_with_cache(
+                fallback_payload, fallback_status = await self.fetch_with_cache(
                     cache_key=cache_key,
                     url=fallback_url,
                     ttl_seconds=ttl_seconds,
                     params=params,
                     breaker=FALLBACK_BREAKER,
                 )
+                if payload is None or fallback_status.status == "fresh":
+                    return fallback_payload, fallback_status
 
         return payload, status
 
@@ -129,7 +141,7 @@ class OpenMeteoCollector(ResilientCollector):
             "hourly": HOURLY_VARS,
             "daily": DAILY_VARS,
             "forecast_days": days,
-            "timezone": "UTC",
+            "timezone": DAY_TIMEZONE,
         }
         payload, status = await self._fetch_meteofrance(cache_key, self._settings.forecast_ttl_seconds, params)
         return payload, status, s_lat, s_lon
@@ -138,8 +150,9 @@ class OpenMeteoCollector(ResilientCollector):
         self,
         lat: float,
         lon: float,
+        now: datetime | None = None,
     ) -> tuple[RainNowcastBlock, SourceStatus]:
-        """Récupère les précipitations 15 min AROME HD en repli du nowcast pluie officiel."""
+        """Récupère les précipitations 15 min AROME HD en repli du nowcast pluie officiel (les tranches finies sont ôtées)."""
         s_lat = snap_coord(lat, step=0.01)
         s_lon = snap_coord(lon, step=0.01)
         cache_key = f"om:rain15m:{s_lat}:{s_lon}"
@@ -160,7 +173,12 @@ class OpenMeteoCollector(ResilientCollector):
                 source_model=AROME_HD_15M_MODEL,
             ), status
 
-        slices = self.parse_rain_nowcast_15m(payload)
+        # `time` est la fin d'une tranche. Open-Meteo donne d'abord le quart d'heure déjà commencé, et une réponse gardée vieillit : une tranche
+        # finie n'est pas de la pluie à venir.
+        ref_now = now or datetime.now(tz=UTC)
+        slices = [s for s in self.parse_rain_nowcast_15m(payload) if s.time > ref_now]
+        if not slices:
+            status = status.model_copy(update={"status": "unavailable", "last_error": status.last_error or "aucune tranche de pluie à venir"})
         return RainNowcastBlock(
             status=status.status,
             slices=slices,
@@ -232,7 +250,7 @@ class OpenMeteoCollector(ResilientCollector):
         current = payload.get("current")
         if not isinstance(current, dict) or not current.get("time"):
             return None
-        dt = _parse_iso_dt(current.get("time"))
+        dt = _parse_iso_dt(current.get("time"), _utc_offset(payload))
         if dt is None:
             return None
 
@@ -263,10 +281,11 @@ class OpenMeteoCollector(ResilientCollector):
         if not isinstance(hourly, dict):
             return []
         times = hourly.get("time") or []
+        offset_s = _utc_offset(payload)
         points: list[HourlyForecastPoint] = []
 
         for idx, raw_time in enumerate(times):
-            dt = _parse_iso_dt(raw_time)
+            dt = _parse_iso_dt(raw_time, offset_s)
             if dt is None:
                 continue
 
@@ -309,11 +328,12 @@ class OpenMeteoCollector(ResilientCollector):
 
     @staticmethod
     def parse_daily(payload: dict[str, Any]) -> list[DailyForecastPoint]:
-        """Extrait les prévisions journalières agrégées."""
+        """Extrait les prévisions journalières agrégées (jours de `DAY_TIMEZONE`)."""
         daily = payload.get("daily")
         if not isinstance(daily, dict):
             return []
         dates = daily.get("time") or []
+        offset_s = _utc_offset(payload)
         points: list[DailyForecastPoint] = []
 
         for idx, date_str in enumerate(dates):
@@ -336,8 +356,8 @@ class OpenMeteoCollector(ResilientCollector):
                     wind_speed_max_kmh=w_max,
                     wind_gusts_max_kmh=g_max,
                     uv_index_max=uv_max,
-                    sunrise=_parse_iso_dt(sr_raw),
-                    sunset=_parse_iso_dt(ss_raw),
+                    sunrise=_parse_iso_dt(sr_raw, offset_s),
+                    sunset=_parse_iso_dt(ss_raw, offset_s),
                     weather_code=wmo,
                 )
             )

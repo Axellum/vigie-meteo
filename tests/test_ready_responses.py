@@ -14,7 +14,7 @@ import httpx
 
 from app.main import ready_until, render_ready
 from app.models import UnifiedWeatherResponse
-from tests.test_api import _make_client, _piaf_response, _sample_open_meteo_payload
+from tests.test_api import _make_client, _piaf_response, _sample_arome_15m_payload, _sample_open_meteo_payload
 from tests.test_forecast_cache import PARAMS, age_entries
 
 PARIS = {"lat": 48.8566, "lon": 2.3522}
@@ -112,6 +112,48 @@ def test_compact_is_served_ready_too(tmp_path: Path) -> None:
         assert second.content == first.content and len(calls) == upstream and len(first.content) < 4096
         assert first.json()["temp_c"] == 12.4 and first.json()["rain_1h_max"] == 3
         assert 0 < max_age(second) <= 180
+
+
+def test_the_compact_answer_says_what_is_missing(tmp_path: Path) -> None:
+    state = {"forecast": False, "rain": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/pro/piaf/" in url:
+            return _piaf_response(request) if state["rain"] else httpx.Response(503)
+        if "minutely_15" in url or not state["forecast"]:
+            return httpx.Response(503)
+        return httpx.Response(200, json=_sample_open_meteo_payload())
+
+    point = {"lat": 48.85, "lon": 2.35}
+    with _make_client(tmp_path, handler) as client:
+        for route in ("/v1/weather", "/v1/compact"):  # la même panne, le même code
+            assert client.get(route, params=point).status_code == 503
+
+        def repaired(source: str) -> None:
+            state[source] = True
+            for provider in ("open-meteo", "open-meteo-fallback", "meteofrance-nowcast"):
+                client.app.state.cache.record_success(provider)  # le disjoncteur a fini d'attendre
+
+        repaired("forecast")
+        for _ in range(2):  # pas gardée prête : la pluie revient dès que sa source revient
+            answer = client.get("/v1/compact", params=point).json()
+            assert (answer["temp_c"], answer["rain_1h_max"], answer["missing"]) == (12.4, None, ["rain_nowcast"])
+        repaired("rain")
+        answer = client.get("/v1/compact", params=point).json()
+        assert (answer["rain_1h_max"], answer["missing"], answer["stale"]) == (3, [], False)
+
+
+def test_a_rain_answer_without_any_value_is_missing_too(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/pro/piaf/" in str(request.url):
+            return httpx.Response(503)
+        rain = _sample_arome_15m_payload()["minutely_15"] | {"precipitation": [None] * 4}  # un point hors d'AROME HD
+        return httpx.Response(200, json=_sample_open_meteo_payload() | {"minutely_15": rain})
+
+    with _make_client(tmp_path, handler) as client:
+        answer = client.get("/v1/compact", params={"lat": 48.85, "lon": 2.35}).json()
+    assert (answer["rain_1h_max"], answer["missing"]) == (None, ["rain_nowcast"])
 
 
 def test_a_ready_answer_never_outlives_the_next_model_hour() -> None:

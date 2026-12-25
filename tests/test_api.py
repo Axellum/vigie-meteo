@@ -69,8 +69,8 @@ def _piaf_step(request: httpx.Request) -> int:
 
 def _piaf_response(request: httpx.Request) -> httpx.Response:
     """PIAF simulé (une carte GRIB2 de toute la France par échéance) : sec, sauf 0,3 mm en 5 min (3,6 mm/h, pluie
-    modérée) partout à l'échéance +10 min."""
-    return httpx.Response(200, content=piaf_filled(0.3 if _piaf_step(request) == 600 else 0.0))
+    modérée) partout aux échéances +10 min (déjà passée quand le run est lu, 10 à 15 min après son heure) et +30 min."""
+    return httpx.Response(200, content=piaf_filled(0.3 if _piaf_step(request) in (600, 1800) else 0.0))
 
 
 def _make_client(
@@ -197,6 +197,116 @@ def test_compact_endpoint_under_4kb_for_esp32(tmp_path: Path) -> None:
         assert data["rain_1h_max"] == 3
 
 
+def test_compact_next_hours_start_at_the_current_hour() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from app.models import HourlyForecastPoint
+    from app.services.weather import hours_from_now
+
+    midnight = datetime(2026, 11, 15, tzinfo=UTC)
+    hourly = [HourlyForecastPoint(time=midnight + timedelta(hours=h), source_model="m") for h in range(48)]
+    for now_h, minute in ((0, 0), (11, 59), (18, 22), (23, 59)):
+        found = hours_from_now(hourly, midnight + timedelta(hours=now_h, minutes=minute))
+        assert [h.time for h in found] == [midnight + timedelta(hours=now_h + k) for k in range(12)]
+    assert hours_from_now(hourly, midnight + timedelta(hours=48)) == []  # une vieille prévision ne donne pas d'heure passée
+
+
+def test_rain_within_the_hour_ignores_what_is_over_and_what_is_later() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from app.models import RainNowcastSlice
+    from app.services.weather import rain_level_within_the_hour
+
+    now = datetime(2026, 11, 15, 18, 22, tzinfo=UTC)
+    run = datetime(2026, 11, 15, 18, 10, tzinfo=UTC)
+
+    def level(step: int, count: int, wet_end: int) -> int | None:
+        """Le niveau annoncé si seule la tranche qui finit `wet_end` minutes après le run est forte."""
+        ends = [step * k for k in range(1, count + 1)]
+        assert wet_end in ends
+        slices = [RainNowcastSlice(time=run + timedelta(minutes=e), rain_level=4 if e == wet_end else 1) for e in ends]
+        return rain_level_within_the_hour(slices, now)
+
+    # PIAF : 18 tranches de 5 min, de 18 h 15 à 19 h 40
+    assert [level(5, 18, end) for end in (10, 15, 70, 75, 80, 90)] == [1, 4, 4, 4, 1, 1]  # finie à 18 h 20 ; 19 h 20 à 25 compte ; pas 19 h 25 à 30
+    # Le repli : 8 tranches de 15 min
+    assert [level(15, 8, end) for end in (15, 75, 90, 120)] == [4, 4, 1, 1]
+    old = [RainNowcastSlice(time=now - timedelta(minutes=m), rain_level=4) for m in (15, 10, 5, 0)]
+    assert rain_level_within_the_hour(old, now) is None and rain_level_within_the_hour([], now) is None
+
+
+def test_compact_route_does_not_announce_the_rain_of_the_next_hour_but_one(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/pro/piaf/" in str(request.url):
+            return httpx.Response(200, content=piaf_filled(1.0 if _piaf_step(request) == 5400 else 0.0))  # +90 min : dans 75 à 80 min
+        return httpx.Response(200, json=_sample_open_meteo_payload())
+
+    with _make_client(tmp_path, handler, METEO_PIAF_STEPS=18) as client:
+        assert client.get("/v1/compact", params={"lat": 48.85, "lon": 2.35}).json()["rain_1h_max"] == 1
+
+
+def test_compact_route_gives_only_hours_to_come(tmp_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    first = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=18)
+    payload = _sample_open_meteo_payload()
+    payload["hourly"] = {
+        "time": [f"{first + timedelta(hours=h):%Y-%m-%dT%H:%M}" for h in range(48)],
+        "temperature_2m_meteofrance_arome_france_hd": [float(h) for h in range(48)],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload) if "/v1/meteofrance" in str(request.url) else httpx.Response(404)
+
+    with _make_client(tmp_path, handler, mf_key=None) as client:
+        hours = client.get("/v1/compact", params={"lat": 48.85, "lon": 2.35}).json()["next_hours"]
+    assert len(hours) == 12 and hours[0]["tc"] in (18.0, 19.0)  # 19 si l'heure a tourné pendant le test
+    assert all(h["t"] > now.timestamp() - 3600 for h in hours)
+
+
+@pytest.mark.parametrize(("offset_h", "day"), [(2, "2026-07-14"), (1, "2026-11-15")])
+def test_the_daily_forecast_covers_the_french_day_and_the_times_stay_utc(tmp_path: Path, offset_h: int, day: str) -> None:
+    """Un faux Open-Meteo : le jour demandé se compte dans le fuseau demandé, les heures sont écrites sans fuseau."""
+    from datetime import UTC, datetime, timedelta
+
+    midnight_utc = datetime.fromisoformat(day).replace(tzinfo=UTC)
+    showers = midnight_utc - timedelta(minutes=30)  # 5 mm à 23 h 30 UTC la veille : 0 h 30 ou 1 h 30 en France, donc ce jour-là
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/v1/meteofrance" not in str(request.url) or "minutely_15" in str(request.url):
+            return httpx.Response(404)
+        zone = request.url.params["timezone"]
+        offset = timedelta(hours={"UTC": 0, "Europe/Paris": offset_h}[zone])
+
+        def local(utc: datetime) -> str:
+            return f"{utc + offset:%Y-%m-%dT%H:%M}"
+
+        start = midnight_utc - offset
+        body = {
+            "timezone": zone,
+            "utc_offset_seconds": int(offset.total_seconds()),
+            "current": {"time": local(midnight_utc + timedelta(hours=10)), "temperature_2m": 20.0},
+            "hourly": {"time": [local(start + timedelta(hours=h)) for h in range(24)], "temperature_2m": [20.0] * 24},
+            "daily": {
+                "time": [day],
+                "precipitation_sum": [5.0 if start <= showers else 0.0],
+                "sunrise": [local(midnight_utc + timedelta(hours=5))],
+                "sunset": [local(midnight_utc + timedelta(hours=19))],
+            },
+        }
+        return httpx.Response(200, json=body)
+
+    with _make_client(tmp_path, handler, mf_key=None) as client:
+        answer = client.get("/v1/weather", params={"lat": 48.85, "lon": 2.35}).json()
+    today = answer["daily"][0]
+    assert (today["date"], today["precipitation_sum_mm"]) == (day, 5.0)
+    assert (today["sunrise"], today["sunset"]) == (f"{day}T05:00:00Z", f"{day}T19:00:00Z")
+    assert answer["current"]["time"] == f"{day}T10:00:00Z"
+    first = datetime.fromisoformat(answer["hourly"][0]["time"])
+    assert first == midnight_utc - timedelta(hours=offset_h)  # la série commence à minuit en France, en UTC
+
+
 def test_vigilance_and_observation_routes_are_gone(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError(f"aucun appel amont attendu : {request.url}")
@@ -308,12 +418,17 @@ def test_proxy_forecast_says_whether_the_answer_is_fresh_or_stale(tmp_path: Path
         assert stale.json() == first.json()
 
 
-def _sample_arome_15m_payload() -> dict[str, Any]:
+def _sample_arome_15m_payload(first: int = 1) -> dict[str, Any]:
+    """Quatre quarts d'heure qui se suivent ; le premier finit au `first`-ième quart d'heure rond à venir (0 : au dernier passé)."""
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    quarter = now.replace(minute=now.minute // 15 * 15, second=0, microsecond=0)
     return {
         "latitude": 43.65,
         "longitude": -1.45,
         "minutely_15": {
-            "time": ["2026-11-15T10:00", "2026-11-15T10:15", "2026-11-15T10:30", "2026-11-15T10:45"],
+            "time": [f"{quarter + timedelta(minutes=15 * (first + k)):%Y-%m-%dT%H:%M}" for k in range(4)],
             "precipitation": [0.0, 0.25, 0.9, 2.0],
         },
     }
@@ -344,6 +459,20 @@ def test_rain_nowcast_falls_back_to_arome_15m_when_piaf_fails(tmp_path: Path) ->
         w_data = r_weather.json()
         assert w_data["rain_nowcast"]["source_model"] == "meteofrance_arome_france_hd_15min"
         assert len(w_data["rain_nowcast"]["slices"]) == 4
+
+
+@pytest.mark.parametrize(("first", "levels"), [(0, [2, 3, 4]), (-2, [4]), (-20, [])])
+def test_the_arome_quarter_hours_already_over_are_not_given(tmp_path: Path, first: int, levels: list[int]) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "minutely_15" in str(request.url):
+            return httpx.Response(200, json=_sample_arome_15m_payload(first))
+        return httpx.Response(200, json=_sample_open_meteo_payload())
+
+    with _make_client(tmp_path, handler) as client:
+        client.app.state.cache.record_failure("meteofrance-nowcast", "panne", 1, 3600)  # PIAF en panne
+        block = client.get("/v1/rain-nowcast", params={"lat": 43.65, "lon": -1.45}).json()
+    assert [s["rain_level"] for s in block["slices"]] == levels
+    assert block["status"] == ("fresh" if levels else "unavailable")
 
 
 def test_without_mf_key_uses_arome_15m_nowcast_and_reports_health(tmp_path: Path) -> None:

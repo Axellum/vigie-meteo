@@ -1,16 +1,36 @@
 """Service d'agrégation météo unifiant Open-Meteo (AROME HD + ARPEGE) et Météo-France."""
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from app.collectors.meteofrance import MeteoFranceNowcastCollector
 from app.collectors.open_meteo import OpenMeteoCollector
 from app.models import (
     CompactWeatherResponse,
+    HourlyForecastPoint,
     RainNowcastBlock,
+    RainNowcastSlice,
     SourceStatus,
     UnifiedWeatherResponse,
 )
+
+COMPACT_HOURS = 12
+
+
+def hours_from_now(hourly: list[HourlyForecastPoint], now: datetime) -> list[HourlyForecastPoint]:
+    """Les 12 heures à partir de l'heure en cours : la série d'Open-Meteo commence à minuit, pas maintenant."""
+    start = now.replace(minute=0, second=0, microsecond=0)
+    return [h for h in hourly if h.time >= start][:COMPACT_HOURS]
+
+
+def rain_level_within_the_hour(slices: list[RainNowcastSlice], now: datetime) -> int | None:
+    """Le niveau de pluie le plus fort de maintenant à +60 min, ou `None` si aucune tranche de cette heure n'est connue.
+
+    `time` est la fin d'une tranche (5 min pour PIAF, 15 min pour le repli AROME) : celles qui sont finies, ou qui commencent dans plus
+    d'une heure, n'en sont pas."""
+    step = slices[1].time - slices[0].time if len(slices) > 1 else timedelta(0)
+    levels = [s.rain_level for s in slices if s.rain_level is not None and s.time > now and s.time - step < now + timedelta(hours=1)]
+    return max(levels, default=None)
 
 
 class WeatherAggregatorService:
@@ -77,9 +97,10 @@ class WeatherAggregatorService:
         """Construit un payload condensé (< 4 Ko) adapté aux microcontrôleurs (ESP32 / LVGL)."""
         full = await self.get_unified_weather(lat=lat, lon=lon, days=2)
         now_ts = int(full.generated_at.timestamp())
-
-        rain_levels = [s.rain_level for s in full.rain_nowcast.slices if s.rain_level is not None]
-        rain_1h_max = max(rain_levels) if rain_levels else None
+        missing = [name for name, src in full.sources.items() if src.status in ("unavailable", "not_configured")]
+        rain_1h_max = rain_level_within_the_hour(full.rain_nowcast.slices, full.generated_at)
+        if rain_1h_max is None and "rain_nowcast" not in missing:
+            missing.append("rain_nowcast")  # la source a répondu, mais sans valeur pour l'heure qui vient
 
         stale = any(src.status == "stale" for src in full.sources.values())
 
@@ -91,7 +112,7 @@ class WeatherAggregatorService:
                 "wmo": h.weather_code,
                 "w": h.wind_speed_kmh,
             }
-            for h in full.hourly[:12]
+            for h in hours_from_now(full.hourly, full.generated_at)
         ]
 
         return CompactWeatherResponse(
@@ -106,6 +127,7 @@ class WeatherAggregatorService:
             wmo=full.current.weather_code if full.current else None,
             rain_1h_max=rain_1h_max,
             stale=stale,
+            missing=missing,
             next_hours=next_hours,
         )
 

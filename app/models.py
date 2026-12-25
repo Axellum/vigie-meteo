@@ -77,7 +77,7 @@ class HourlyForecastPoint(BaseModel):
 class DailyForecastPoint(BaseModel):
     """Point de prévision journalière agrégé."""
 
-    date: str = Field(..., description="Date locale ISO (YYYY-MM-DD).")
+    date: str = Field(..., description="Jour en France, de minuit à minuit (`Europe/Paris`), au format YYYY-MM-DD.")
     temperature_min_c: float | None = None
     temperature_max_c: float | None = None
     precipitation_sum_mm: float | None = None
@@ -103,7 +103,11 @@ class RainNowcastBlock(BaseModel):
 
     status: FreshnessStatus
     slices: list[RainNowcastSlice] = Field(default_factory=list)
-    updated_at: datetime | None = None
+    updated_at: datetime | None = Field(default=None, description="Quand la source a été lue (UTC) : ce n'est pas l'âge de la prévision, voir `run`.")
+    run: datetime | None = Field(
+        default=None,
+        description="Heure du calcul PIAF (UTC) ; au-delà de 30 min `status` vaut `stale`. Absent pour le repli AROME, dont l'heure du calcul n'est pas donnée.",
+    )
     source_model: str | None = Field(
         default=None,
         description="Modèle ou API source (ex: meteofrance-nowcast, meteofrance_arome_france_hd_15min).",
@@ -355,9 +359,13 @@ class CompactWeatherResponse(BaseModel):
     wind_kmh: float | None = None
     gust_kmh: float | None = None
     wmo: int | None = None
-    rain_1h_max: int | None = Field(default=None, description="Niveau max pluie dans l'heure (1..4).")
+    rain_1h_max: int | None = Field(default=None, description="Niveau max de pluie de maintenant à +60 min (1..4).")
     stale: bool = False
-    next_hours: list[dict[str, Any]] = Field(default_factory=list, description="Prochaines 12h condensées.")
+    missing: list[str] = Field(
+        default_factory=list,
+        description="Sources sans réponse, ou sans valeur pour l'heure qui vient (`rain_nowcast`) : leurs champs sont `null` parce qu'on ne sait pas, pas parce qu'il fait sec.",
+    )
+    next_hours: list[dict[str, Any]] = Field(default_factory=list, description="Prochaines 12h condensées, à partir de l'heure en cours (`t` : UNIX UTC).")
 
 
 class TilePrerender(BaseModel):

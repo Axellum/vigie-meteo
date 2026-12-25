@@ -18,7 +18,7 @@ C'est la source météo interne de [Vigie](https://github.com/Axellum/vigie-api)
 
 | Route | Usage |
 | :--- | :--- |
-| `GET /v1/weather?lat=48.85&lon=2.35` | Endpoint unifié (actuel, pluie 1h, horaire fusionné, journalier) |
+| `GET /v1/weather?lat=48.85&lon=2.35` | Endpoint unifié (actuel, pluie 1h, horaire fusionné, journalier) : heures en UTC, jours de la France (minuit à minuit, `Europe/Paris` ; décalés d'une heure après un changement d'heure à venir, Open-Meteo gardant un seul décalage par réponse) |
 | `GET /v1/compact?lat=48.85&lon=2.35` | Payload condensé (< 4 Ko) pour ESP32 / LVGL / écrans domotiques |
 | `GET /v1/rain-nowcast?lat=48.85&lon=2.35` | Pluie dans l'heure PIAF (tranches de 5 min datées de leur fin ; repli AROME HD 15 min) : lue par Vigie |
 | `GET /v1/rain-nowcast/frames` | Échéances du run PIAF (pas de 5 min, jusqu'à +60 min par défaut, +90 min avec `METEO_PIAF_STEPS=18`) déjà en mémoire : heure du run, boîte France, légende et chemin des tuiles (503 sans run chargé) |
@@ -27,7 +27,7 @@ C'est la source météo interne de [Vigie](https://github.com/Axellum/vigie-api)
 | `GET /v1/shortterm?lat=48.85&lon=2.35` | Grêle, rafales, visibilité, type et cumul (mm) de précipitation des prochaines heures (jusqu'à 6 h, pas de 15 min) du modèle AROME-PI de Météo-France : une carte de la France par run en mémoire, 404 hors de la métropole et de la Corse, 503 sans run récent : lue par Vigie |
 | `GET /v1/shortterm/grid?run=<secondes Unix>&step=1..24` | La pluie des 15 min d'une échéance AROME-PI sur toute la grille de la métropole et de la Corse (blocs de 0,04°, moyenne du bloc, mm), flottants de 16 bits du sud au nord compressés (zlib + base64), la grille déjà gardée pour `/v1/shortterm` ; sans `run`, le plus récent ; en-tête `X-Aromepi-Runs` (runs gardés), aussi sur le 404 d'un run pas encore lu ; réponse immuable : lue par la carte de la pluie au quart d'heure de Vigie, qui ne redemande plus le run au portail |
 | `GET /v1/overseas?lat=14.6&lon=-61.0` | Prévision horaire AROME-OM de Météo-France pour un point d'outre-mer (température, humidité, vent, rafales, pression, nébulosité, pluie ; jusqu'à +48 h ; deux runs recollés) : 404 hors des fenêtres servies, 503 sans run récent : lue par Vigie |
-| `GET /v1/station-daily?station=59343001&days=7` | Derniers jours mesurés par une station Météo-France (température minimale et maximale, pluie, vent moyen, rafale ; DPClim) : une commande par station et par jour au plus, hier après 11 h 30 UTC, 503 si le portail ne répond pas : lue par Vigie |
+| `GET /v1/station-daily?station=59343001&days=7` | Derniers jours mesurés par une station Météo-France (température minimale et maximale, pluie, vent moyen, rafale ; DPClim) : une commande par station et par jour (au plus une par heure tant que la réponse manque ou est incomplète), hier après 11 h 30 UTC, 503 si le portail ne répond pas : lue par Vigie |
 | `GET /v1/forests?department=11` | Météo des forêts (danger de feux de forêt par département, niveaux 1 à 4, J+1 et J+2) : `status` `available` de juin à septembre, `out_of_season` sinon : lue par Vigie |
 | `GET /v1/probabilities?lat=48.85&lon=2.35` | Probabilités des prévisions d'ensemble de Météo-France : PE-AROME (tranches de 3 h jusqu'à +51 h : pluie ≥ 1 et 5 mm, neige, rafales, grêle, orage) et PE-ARPEGE (24 h jusqu'à +96 h : pluie ≥ 1, 5, 10 et 20 mm), les cartes du dernier run en mémoire ; un run plus vieux que son âge de fraîcheur est encore servi, marqué `stale`, jusqu'à `METEO_PEAROME_SERVE_MAX_AGE_MINUTES` (36 h) et `METEO_PEARP_SERVE_MAX_AGE_MINUTES` (48 h) ; 404 hors de la métropole et de la Corse, 503 sans run assez récent des deux |
 | `GET /v1/radar/frames` | Images de la mosaïque radar Météo-France (lame d'eau, métropole, une toutes les 5 min, 3 h gardées) : dates, zone couverte, modèle de chemin des tuiles (= `/v1/radar/france/frames`) |
@@ -54,15 +54,22 @@ chaque appel, inscrit à chaque échec, remis à zéro dès qu'un succès suit u
 `last_success_at` récent pour `/v1/health`), pas à chaque réponse. Pour retrouver l'ancien comportement (cache de 90 s et réponse périmée servie en panne) : `METEO_PROXY_FORECAST_TTL_SECONDS=90`
 dans le `.env` de la racine du dépôt, celui que le Compose charge par `env_file: ../../.env` (le `deploy/oracle/.env` ne sert qu'à l'interpolation du Compose et n'arrive pas dans le conteneur), puis `docker compose up -d --no-deps meteo-api`. `/v1/weather`, `/v1/marine`, la pluie, DPClim, les forêts et la météo de Météo-France gardent leur cache.
 
+Quand l'instance principale ne répond pas, l'adresse de secours (`OPEN_METEO_FALLBACK_URL`) est interrogée avant de servir une vieille réponse
+gardée pour ce point ; celle-ci (`stale`) ne sert que si les deux sont en panne. Cela vaut pour `/v1/weather`, `/v1/compact` et la pluie
+de repli, pas pour les proxys.
+
 Un refus 400, 414 ou 422 vient de la demande (coordonnées hors du monde, variable inconnue) : il ne compte pas dans le disjoncteur,
 commun à tous les clients. L'adresse de secours a son propre disjoncteur (`open-meteo-fallback`) : son succès n'efface plus les pannes
-de l'instance principale. `/v1/health` ne dit « fresh » que si le dernier succès a moins de 24 h (PIAF : 1 h, DPClim : 48 h).
+de l'instance principale. `/v1/health` ne dit « fresh » que si le dernier succès a moins de 24 h (PIAF : 1 h, DPClim : 48 h). Pour PIAF il faut aussi que le dernier run ait moins
+de 30 min : un run paraît 10 à 13 min après son heure, toutes les 5 min ; au-delà de 30 min il en manque au moins deux, et 18 échéances ne couvrent plus l'heure
+qui vient. `/v1/rain-nowcast` dit alors `stale` et donne l'heure du calcul (`run`), mais sert toujours les tranches à venir.
 
 **Réponses prêtes** : `/v1/weather` et `/v1/compact` gardent les octets de leur réponse (table `ready_responses` de la même base, partagée
 par les deux processus) le temps de leur `Cache-Control` (180 s) et jamais au-delà de l'heure ronde suivante : la requête suivante sur
 le même point (mêmes `lat`, `lon`, `days`) reçoit ces octets tels quels, sans relire la prévision ni la réencoder (banc local du 29/11/2026
 avec une vraie réponse Open-Meteo : 5,6 ms au lieu de 13,9 ms pour `/v1/weather`, client de test compris). Une réponse dont une source est
-périmée ou absente n'est pas gardée. Le `Cache-Control` d'une réponse prête est le temps qui lui reste.
+périmée ou absente n'est pas gardée. Sans prévision du tout, les deux routes répondent 503. Si seule la pluie manque, `/v1/compact`
+répond avec `rain_1h_max` à `null` et `"missing": ["rain_nowcast"]`. Le `Cache-Control` d'une réponse prête est le temps qui lui reste.
 
 **`Cache-Control` des proxys** : `/v1/forecast` et `/v1/marine` disent le temps qui reste à leur entrée de cache (`METEO_PROXY_FORECAST_TTL_SECONDS`, si > 0,
 et `METEO_FORECAST_TTL_SECONDS`, 15 min, moins son âge) ; une réponse périmée, servie en panne, est en `no-cache`. Sans cache (`METEO_PROXY_FORECAST_TTL_SECONDS=0`,
@@ -104,7 +111,8 @@ jusqu'au zoom 7), sans clé, dans `app/radar_world.py` et `app/collectors/radar_
   (500 m, son masque de couverture est écrit à chaque image dans `radar/coverage.cov`), OPERA abaissé d'une classe partout ailleurs, et
   un mélange sur ~10 km au bord, qui commence à ~25 km à l'intérieur de la couverture (la lame d'eau y sous-estime la pluie : mesuré le
   18/12 sur 4 images, 2 à 8 % de points mouillés contre 12 à 18 % pour OPERA dans cette bande). Une image d'Europe n'est annoncée que
-  quand la lame d'eau de la même date est là (ou après 10 min sans elle), car l'adresse d'une tuile ne change plus. Sans la métropole
+  quand la lame d'eau de la même date est là (ou après 10 min sans elle), car l'adresse d'une tuile ne change plus.
+  Passé ces 10 min, le choix est gardé sur disque pour les deux processus (`france-choice/`) : une lame d'eau très en retard n'entre plus dans une image déjà servie. Sans la métropole
   dans `METEO_RADAR_AREAS`, ou sans clé, c'est OPERA seul. La santé reste `opera-radar-europe`.
 - **`north-america`** : la mosaïque nord-américaine d'**ECCC** (`RADAR_1KM_RRAI` de GeoMet WMS, `METEO_GEOMET_WMS_URL`), radars du
   Canada et des États-Unis, 1 km, toutes les 6 minutes. GeoMet ne sert que des images : une image entière de la grille (Web Mercator
@@ -211,13 +219,14 @@ la source et la date du run sont à citer, les données ne sont pas altérées (
 espacées par `METEO_AROMEOM_REQUESTS_PER_MINUTE`, 10 par défaut). Un run est listé 6 h 20 après son heure et complet vers 8 h (relevé le 18/11/2026) : le délai par défaut est de 8 h 30.
 Seules des **fenêtres** autour des îles sont gardées (`app/aromeom_grid.py` : Guadeloupe et Martinique, Saint-Martin et Saint-Barthélemy, Guyane, La Réunion, Mayotte,
 Nouvelle-Calédonie, îles de la Société, Tuamotu de l'ouest, Australes ; dessinées à la main, sans masque terre-mer) : 80 Mo par run sur disque (`aromeom/`, 2 runs gardés),
-lus en `mmap`. La pluie du modèle est un cumul depuis le début du run : la pluie horaire est la différence de deux échéances. Les Marquises, Gambier, Wallis-et-Futuna,
+lus en `mmap`. Une lecture interrompue reprend où elle en était, 3 min après son échec : les échéances déjà lues sont gardées à côté (le territoire en cours seulement).
+La pluie du modèle est un cumul depuis le début du run : la pluie horaire est la différence de deux échéances. Les Marquises, Gambier, Wallis-et-Futuna,
 Saint-Pierre-et-Miquelon et les TAAF ne sont pas couverts. `METEO_AROMEOM_ENABLED=0` coupe la tâche. Décodage CCSDS : `imagecodecs` (libaec).
 Source : Météo-France, modèle AROME Outre-mer, Licence Ouverte Etalab 2.0 (document de licence de l'API sur le portail, lu le 18/11/2026).
 
 ### Relevés de stations (DPClim) et Météo des forêts
 
-`DPClim/v1` est asynchrone : `commande-station/quotidienne` (202 et un numéro) puis `commande/fichier` (204 tant que ce n'est pas prêt, 201 avec le CSV ; 1,6 s relevé le 18/11/2026). Hier n'est disponible qu'après 11 h 30 UTC. Le cache garde, par station, les 14 derniers jours (base SQLite, clé `dpclim:<id>`) et n'est refait qu'une fois par jour ; les commandes sont étalées (`METEO_DPCLIM_COMMANDS_PER_MINUTE`, 6 par défaut et par processus) et une commande qui attendrait plus de `METEO_DPCLIM_MAX_WAIT_SECONDS` est refusée (503). Une valeur au code qualité 2 (« douteuse ») est écartée et nommée dans `doubtful`. `METEO_DPCLIM_ENABLED=0` coupe la route.
+`DPClim/v1` est asynchrone : `commande-station/quotidienne` (202 et un numéro) puis `commande/fichier` (204 tant que ce n'est pas prêt, 201 avec le CSV ; 1,6 s relevé le 18/11/2026). Hier n'est disponible qu'après 11 h 30 UTC. Le cache garde, par station, les 14 derniers jours (base SQLite, clé `dpclim:<id>`) et n'est refait qu'une fois par jour. Une réponse vide, incomplète ou illisible n'efface jamais un jour déjà mesuré encore dans ces 14 jours (une ligne entière aux valeurs vides est prise comme une correction de la source) : il reste servi, et la station est redemandée au plus une fois par heure ; une station devenue muette se vide à mesure que ses jours sortent de la fenêtre. Les commandes sont étalées (`METEO_DPCLIM_COMMANDS_PER_MINUTE`, 6 par défaut et par processus) et une commande qui attendrait plus de `METEO_DPCLIM_MAX_WAIT_SECONDS` est refusée (503). Une valeur au code qualité 2 (« douteuse ») est écartée et nommée dans `doubtful`. `METEO_DPCLIM_ENABLED=0` coupe la route.
 
 `DPMeteoForets/v1` : le fichier `carte/encours` (CSV des 96 départements) n'existe que de juin à septembre ; hors saison le portail répond 404, la route répond `out_of_season` et la santé reste « fresh » (contrôle toutes les 6 h, toutes les 30 min en saison). Le format est celui de l'échantillon publié par Météo-France sur data.gouv.fr (22/05/2024) : **le fichier servi aujourd'hui n'a pas pu être lu hors saison**. `METEO_FORESTS_ENABLED=0` coupe la tâche.
 Source : Météo-France, données climatologiques de base et Météo des forêts, Licence Ouverte Etalab 2.0 (document de licence de chaque API sur le portail, lu le 18/11/2026).
