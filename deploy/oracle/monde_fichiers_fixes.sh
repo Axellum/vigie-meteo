@@ -7,7 +7,8 @@
 # - relief d'ECMWF 0,25° (0,4 Mo) : AIFS lit celui-là, pas le sien. Sans lui, sa température n'est pas ramenée à l'altitude
 #   demandée, alors que la réponse porte cette altitude (essayé le 25/12/2026).
 # Idempotent : un fichier déjà présent avec la bonne taille n'est pas retéléchargé.
-# Usage : OM_WORLD_DATA=/mnt/om-monde/data ./monde_fichiers_fixes.sh   (puis redémarrer open-meteo-world)
+# Usage : OM_WORLD_DATA=/mnt/om-monde/data ./monde_fichiers_fixes.sh   (puis redémarrer open-meteo-world ; pas
+# besoin pour le relief d'ECMWF 0,25°, lu en 10 s à l'essai)
 set -euo pipefail
 
 DATA="${OM_WORLD_DATA:-/mnt/om-monde/data}"
@@ -20,7 +21,7 @@ PREFIXES=(
   "data/dwd_icon_eu_eps_native/static/"
   "data/dwd_icon_d2_eps_native/static/"
   "data/dwd_icon_d2_ruc_native/static/"
-  "data/ecmwf_ifs025/static/"
+  "data/ecmwf_ifs025/static/HSURF.om"
 )
 
 # Jamais sur le disque de démarrage : le dossier doit être sur un point de montage à part.

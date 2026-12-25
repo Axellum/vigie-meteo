@@ -82,9 +82,9 @@ services:
   # calcule en silence (vigie-api, ADR 0124). DANS LES DONNÉES DE LA FRANCE, PAS DU MONDE : pour le Royaume-Uni et l'Irlande,
   # best_match d'Open-Meteo 1.8.0 fait passer ce modèle avant ECMWF. Copié à côté des autres, il changerait la météo servie
   # là-bas (essai du 25/12 : 0,9 à 1,5 °C d'écart moyen à Londres, Dublin, Cardiff et Édimbourg). Ici, personne ne demande
-  # best_match : la passerelle nomme ses modèles, et ce qu'elle reçoit ne change pas (même essai). On le lit par elle :
-  # /v1/forecast?models=ukmo_global_deterministic_10km. 256 Mo suffisent (98 Mo hors cache disque, première copie de 0,95 Go
-  # en 8 s sous cette limite).
+  # best_match : la passerelle nomme ses modèles ou passe par /v1/meteofrance, et ce qu'elle reçoit ne change pas (même
+  # essai). On le lit par elle : /v1/forecast?models=ukmo_global_deterministic_10km. 256 Mo suffisent (98 Mo hors cache disque,
+  # première copie de 0,95 Go en 8 s sous cette limite).
   open-meteo-sync-ukmo:
     image: ${OPEN_METEO_IMAGE:-ghcr.io/open-meteo/open-meteo@sha256:bf94e8b39761b59a91bd04bb926b3834cad00eaf71f1aa64b2fd17fbe987846a}
     container_name: open-meteo-sync-ukmo

@@ -540,6 +540,9 @@ et la température en moyenne de sept (`VIGIE_TEMPERATURE_MEAN_SHADOW`, ADR 0124
   celle de sa maille, alors que la réponse porte l'altitude demandée. Essai du 25/12/2026 sur 279 stations de France : 0,6 °C
   d'écart moyen, 2,1 °C sur les 41 au-dessus de 800 m, 11,5 °C au plus. L'API le lit sans redémarrer (10 s à l'essai), et
   `best_match` répond pareil avec et sans lui (17 lieux, dont le Royaume-Uni et les Pays-Bas, dont la branche lit ce modèle).
+- **Ce relief change aussi un peu la pluie d'AIFS**, déjà gardée en silence (ADR 0122) : avec lui, Open-Meteo choisit la maille
+  d'après l'altitude demandée. 6 stations sur 279, toutes sur la côte, passent d'une maille en mer à une maille à terre (règle de
+  `Gridable.swift` rejouée sur le vrai relief). Noter la date de pose, pour en tenir compte au moment de juger.
 - **Pour l'arrêter** : `docker compose stop open-meteo-world-sync-pluie`. Les calculs de Vigie continuent avec les autres
   modèles. La veille de la synchro tombe au bout de 48 h : pour un arrêt durable, retirer aussi le conteneur du fichier de
   composition et de `CONTENEURS` (`om_verifier_synchro.py`), et réinstaller le script.
@@ -550,7 +553,8 @@ seule d'`ukmo_global_deterministic_10km` (Met Office, CC BY-SA), pour la même m
 - **Pourquoi là** : au Royaume-Uni et en Irlande, `best_match` d'Open-Meteo 1.8.0 fait passer ce modèle avant ECMWF
   (`ForecastapiController.swift`). Copié à côté des autres, il changerait la météo que Vigie y affiche : 0,9 à 1,5 °C d'écart
   moyen à Londres, Dublin, Cardiff et Édimbourg (essai du 25/12/2026). Personne ne demande `best_match` à l'instance France : la
-  passerelle nomme ses modèles, et `meteofrance_seamless` comme `/v1/meteofrance` répondent pareil avec et sans lui (5 lieux).
+  passerelle nomme ses modèles ou passe par `/v1/meteofrance`, et les deux répondent pareil avec et sans lui (5 lieux). La mer
+  (`/v1/marine`) est demandée sans nom de modèle, mais la liste où Open-Meteo choisit alors n'a que des modèles de mer.
 - **Pour le lire** : par la passerelle, `/v1/forecast?models=ukmo_global_deterministic_10km`. L'instance du monde ne l'a pas.
 - **Première copie** (même banc) : 0,95 Go en 8 s, sous une limite de 256 Mo, dont 98 Mo hors cache disque.
 - **Ensuite**, estimé d'après la taille des morceaux : 0,4 à 0,95 Go par passage, quatre fois par jour, soit 1,8 à 3,8 Go par
@@ -558,7 +562,7 @@ seule d'`ukmo_global_deterministic_10km` (Met Office, CC BY-SA), pour la même m
 - Il ne démarre qu'avec le profil `monde`. **Pour l'arrêter** : comme au-dessus, avec `open-meteo-sync-ukmo`.
 
 Pour vérifier chacune de ces trois températures, demander un lieu de plaine (Paris) à deux altitudes, `elevation=100` puis `1100` :
-6,5 °C d'écart à chaque heure. En montagne, l'API peut choisir une autre maille selon l'altitude : l'écart n'y est plus exact.
+6,5 °C d'écart. En montagne, l'API peut choisir une autre maille selon l'altitude : l'écart n'y est plus exact.
 
 ## Ménage des vieux morceaux d'Open-Meteo (France et monde)
 

@@ -299,7 +299,7 @@ def test_the_two_models_of_the_shadows_are_copied_alone_and_for_what_these_read_
 
 def test_the_british_model_is_never_beside_what_best_match_reads() -> None:
     """In the United Kingdom and Ireland, `best_match` of Open-Meteo 1.8.0 puts it before ECMWF: in the world's data it would change
-    the weather that is served there. The instance of France is only asked for models by their name."""
+    the weather that is served there. Nobody asks the instance of France for `best_match`."""
     compose = (ROOT / "deploy" / "oracle" / "docker-compose.yml").read_text(encoding="utf-8")
     lines = [line for line in compose.splitlines() if not line.strip().startswith("#")]
     assert [line.split() for line in lines if "ukmo_" in line] == [["sync", "ukmo_global_deterministic_10km"]]
@@ -315,7 +315,8 @@ def test_the_ground_of_aifs_is_among_the_fixed_files() -> None:
     """AIFS reads the ground of `ecmwf_ifs025`, which no sync brings: without it its temperature stays that of its own grid, for a
     height the answer still says is the one asked."""
     script = (ROOT / "deploy" / "oracle" / "monde_fichiers_fixes.sh").read_text(encoding="utf-8")
-    assert '"data/ecmwf_ifs025/static/"' in script.split("PREFIXES=(", 1)[1].split(")", 1)[0].split()
+    listed = script.split("\nPREFIXES=(\n", 1)[1].split("\n)\n", 1)[0].splitlines()
+    assert '"data/ecmwf_ifs025/static/HSURF.om"' in [line.strip() for line in listed]  # the whole line: not one that is commented out
 
 
 def test_requirements_txt_pins_exact_versions() -> None:
