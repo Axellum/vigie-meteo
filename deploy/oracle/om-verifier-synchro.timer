@@ -1,0 +1,11 @@
+# À 8 h, 14 h et 20 h (heure du serveur : Paris) : un résultat n'arrive pas la nuit. La sonde Gatus attend un résultat
+# toutes les 13 heures, soit plus que le plus long écart (20 h → 8 h) ; seul l'arrêt du script lui-même peut sonner la nuit.
+[Unit]
+Description=Veille de la synchro d'Open-Meteo, trois fois par jour
+
+[Timer]
+OnCalendar=*-*-* 08,14,20:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,12 @@
+# Veille de la synchro d'Open-Meteo : un dossier ou une variable qui ne reçoivent plus rien. Voir om_verifier_synchro.py.
+# Installé dans /etc/systemd/system, lancé par om-verifier-synchro.timer.
+[Unit]
+Description=Veille de la synchro d'Open-Meteo vers Gatus
+After=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/surveillance/secrets.env
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/om_verifier_synchro.py
+Nice=10
+IOSchedulingClass=idle
