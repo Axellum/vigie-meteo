@@ -54,6 +54,10 @@ chaque appel, inscrit à chaque échec, remis à zéro dès qu'un succès suit u
 `last_success_at` récent pour `/v1/health`), pas à chaque réponse. Pour retrouver l'ancien comportement (cache de 90 s et réponse périmée servie en panne) : `METEO_PROXY_FORECAST_TTL_SECONDS=90`
 dans le `.env` de la racine du dépôt, celui que le Compose charge par `env_file: ../../.env` (le `deploy/oracle/.env` ne sert qu'à l'interpolation du Compose et n'arrive pas dans le conteneur), puis `docker compose up -d --no-deps meteo-api`. `/v1/weather`, `/v1/marine`, la pluie, DPClim, les forêts et la météo de Météo-France gardent leur cache.
 
+Quand l'instance principale ne répond pas, l'adresse de secours (`OPEN_METEO_FALLBACK_URL`) est interrogée avant de servir une vieille réponse
+gardée pour ce point ; celle-ci (`stale`) ne sert que si les deux sont en panne. Cela vaut pour `/v1/weather`, `/v1/compact` et la pluie
+de repli, pas pour les proxys.
+
 Un refus 400, 414 ou 422 vient de la demande (coordonnées hors du monde, variable inconnue) : il ne compte pas dans le disjoncteur,
 commun à tous les clients. L'adresse de secours a son propre disjoncteur (`open-meteo-fallback`) : son succès n'efface plus les pannes
 de l'instance principale. `/v1/health` ne dit « fresh » que si le dernier succès a moins de 24 h (PIAF : 1 h, DPClim : 48 h).

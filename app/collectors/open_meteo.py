@@ -97,17 +97,20 @@ class OpenMeteoCollector(ResilientCollector):
             params=params,
         )
 
-        # Repli vers l'API publique Open-Meteo si l'instance locale n'est pas joignable
-        if payload is None and self._settings.open_meteo_fallback_url:
+        # Repli vers l'API publique si l'instance locale n'a pas répondu : avant de servir une vieille réponse gardée pour ce point
+        # (`stale`), pas seulement quand il n'y en a aucune. Le secours en panne aussi, la vieille réponse reste.
+        if status.status != "fresh" and self._settings.open_meteo_fallback_url:
             fallback_url = f"{self._settings.open_meteo_fallback_url.rstrip('/')}/v1/meteofrance"
             if fallback_url != primary_url:
-                payload, status = await self.fetch_with_cache(
+                fallback_payload, fallback_status = await self.fetch_with_cache(
                     cache_key=cache_key,
                     url=fallback_url,
                     ttl_seconds=ttl_seconds,
                     params=params,
                     breaker=FALLBACK_BREAKER,
                 )
+                if payload is None or fallback_status.status == "fresh":
+                    return fallback_payload, fallback_status
 
         return payload, status
 

@@ -69,6 +69,42 @@ async def test_the_fallback_does_not_hide_that_the_primary_is_down(tmp_path: Pat
     assert cache.is_circuit_open("open-meteo") and not cache.is_circuit_open(FALLBACK_BREAKER)
 
 
+async def test_the_fallback_is_asked_before_an_old_answer_is_served(tmp_path: Path) -> None:
+    state = {"primary": 5.0, "fallback": 20.0}  # la température de chaque adresse, None = en panne
+    calls = {"primary": 0, "fallback": 0}
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        name = "primary" if str(request.url).startswith(PRIMARY) else "fallback"
+        calls[name] += 1
+        if state[name] is None:
+            raise httpx.ConnectTimeout(f"panne {name}")
+        return httpx.Response(200, json={"t": state[name]})
+
+    cfg = settings(tmp_path)
+    cache = CacheStore(cfg.db_path)
+    collector = OpenMeteoCollector(httpx.AsyncClient(transport=httpx.MockTransport(upstream)), cache, cfg)
+
+    async def ask() -> tuple[float, str, str | None]:
+        payload, status, *_ = await collector.get_france_forecast(48.85, 2.35)
+        assert payload is not None
+        return payload["t"], status.status, status.last_error
+
+    def five_hours_later() -> None:
+        with cache._lock:
+            cache._conn.execute("UPDATE cache_entries SET updated_at_ts = updated_at_ts - 18000")
+            cache._conn.commit()
+
+    assert await ask() == (5.0, "fresh", None) and calls == {"primary": 1, "fallback": 0}
+    five_hours_later()
+    state["primary"] = None
+    assert await ask() == (20.0, "fresh", None)  # le secours marche : pas la prévision d'il y a 5 h
+    assert await ask() == (20.0, "fresh", None) and calls == {"primary": 2, "fallback": 1}  # gardée comme une autre
+    five_hours_later()
+    state["fallback"] = None
+    temperature, status, error = await ask()  # les deux en panne : la vieille réponse, dite périmée
+    assert (temperature, status) == (20.0, "stale") and "primary" in (error or "")
+
+
 @pytest.mark.parametrize(
     ("provider", "fresh_age", "stale_age"),
     [("open-meteo", 3600, 2 * 86400), ("meteofrance-nowcast", 600, 7200), ("meteofrance-dpclim", 86400, 3 * 86400)],
