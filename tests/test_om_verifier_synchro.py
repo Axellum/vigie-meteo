@@ -80,6 +80,7 @@ def test_a_missing_sync_container_is_a_problem_even_when_the_others_are_fine(tmp
     assert watch.check(one, NOW, MAX_AGE_S) == [
         "open-meteo-world-sync : conteneur de synchro introuvable",
         "open-meteo-world-sync-lourds : conteneur de synchro introuvable",
+        "open-meteo-world-sync-pluie : conteneur de synchro introuvable",
     ]
     assert watch.check([("sync", None, ["m"], ["v"])], NOW, MAX_AGE_S, expected=("sync",)) == ["sync : pas de dossier de données monté"]
 
