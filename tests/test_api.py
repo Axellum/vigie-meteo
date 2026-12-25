@@ -376,12 +376,17 @@ def test_proxy_forecast_says_whether_the_answer_is_fresh_or_stale(tmp_path: Path
         assert stale.json() == first.json()
 
 
-def _sample_arome_15m_payload() -> dict[str, Any]:
+def _sample_arome_15m_payload(first: int = 1) -> dict[str, Any]:
+    """Quatre quarts d'heure qui se suivent ; le premier finit au `first`-ième quart d'heure rond à venir (0 : au dernier passé)."""
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    quarter = now.replace(minute=now.minute // 15 * 15, second=0, microsecond=0)
     return {
         "latitude": 43.65,
         "longitude": -1.45,
         "minutely_15": {
-            "time": ["2026-11-15T10:00", "2026-11-15T10:15", "2026-11-15T10:30", "2026-11-15T10:45"],
+            "time": [f"{quarter + timedelta(minutes=15 * (first + k)):%Y-%m-%dT%H:%M}" for k in range(4)],
             "precipitation": [0.0, 0.25, 0.9, 2.0],
         },
     }
@@ -412,6 +417,20 @@ def test_rain_nowcast_falls_back_to_arome_15m_when_piaf_fails(tmp_path: Path) ->
         w_data = r_weather.json()
         assert w_data["rain_nowcast"]["source_model"] == "meteofrance_arome_france_hd_15min"
         assert len(w_data["rain_nowcast"]["slices"]) == 4
+
+
+@pytest.mark.parametrize(("first", "levels"), [(0, [2, 3, 4]), (-2, [4]), (-20, [])])
+def test_the_arome_quarter_hours_already_over_are_not_given(tmp_path: Path, first: int, levels: list[int]) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "minutely_15" in str(request.url):
+            return httpx.Response(200, json=_sample_arome_15m_payload(first))
+        return httpx.Response(200, json=_sample_open_meteo_payload())
+
+    with _make_client(tmp_path, handler) as client:
+        client.app.state.cache.record_failure("meteofrance-nowcast", "panne", 1, 3600)  # PIAF en panne
+        block = client.get("/v1/rain-nowcast", params={"lat": 43.65, "lon": -1.45}).json()
+    assert [s["rain_level"] for s in block["slices"]] == levels
+    assert block["status"] == ("fresh" if levels else "unavailable")
 
 
 def test_without_mf_key_uses_arome_15m_nowcast_and_reports_health(tmp_path: Path) -> None:

@@ -141,8 +141,9 @@ class OpenMeteoCollector(ResilientCollector):
         self,
         lat: float,
         lon: float,
+        now: datetime | None = None,
     ) -> tuple[RainNowcastBlock, SourceStatus]:
-        """Récupère les précipitations 15 min AROME HD en repli du nowcast pluie officiel."""
+        """Récupère les précipitations 15 min AROME HD en repli du nowcast pluie officiel (les tranches finies sont ôtées)."""
         s_lat = snap_coord(lat, step=0.01)
         s_lon = snap_coord(lon, step=0.01)
         cache_key = f"om:rain15m:{s_lat}:{s_lon}"
@@ -163,7 +164,12 @@ class OpenMeteoCollector(ResilientCollector):
                 source_model=AROME_HD_15M_MODEL,
             ), status
 
-        slices = self.parse_rain_nowcast_15m(payload)
+        # `time` est la fin d'une tranche. Open-Meteo donne d'abord le quart d'heure déjà commencé, et une réponse gardée vieillit : une tranche
+        # finie n'est pas de la pluie à venir.
+        ref_now = now or datetime.now(tz=UTC)
+        slices = [s for s in self.parse_rain_nowcast_15m(payload) if s.time > ref_now]
+        if not slices:
+            status = status.model_copy(update={"status": "unavailable", "last_error": status.last_error or "aucune tranche de pluie à venir"})
         return RainNowcastBlock(
             status=status.status,
             slices=slices,
