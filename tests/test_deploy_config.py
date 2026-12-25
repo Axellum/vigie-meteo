@@ -199,7 +199,7 @@ def _memory_to_mib(raw: str) -> float:
 
 
 def test_compose_pins_open_meteo_images_by_digest() -> None:
-    """No Open-Meteo service may float on :latest; all six must pin an explicit sha256 digest."""
+    """No Open-Meteo service may float on :latest; all seven must pin an explicit sha256 digest."""
     compose_path = ROOT / "deploy" / "oracle" / "docker-compose.yml"
     non_comment_lines = [
         line.split("#", 1)[0]
@@ -213,6 +213,7 @@ def test_compose_pins_open_meteo_images_by_digest() -> None:
     services = _parse_compose_services(compose_path)
     om_services = {
         "open-meteo-sync",
+        "open-meteo-sync-ukmo",
         "open-meteo",
         "open-meteo-world-sync",
         "open-meteo-world-sync-lourds",
@@ -231,6 +232,7 @@ def test_compose_memory_limits_stay_within_22_gib_and_syncs_cap_cpus() -> None:
     services = _parse_compose_services(compose_path)
     expected = {
         "open-meteo-sync",
+        "open-meteo-sync-ukmo",
         "open-meteo",
         "open-meteo-world-sync",
         "open-meteo-world-sync-lourds",
@@ -281,18 +283,40 @@ def test_world_sync_asks_the_icon_d2_quarter_hours_under_their_native_name() -> 
     assert "dwd_icon_d2_15min" not in models
 
 
-def test_the_two_models_of_the_rain_shadow_are_copied_alone_and_for_their_rain_only() -> None:
+def test_the_two_models_of_the_shadows_are_copied_alone_and_for_what_these_read_only() -> None:
     """`sync` asks every one of its models for the same variables: next to the others, these two would receive the whole list."""
     compose = (ROOT / "deploy" / "oracle" / "docker-compose.yml").read_text(encoding="utf-8")
     lines = [line for line in compose.splitlines() if not line.strip().startswith("#")]
     asked = [line.split() for line in lines if "ecmwf_aifs025_single" in line or "cmc_gem_gdps_15km" in line]
     assert asked == [["sync", "ecmwf_aifs025_single,cmc_gem_gdps_15km"]]
     block = "\n".join(lines).split("\n  open-meteo-world-sync-pluie:\n", 1)[1].split("\n  open-meteo-world:\n", 1)[0].split()
-    assert block[block.index("sync") + 2 : block.index("sync") + 4] == ["precipitation", "--past-days"]
+    assert block[block.index("sync") + 2 : block.index("sync") + 4] == ["precipitation,temperature_2m", "--past-days"]
     assert "${OM_WORLD_DATA:-/mnt/om-monde/data}:/app/data" in block  # the folder the world API reads
     assert block[block.index("profiles:") + 1] == '["monde"]'  # an instance for France alone does not start it
     assert block[block.index("restart:") + 1] == "unless-stopped"
     assert block[block.index("--repeat-interval") + 1] == "60"
+
+
+def test_the_british_model_is_never_beside_what_best_match_reads() -> None:
+    """In the United Kingdom and Ireland, `best_match` of Open-Meteo 1.8.0 puts it before ECMWF: in the world's data it would change
+    the weather that is served there. Nobody asks the instance of France for `best_match`."""
+    compose = (ROOT / "deploy" / "oracle" / "docker-compose.yml").read_text(encoding="utf-8")
+    lines = [line for line in compose.splitlines() if not line.strip().startswith("#")]
+    assert [line.split() for line in lines if "ukmo_" in line] == [["sync", "ukmo_global_deterministic_10km"]]
+    block = "\n".join(lines).split("\n  open-meteo-sync-ukmo:\n", 1)[1].split("\n  open-meteo-world-sync:\n", 1)[0].split()
+    assert block[block.index("sync") + 2 : block.index("sync") + 4] == ["temperature_2m", "--past-days"]
+    assert block[block.index("volumes:") + 1 : block.index("command:")] == ["-", "open_meteo_data:/app/data"]
+    assert block[block.index("profiles:") + 1] == '["monde"]'
+    assert block[block.index("restart:") + 1] == "unless-stopped"
+    assert block[block.index("--repeat-interval") + 1] == "60"
+
+
+def test_the_ground_of_aifs_is_among_the_fixed_files() -> None:
+    """AIFS reads the ground of `ecmwf_ifs025`, which no sync brings: without it its temperature stays that of its own grid, for a
+    height the answer still says is the one asked."""
+    script = (ROOT / "deploy" / "oracle" / "monde_fichiers_fixes.sh").read_text(encoding="utf-8")
+    listed = script.split("\nPREFIXES=(\n", 1)[1].split("\n)\n", 1)[0].splitlines()
+    assert '"data/ecmwf_ifs025/static/HSURF.om"' in [line.strip() for line in listed]  # the whole line: not one that is commented out
 
 
 def test_requirements_txt_pins_exact_versions() -> None:
