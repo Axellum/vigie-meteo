@@ -559,3 +559,32 @@ sudo install -m 0644 om-prechauffer.service om-prechauffer.timer /etc/systemd/sy
 sudo systemctl daemon-reload && sudo systemctl enable --now om-prechauffer.timer   # toutes les 15 minutes
 journalctl -u om-prechauffer.service                                               # « open-meteo-api : N morceaux... »
 ```
+
+## Veille de la synchro d'Open-Meteo
+
+Le quart d'heure allemand n'a plus été publié à partir du 30/11/2026 et rien ne l'a signalé avant le 25/12 : l'API
+répondait toujours, avec une autre donnée à la place. `om_verifier_synchro.py` regarde donc, toutes les 6 h, la date du
+fichier le plus récent de chaque variable que les trois synchros demandent et qui est déjà arrivée un jour sur le disque
+(le dossier du modèle et son dossier `_native`). Plus vieille que 48 h : la sonde « Oracle / Synchro Open-Meteo » de
+Gatus (dans vigie-web) tombe et le détail est dans le journal. Le 25/12/2026, tout ce qui arrive datait de moins de 4 h ;
+seuls les dossiers d'avant le 30/11 (`dwd_icon_d2`, `dwd_icon_eu`, sans leur `_native`) étaient figés.
+
+Une variable jamais reçue n'est pas suivie : beaucoup sont calculées par l'API (vitesse et direction du vent, température
+ressentie) ou absentes d'un modèle. Ce qui s'est arrêté à la source sans effet sur Vigie est dans la liste `ARRETEES` du
+script, avec la raison.
+
+**Le brouillard d'ICON ne vient pas de la visibilité.** DWD ne publie plus `visibility` d'ICON sur les grilles natives
+(ICON-D2 arrêtée le 06/10/2026). Le code du temps d'ICON est celui du service allemand, brouillard compris : mesuré le
+25/12/2026, `models=icon_d2` sert des codes 45 alors que 100 % des heures n'ont pas de visibilité. `visibility` reste dans
+les listes pour les modèles dont Open-Meteo calcule le code du temps (GFS, HRRR, ECMWF, DMI, KNMI).
+
+```bash
+sudo install -m 0755 om_verifier_synchro.py /usr/local/sbin/
+sudo install -m 0644 om-verifier-synchro.service om-verifier-synchro.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo python3 -I /usr/local/sbin/om_verifier_synchro.py               # à la main : affiche, ne pousse rien à Gatus
+sudo systemctl enable --now om-verifier-synchro.timer                # toutes les 6 heures
+journalctl -u om-verifier-synchro.service
+```
+
+La sonde Gatus doit exister avant d'activer la minuterie (sinon la poussée échoue).

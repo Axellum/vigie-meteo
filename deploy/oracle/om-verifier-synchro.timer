@@ -1,0 +1,10 @@
+# Toutes les 6 heures. La sonde Gatus attend un résultat toutes les 13 heures : deux passages manqués la font tomber.
+[Unit]
+Description=Veille de la synchro d'Open-Meteo toutes les 6 heures
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=6h
+
+[Install]
+WantedBy=timers.target
