@@ -69,8 +69,8 @@ def _piaf_step(request: httpx.Request) -> int:
 
 def _piaf_response(request: httpx.Request) -> httpx.Response:
     """PIAF simulé (une carte GRIB2 de toute la France par échéance) : sec, sauf 0,3 mm en 5 min (3,6 mm/h, pluie
-    modérée) partout à l'échéance +10 min."""
-    return httpx.Response(200, content=piaf_filled(0.3 if _piaf_step(request) == 600 else 0.0))
+    modérée) partout aux échéances +10 min (déjà passée quand le run est lu, 10 à 15 min après son heure) et +30 min."""
+    return httpx.Response(200, content=piaf_filled(0.3 if _piaf_step(request) in (600, 1800) else 0.0))
 
 
 def _make_client(
@@ -209,6 +209,40 @@ def test_compact_next_hours_start_at_the_current_hour() -> None:
         found = hours_from_now(hourly, midnight + timedelta(hours=now_h, minutes=minute))
         assert [h.time for h in found] == [midnight + timedelta(hours=now_h + k) for k in range(12)]
     assert hours_from_now(hourly, midnight + timedelta(hours=48)) == []  # une vieille prévision ne donne pas d'heure passée
+
+
+def test_rain_within_the_hour_ignores_what_is_over_and_what_is_later() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from app.models import RainNowcastSlice
+    from app.services.weather import rain_level_within_the_hour
+
+    now = datetime(2026, 11, 15, 18, 22, tzinfo=UTC)
+    run = datetime(2026, 11, 15, 18, 10, tzinfo=UTC)
+
+    def level(step: int, count: int, wet_end: int) -> int | None:
+        """Le niveau annoncé si seule la tranche qui finit `wet_end` minutes après le run est forte."""
+        ends = [step * k for k in range(1, count + 1)]
+        assert wet_end in ends
+        slices = [RainNowcastSlice(time=run + timedelta(minutes=e), rain_level=4 if e == wet_end else 1) for e in ends]
+        return rain_level_within_the_hour(slices, now)
+
+    # PIAF : 18 tranches de 5 min, de 18 h 15 à 19 h 40
+    assert [level(5, 18, end) for end in (10, 15, 70, 75, 80, 90)] == [1, 4, 4, 4, 1, 1]  # finie à 18 h 20 ; 19 h 20 à 25 compte ; pas 19 h 25 à 30
+    # Le repli : 8 tranches de 15 min
+    assert [level(15, 8, end) for end in (15, 75, 90, 120)] == [4, 4, 1, 1]
+    old = [RainNowcastSlice(time=now - timedelta(minutes=m), rain_level=4) for m in (15, 10, 5, 0)]
+    assert rain_level_within_the_hour(old, now) is None and rain_level_within_the_hour([], now) is None
+
+
+def test_compact_route_does_not_announce_the_rain_of_the_next_hour_but_one(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/pro/piaf/" in str(request.url):
+            return httpx.Response(200, content=piaf_filled(1.0 if _piaf_step(request) == 5400 else 0.0))  # +90 min : dans 75 à 80 min
+        return httpx.Response(200, json=_sample_open_meteo_payload())
+
+    with _make_client(tmp_path, handler, METEO_PIAF_STEPS=18) as client:
+        assert client.get("/v1/compact", params={"lat": 48.85, "lon": 2.35}).json()["rain_1h_max"] == 1
 
 
 def test_compact_route_gives_only_hours_to_come(tmp_path: Path) -> None:
