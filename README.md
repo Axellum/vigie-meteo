@@ -468,7 +468,15 @@ branche par région, prise même quand son modèle manque : Oslo, Amsterdam et L
 | Modèle | Zone | Téléchargement estimé (listing du bucket) | Place gardée sur `/mnt/om-monde` |
 |---|---|---|---|
 | `metno_nordic_pp` | Norvège, Suède, Finlande, Danemark (au nord de 54,9° N), 1 km | ≈ 1 Go par run, un run par heure (≈ 25 Go par jour) | ≈ 1,0 Go, au plus ≈ 2,1 Go |
-| `dwd_icon_d2_15min` | Europe centrale, pluie au quart d'heure | ≈ 0,2 Go par run, toutes les 3 h (≈ 1,3 Go par jour) | ≈ 0,4 Go, au plus ≈ 0,8 Go |
+| `dwd_icon_d2_native_15min` | Europe centrale, pluie au quart d'heure | ≈ 0,2 Go par run, toutes les 3 h (≈ 1,3 Go par jour) | ≈ 0,4 Go, au plus ≈ 0,8 Go |
+
+**Le quart d'heure d'ICON-D2 se nomme en grille native.** La synchro demandait `dwd_icon_d2_15min`, dont le bucket ne
+publie plus rien depuis le 30/11/2026 (renommé `dwd_icon_d2_native_15min`). L'API répondait encore, avec la pluie de
+chaque heure coupée en quatre : constaté le 25/12/2026, 100 % des heures pluvieuses de 12 points d'Allemagne et des
+Alpes avaient leurs quatre quarts identiques. `sync` ajoute de lui-même l'horaire natif de `dwd_icon_d2` et
+`dwd_icon_eu`, pas le quart d'heure : il faut le demander par son nom. La variable `convective_inhibition` n'y est plus
+publiée (arrêtée le 06/10/2026) ; l'horaire natif la garde. Pour vérifier après une mise en ligne, regrouper les valeurs
+par heure pleine (hh:15, hh:30, hh:45, (hh+1):00) : les grouper à partir de l'heure de la demande masque le défaut.
 
 **Mesure avant de copier.** Écart absolu moyen de la température à J0, contre les METAR (IEM), du 09/11 au 30/11/2026, avec
 l'API Previous Runs d'Open-Meteo. `best_match` rend aujourd'hui ECMWF IFS dans ces zones ; le `best_match` public y rend

@@ -264,6 +264,21 @@ def test_france_sync_polls_the_bucket_every_10_minutes() -> None:
     assert words[words.index("--past-days") + 1] == "2"
 
 
+def test_world_sync_asks_the_icon_d2_quarter_hours_under_their_native_name() -> None:
+    """`dwd_icon_d2_15min` has not been published since 30/11/2026: the API then cut each hour of rain in four.
+
+    `sync` adds the native grid of the hourly ICON models by itself, not that of the quarter hours: it has to be named.
+    """
+    compose = (ROOT / "deploy" / "oracle" / "docker-compose.yml").read_text(encoding="utf-8")
+    block = compose.split("\n  open-meteo-world-sync:\n", 1)[1].split("\n  open-meteo-world-sync-lourds:\n", 1)[0]
+    words = " ".join(
+        line for line in block.splitlines() if not line.strip().startswith("#")
+    ).split()
+    models = words[words.index("sync") + 1].split(",")
+    assert "dwd_icon_d2_native_15min" in models
+    assert "dwd_icon_d2_15min" not in models
+
+
 def test_requirements_txt_pins_exact_versions() -> None:
     """Production requirements.txt must pin exact versions (==) for reproducible Docker builds."""
     req_path = ROOT / "requirements.txt"
