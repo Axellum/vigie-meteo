@@ -18,7 +18,7 @@ C'est la source météo interne de [Vigie](https://github.com/Axellum/vigie-api)
 
 | Route | Usage |
 | :--- | :--- |
-| `GET /v1/weather?lat=48.85&lon=2.35` | Endpoint unifié (actuel, pluie 1h, horaire fusionné, journalier) |
+| `GET /v1/weather?lat=48.85&lon=2.35` | Endpoint unifié (actuel, pluie 1h, horaire fusionné, journalier) : heures en UTC, jours de la France (minuit à minuit, `Europe/Paris` ; décalés d'une heure après un changement d'heure à venir, Open-Meteo gardant un seul décalage par réponse) |
 | `GET /v1/compact?lat=48.85&lon=2.35` | Payload condensé (< 4 Ko) pour ESP32 / LVGL / écrans domotiques |
 | `GET /v1/rain-nowcast?lat=48.85&lon=2.35` | Pluie dans l'heure PIAF (tranches de 5 min datées de leur fin ; repli AROME HD 15 min) : lue par Vigie |
 | `GET /v1/rain-nowcast/frames` | Échéances du run PIAF (pas de 5 min, jusqu'à +60 min par défaut, +90 min avec `METEO_PIAF_STEPS=18`) déjà en mémoire : heure du run, boîte France, légende et chemin des tuiles (503 sans run chargé) |

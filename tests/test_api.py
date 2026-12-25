@@ -265,6 +265,48 @@ def test_compact_route_gives_only_hours_to_come(tmp_path: Path) -> None:
     assert all(h["t"] > now.timestamp() - 3600 for h in hours)
 
 
+@pytest.mark.parametrize(("offset_h", "day"), [(2, "2026-07-14"), (1, "2026-11-15")])
+def test_the_daily_forecast_covers_the_french_day_and_the_times_stay_utc(tmp_path: Path, offset_h: int, day: str) -> None:
+    """Un faux Open-Meteo : le jour demandé se compte dans le fuseau demandé, les heures sont écrites sans fuseau."""
+    from datetime import UTC, datetime, timedelta
+
+    midnight_utc = datetime.fromisoformat(day).replace(tzinfo=UTC)
+    showers = midnight_utc - timedelta(minutes=30)  # 5 mm à 23 h 30 UTC la veille : 0 h 30 ou 1 h 30 en France, donc ce jour-là
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/v1/meteofrance" not in str(request.url) or "minutely_15" in str(request.url):
+            return httpx.Response(404)
+        zone = request.url.params["timezone"]
+        offset = timedelta(hours={"UTC": 0, "Europe/Paris": offset_h}[zone])
+
+        def local(utc: datetime) -> str:
+            return f"{utc + offset:%Y-%m-%dT%H:%M}"
+
+        start = midnight_utc - offset
+        body = {
+            "timezone": zone,
+            "utc_offset_seconds": int(offset.total_seconds()),
+            "current": {"time": local(midnight_utc + timedelta(hours=10)), "temperature_2m": 20.0},
+            "hourly": {"time": [local(start + timedelta(hours=h)) for h in range(24)], "temperature_2m": [20.0] * 24},
+            "daily": {
+                "time": [day],
+                "precipitation_sum": [5.0 if start <= showers else 0.0],
+                "sunrise": [local(midnight_utc + timedelta(hours=5))],
+                "sunset": [local(midnight_utc + timedelta(hours=19))],
+            },
+        }
+        return httpx.Response(200, json=body)
+
+    with _make_client(tmp_path, handler, mf_key=None) as client:
+        answer = client.get("/v1/weather", params={"lat": 48.85, "lon": 2.35}).json()
+    today = answer["daily"][0]
+    assert (today["date"], today["precipitation_sum_mm"]) == (day, 5.0)
+    assert (today["sunrise"], today["sunset"]) == (f"{day}T05:00:00Z", f"{day}T19:00:00Z")
+    assert answer["current"]["time"] == f"{day}T10:00:00Z"
+    first = datetime.fromisoformat(answer["hourly"][0]["time"])
+    assert first == midnight_utc - timedelta(hours=offset_h)  # la série commence à minuit en France, en UTC
+
+
 def test_vigilance_and_observation_routes_are_gone(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError(f"aucun appel amont attendu : {request.url}")

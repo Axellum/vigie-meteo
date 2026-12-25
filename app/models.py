@@ -77,7 +77,7 @@ class HourlyForecastPoint(BaseModel):
 class DailyForecastPoint(BaseModel):
     """Point de prévision journalière agrégé."""
 
-    date: str = Field(..., description="Date locale ISO (YYYY-MM-DD).")
+    date: str = Field(..., description="Jour en France, de minuit à minuit (`Europe/Paris`), au format YYYY-MM-DD.")
     temperature_min_c: float | None = None
     temperature_max_c: float | None = None
     precipitation_sum_mm: float | None = None
