@@ -78,6 +78,7 @@ def test_a_missing_sync_container_is_a_problem_even_when_the_others_are_fine(tmp
     write(tmp_path, "model_a", "temperature_2m", 3)
     one = [("open-meteo-sync", tmp_path, ["model_a"], ["temperature_2m"])]
     assert watch.check(one, NOW, MAX_AGE_S) == [
+        "open-meteo-sync-ukmo : conteneur de synchro introuvable",
         "open-meteo-world-sync : conteneur de synchro introuvable",
         "open-meteo-world-sync-lourds : conteneur de synchro introuvable",
         "open-meteo-world-sync-pluie : conteneur de synchro introuvable",

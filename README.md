@@ -521,8 +521,9 @@ un peu. Laissés de côté : KNMI 2 km (mesure ci-dessus), ICON-CH2 et ICON-2I (
 (licence CC BY-SA ; sa branche lit aussi le global à 10 km, ≈ 52 Go par jour ; il fait 0,69 à Rotterdam contre 0,82 pour
 IFS), HRRR au quart d'heure et NBM aux États-Unis (≈ 74 et 148 Go par jour).
 
-Le 25/12/2026, `open-meteo-world-sync-pluie` copie la **pluie seule** de deux modèles de plus, pour le calcul de chance de
-pluie à six modèles que Vigie fait en silence, sans l'afficher (`VIGIE_RAIN_SIX_SHADOW` de vigie-api, ADR 0122) :
+Le 25/12/2026, `open-meteo-world-sync-pluie` copie la **pluie et la température** de deux modèles de plus, pour deux calculs
+que Vigie fait en silence, sans les afficher : la chance de pluie à six modèles (`VIGIE_RAIN_SIX_SHADOW` de vigie-api, ADR 0122)
+et la température en moyenne de sept (`VIGIE_TEMPERATURE_MEAN_SHADOW`, ADR 0124) :
 `ecmwf_aifs025_single`, l'IA du Centre européen (CC BY 4.0), et `cmc_gem_gdps_15km`, le modèle canadien, servi sous le nom
 `gem_global` (licence d'Environnement et Changement climatique Canada).
 
@@ -530,14 +531,34 @@ pluie à six modèles que Vigie fait en silence, sans l'afficher (`VIGIE_RAIN_SI
   recevraient toute la liste.
 - **La météo servie n'en dépend pas** : `best_match` d'Open-Meteo 1.8.0 ne lit aucun des deux, dans aucune région (lu dans
   `ForecastapiController.swift`), et aucune route de Vigie ne les demande.
-- **Première copie**, mesurée hors du serveur sur la même image (arm64, un cœur) : AIFS 34 Mo en 2 s, GEM 203 Mo en 4 s.
-  Mémoire au plus haut, cache disque compris : 57 et 277 Mo. Les deux se copient en même temps : 334 Mo au plus, sous la
-  limite de 512 Mo.
-- **Ensuite**, estimé d'après la taille des morceaux : AIFS 27 à 54 Mo par passage, quatre fois par jour ; GEM 85 à 280 Mo,
-  deux fois par jour. Soit 0,3 à 0,8 Go par jour et 0,5 Go de disque.
-- **Pour l'arrêter** : `docker compose stop open-meteo-world-sync-pluie`. Le calcul de Vigie continue avec les quatre autres
+- **Première copie** des deux variables, mesurée hors du serveur sur la même image (arm64, un cœur, limite de 512 Mo) : 0,95 Go
+  en 6 s, 112 Mo de mémoire hors cache disque. La température compte pour 39 Mo (AIFS) et 675 Mo (GEM).
+- **Ensuite**, estimé d'après la taille des morceaux : la pluie 0,3 à 0,8 Go par jour, la température 0,7 à 1,5 Go (AIFS a quatre
+  runs par jour, GEM deux). Sur le disque du monde : 0,5 Go pour la pluie, 0,7 à 1,1 Go pour la température.
+- **Le relief d'AIFS** est dans le dossier d'un autre modèle, `ecmwf_ifs025/static/HSURF.om` (0,4 Mo ; `domainRegistryStatic`
+  d'`EcmwfDomain.swift`), que la synchro n'apporte pas : relancer `monde_fichiers_fixes.sh`. Sans lui, la température d'AIFS reste
+  celle de sa maille, alors que la réponse porte l'altitude demandée. Essai du 25/12/2026 sur 279 stations de France : 0,6 °C
+  d'écart moyen, 2,1 °C sur les 41 au-dessus de 800 m, 11,5 °C au plus. L'API le lit sans redémarrer (10 s à l'essai), et
+  `best_match` répond pareil avec et sans lui (17 lieux, dont le Royaume-Uni et les Pays-Bas, dont la branche lit ce modèle).
+- **Pour l'arrêter** : `docker compose stop open-meteo-world-sync-pluie`. Les calculs de Vigie continuent avec les autres
   modèles. La veille de la synchro tombe au bout de 48 h : pour un arrêt durable, retirer aussi le conteneur du fichier de
   composition et de `CONTENEURS` (`om_verifier_synchro.py`), et réinstaller le script.
+
+**Le modèle mondial britannique est dans les données de la France**, pas du monde. `open-meteo-sync-ukmo` y copie la température
+seule d'`ukmo_global_deterministic_10km` (Met Office, CC BY-SA), pour la même moyenne de sept modèles.
+
+- **Pourquoi là** : au Royaume-Uni et en Irlande, `best_match` d'Open-Meteo 1.8.0 fait passer ce modèle avant ECMWF
+  (`ForecastapiController.swift`). Copié à côté des autres, il changerait la météo que Vigie y affiche : 0,9 à 1,5 °C d'écart
+  moyen à Londres, Dublin, Cardiff et Édimbourg (essai du 25/12/2026). Personne ne demande `best_match` à l'instance France : la
+  passerelle nomme ses modèles, et `meteofrance_seamless` comme `/v1/meteofrance` répondent pareil avec et sans lui (5 lieux).
+- **Pour le lire** : par la passerelle, `/v1/forecast?models=ukmo_global_deterministic_10km`. L'instance du monde ne l'a pas.
+- **Première copie** (même banc) : 0,95 Go en 8 s, sous une limite de 256 Mo, dont 98 Mo hors cache disque.
+- **Ensuite**, estimé d'après la taille des morceaux : 0,4 à 0,95 Go par passage, quatre fois par jour, soit 1,8 à 3,8 Go par
+  jour ; 1 à 1,5 Go sur le disque de démarrage, où est le volume de la France.
+- Il ne démarre qu'avec le profil `monde`. **Pour l'arrêter** : comme au-dessus, avec `open-meteo-sync-ukmo`.
+
+Pour vérifier chacune de ces trois températures, demander un lieu de plaine (Paris) à deux altitudes, `elevation=100` puis `1100` :
+6,5 °C d'écart à chaque heure. En montagne, l'API peut choisir une autre maille selon l'altitude : l'écart n'y est plus exact.
 
 ## Ménage des vieux morceaux d'Open-Meteo (France et monde)
 
@@ -569,7 +590,7 @@ demandé ensuite lit le disque (~50 Mo/s). Le 24/11/2026, 11 % des données de l
 - **France (`open-meteo-api`, cgroup 6 Go)** : morceaux réécrits depuis 48 heures d'AROME HD, ses quarts d'heure, AROME 2,5 km et ARPEGE (~3,9 Go mesurés le 05/12/2026). Premier passage : 55 s ; ensuite moins d'une seconde. Après : 40 points neufs en 8 ms de médiane (9 ms au 9e décile). La mer (MFWAM) répondait déjà en 2,5 ms à froid et n'est pas préchauffée.
 - **Monde (`open-meteo-world`, cgroup 9 Go, si le profil `monde` tourne)** : variables cœur d'`ecmwf_ifs` (`temperature_2m`, `temperature_2m_max`, `temperature_2m_min`, `precipitation`, `showers`, `snowfall_water_equivalent`, `pressure_msl`, ~5,1 Go mesurés sur 24,9 Go au total), triées par récence et plafonnées à `OM_PRECHAUFFE_ECMWF_MAX_GO` (5,5 Go par défaut) pour préserver la marge mémoire du cgroup.
 
-La somme des limites mémoire des 7 conteneurs de `deploy/oracle/docker-compose.yml` est de **21,5 Go** (plafond : 22 Go sur les 24 Go d'Oracle), les synchros sont plafonnées à `1.0` CPU chacune, et l'image Open-Meteo est épinglée par digest (`OPEN_METEO_IMAGE`). `posix_fadvise(WILLNEED)` ne chargeait qu'un tiers des fichiers : ils sont vraiment lus.
+La somme des limites mémoire des 8 conteneurs de `deploy/oracle/docker-compose.yml` est de **21,75 Go** (plafond : 22 Go sur les 24 Go d'Oracle), les synchros sont plafonnées à `1.0` CPU chacune, et l'image Open-Meteo est épinglée par digest (`OPEN_METEO_IMAGE`). `posix_fadvise(WILLNEED)` ne chargeait qu'un tiers des fichiers : ils sont vraiment lus.
 
 ```bash
 sudo install -m 0755 om_prechauffer.sh /usr/local/sbin/
@@ -582,7 +603,7 @@ journalctl -u om-prechauffer.service                                            
 
 Le quart d'heure allemand n'a plus été publié à partir du 30/11/2026 et rien ne l'a signalé avant le 25/12 : l'API
 répondait toujours, avec une autre donnée à la place. `om_verifier_synchro.py` regarde donc, à 8 h, 14 h et 20 h, la date du
-fichier le plus récent de chaque variable que les quatre synchros demandent et qui est déjà arrivée un jour sur le disque
+fichier le plus récent de chaque variable que les cinq synchros demandent et qui est déjà arrivée un jour sur le disque
 (le dossier du modèle et son dossier `_native`). Plus vieille que 48 h : la sonde « Oracle / Synchro Open-Meteo » de
 Gatus (dans vigie-web) tombe et le détail est dans le journal. Un conteneur de synchro absent est signalé aussi. Le 25/12/2026, tout ce qui arrive datait de moins de 4 h ;
 seuls les dossiers d'avant le 30/11 (`dwd_icon_d2`, `dwd_icon_eu`, sans leur `_native`) étaient figés.
