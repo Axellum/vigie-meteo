@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -28,7 +29,7 @@ def write(data: Path, model: str, variable: str, age_hours: float) -> None:
 
 
 def check(data: Path, models: list[str], variables: list[str]) -> list[str]:
-    return watch.check([("sync", data, models, variables)], NOW, MAX_AGE_S)
+    return watch.check([("sync", data, models, variables)], NOW, MAX_AGE_S, expected=("sync",))
 
 
 def test_fresh_data_raises_nothing_and_a_variable_never_received_is_not_watched(tmp_path: Path) -> None:
@@ -73,27 +74,49 @@ def test_what_is_known_to_have_stopped_is_left_alone(tmp_path: Path) -> None:
     assert check(tmp_path, ["dwd_icon_d2"], ["weather_code", "visibility"]) == []
 
 
-def test_missing_containers_and_missing_mount_are_problems() -> None:
-    assert watch.check([], NOW, MAX_AGE_S) == ["aucun conteneur de synchro"]
-    assert watch.check([("sync", None, ["m"], ["v"])], NOW, MAX_AGE_S) == ["sync : pas de dossier de données monté"]
+def test_a_missing_sync_container_is_a_problem_even_when_the_others_are_fine(tmp_path: Path) -> None:
+    write(tmp_path, "model_a", "temperature_2m", 3)
+    one = [("open-meteo-sync", tmp_path, ["model_a"], ["temperature_2m"])]
+    assert watch.check(one, NOW, MAX_AGE_S) == [
+        "open-meteo-world-sync : conteneur de synchro introuvable",
+        "open-meteo-world-sync-lourds : conteneur de synchro introuvable",
+    ]
+    assert watch.check([("sync", None, ["m"], ["v"])], NOW, MAX_AGE_S, expected=("sync",)) == ["sync : pas de dossier de données monté"]
 
 
-def test_only_sync_containers_are_read_and_never_their_environment() -> None:
+def test_a_file_being_written_does_not_count(tmp_path: Path) -> None:
+    write(tmp_path, "model_a", "temperature_2m", 60)
+    (tmp_path / "model_a" / "temperature_2m" / "chunk_2.om~tmp").write_bytes(b"x")
+    assert check(tmp_path, ["model_a"], ["temperature_2m"]) != []
+
+
+def test_only_the_expected_containers_are_read_and_never_their_environment() -> None:
     asked = []
     inspections = {
-        "api": {"cmd": ["serve", "--port", "8080"], "mounts": []},
-        "sync": {"cmd": ["sync", "a,b", "temperature_2m,cape", "--past-days", "2"], "mounts": [{"Source": "/disk", "Destination": "/app/data"}]},
-        "other": {"cmd": None, "mounts": []},
+        "open-meteo-sync": {"cmd": ["sync", "a,b", "temperature_2m,cape", "--past-days", "2"], "mounts": [{"Source": "/disk", "Destination": "/app/data"}]},
+        "open-meteo-world-sync": {"cmd": ["serve", "--port", "8080"], "mounts": []},
     }
 
     def runner(args: list[str]) -> str:
         asked.append(args)
-        if args[1] == "ps":
-            return "\n".join(inspections)
+        if args[-1] not in inspections:
+            raise subprocess.CalledProcessError(1, args)
         return json.dumps(inspections[args[-1]])
 
-    assert watch.sync_containers(runner) == [("sync", Path("/disk"), ["a", "b"], ["temperature_2m", "cape"])]
+    assert watch.sync_containers(runner) == [("open-meteo-sync", Path("/disk"), ["a", "b"], ["temperature_2m", "cape"])]
+    assert [args[-1] for args in asked] == list(watch.CONTENEURS)
     assert all("Env" not in " ".join(args) for args in asked)
+
+
+def test_the_watched_containers_are_those_of_the_compose_file_that_sync() -> None:
+    compose = (ROOT / "deploy" / "oracle" / "docker-compose.yml").read_text(encoding="utf-8")
+    services = re.split(r"(?m)^  (?=[a-z0-9-]+:$)", compose.split("\nservices:\n", 1)[1])
+    syncing = [
+        re.search(r"container_name: (\S+)", block).group(1)
+        for block in services
+        if re.search(r"command: >\s*\n\s*sync ", block)
+    ]
+    assert sorted(syncing) == sorted(watch.CONTENEURS)
 
 
 @pytest.mark.parametrize(("problems", "success"), [([], "true"), (["model_a : rien reçu"], "false")])

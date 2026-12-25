@@ -566,7 +566,7 @@ Le quart d'heure allemand n'a plus été publié à partir du 30/11/2026 et rien
 répondait toujours, avec une autre donnée à la place. `om_verifier_synchro.py` regarde donc, à 8 h, 14 h et 20 h, la date du
 fichier le plus récent de chaque variable que les trois synchros demandent et qui est déjà arrivée un jour sur le disque
 (le dossier du modèle et son dossier `_native`). Plus vieille que 48 h : la sonde « Oracle / Synchro Open-Meteo » de
-Gatus (dans vigie-web) tombe et le détail est dans le journal. Le 25/12/2026, tout ce qui arrive datait de moins de 4 h ;
+Gatus (dans vigie-web) tombe et le détail est dans le journal. Un conteneur de synchro absent est signalé aussi. Le 25/12/2026, tout ce qui arrive datait de moins de 4 h ;
 seuls les dossiers d'avant le 30/11 (`dwd_icon_d2`, `dwd_icon_eu`, sans leur `_native`) étaient figés.
 
 Une variable jamais reçue n'est pas suivie : beaucoup sont calculées par l'API (vitesse et direction du vent, température

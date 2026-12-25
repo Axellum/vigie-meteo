@@ -4,7 +4,7 @@
 Pourquoi : le quart d'heure allemand (`dwd_icon_d2_15min`) n'a plus été publié à partir du 30/11/2026, et rien ne l'a
 signalé avant le 25/12 : l'API répondait toujours, avec l'heure coupée en quatre à la place.
 
-Règle : pour chaque conteneur qui lance `sync`, chaque modèle demandé (son dossier et, s'il existe, `<modèle>_native`, où
+Règle : pour chacun des trois conteneurs qui lancent `sync` (un absent est signalé), chaque modèle demandé (son dossier et, s'il existe, `<modèle>_native`, où
 `sync` écrit ICON-D2 et ICON-EU) et chaque variable demandée déjà reçue un jour sur ce disque, la date du fichier le plus
 récent des deux. Plus vieille qu'OM_VEILLE_MAX_HEURES (48 ; au plus 4 h le 25/12/2026 pour tout ce qui arrive) : alerte.
 Une variable jamais reçue n'est pas suivie : beaucoup sont calculées par l'API (vent en vitesse et direction,
@@ -28,6 +28,8 @@ from pathlib import Path
 MAX_AGE_HOURS = 48
 GATUS_URL = "http://127.0.0.1:3001/api/v1/endpoints/oracle_synchro-open-meteo/external"
 ERROR_MAX_CHARS = 900  # le message part dans l'adresse de la requête
+# Les conteneurs de deploy/oracle/docker-compose.yml qui lancent `sync` : un absent ferait sortir ses modèles de la veille.
+CONTENEURS = ("open-meteo-sync", "open-meteo-world-sync", "open-meteo-world-sync-lourds")
 
 # Arrêtées à la source, sans effet sur ce que Vigie sert (mesuré le 25/12/2026) : (modèle demandé, variable).
 ARRETEES = frozenset(
@@ -46,11 +48,15 @@ def run(args: list[str]) -> str:
 
 
 def sync_containers(runner=run) -> list[tuple[str, Path | None, list[str], list[str]]]:
-    """(nom, dossier de données, modèles, variables) de chaque conteneur dont la commande est `sync`."""
+    """(nom, dossier de données, modèles, variables) des conteneurs de CONTENEURS qui existent, arrêtés compris."""
     found = []
-    for name in runner(["docker", "ps", "-a", "--format", "{{.Names}}"]).split():
+    for name in CONTENEURS:
         # Rien que la commande et les montages : l'inspection complète contient les variables d'environnement.
-        info = json.loads(runner(["docker", "inspect", "--format", '{"cmd":{{json .Config.Cmd}},"mounts":{{json .Mounts}}}', name]))
+        template = '{"cmd":{{json .Config.Cmd}},"mounts":{{json .Mounts}}}'
+        try:
+            info = json.loads(runner(["docker", "inspect", "--format", template, name]))
+        except subprocess.CalledProcessError:
+            continue  # absent : signalé par check()
         cmd = info["cmd"] or []
         if len(cmd) < 3 or cmd[0] != "sync":
             continue
@@ -60,11 +66,20 @@ def sync_containers(runner=run) -> list[tuple[str, Path | None, list[str], list[
 
 
 def newest_file(folder: Path) -> float | None:
-    """Date du fichier le plus récent d'un dossier de variable, ou None s'il n'y en a pas."""
+    """Date du fichier .om le plus récent d'un dossier de variable, ou None s'il n'y en a pas."""
     try:
-        return max((entry.stat().st_mtime for entry in os.scandir(folder) if entry.is_file()), default=None)
+        entries = list(os.scandir(folder))
     except (FileNotFoundError, NotADirectoryError):
         return None
+    dates = []
+    for entry in entries:
+        if not entry.name.endswith(".om"):
+            continue  # fichier en cours d'écriture
+        try:
+            dates.append(entry.stat().st_mtime)
+        except FileNotFoundError:
+            continue  # renommé ou retiré entre la liste et la lecture
+    return max(dates, default=None)
 
 
 def day(timestamp: float) -> str:
@@ -87,10 +102,9 @@ def check_model(data: Path, model: str, variables: list[str], now: float, max_ag
     return [f"{model}/{v} : plus rien depuis le {day(t)}" for v, t in sorted(stale.items())]
 
 
-def check(containers, now: float, max_age_s: float) -> list[str]:
-    if not containers:
-        return ["aucun conteneur de synchro"]
-    problems = []
+def check(containers, now: float, max_age_s: float, expected: tuple[str, ...] = CONTENEURS) -> list[str]:
+    present = {name for name, *_ in containers}
+    problems = [f"{name} : conteneur de synchro introuvable" for name in expected if name not in present]
     for name, data, models, variables in containers:
         if data is None:
             problems.append(f"{name} : pas de dossier de données monté")
