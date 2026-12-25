@@ -17,6 +17,7 @@ from app.config import Settings
 from app.main import create_app
 from app.radar_grid import METROPOLE, NODATA, TILE, RadarFrame, project, tile_png
 from app.radar_merge import (
+    CHOICES_DIR,
     COVERAGE_FILE,
     OPERA_SHIFT,
     FranceCoverage,
@@ -209,6 +210,56 @@ def test_without_a_france_image_for_ten_minutes_opera_goes_out_alone(tmp_path: P
     assert merged.epochs() == []
     clock["now"] = EPOCH + 700
     assert merged.epochs() == [EPOCH]
+
+
+def test_a_very_late_france_image_never_enters_an_image_already_served(tmp_path: Path) -> None:
+    europe, france = stores(tmp_path)
+    clock = {"now": float(EPOCH + 700)}
+    one, two = (MergedEurope(europe, france, now=lambda: clock["now"]) for _ in range(2))  # les deux processus de la passerelle
+    save_covered(tmp_path / "france" / COVERAGE_FILE, western_coverage())
+    europe.store.save(europe_frame(((48.0, 2.0), 5)))
+    z, x, y, *_ = tile_of(48.0, 2.0)
+    alone = one.resolve_served(EPOCH, 1)
+    assert alone is not None and alone.france is None
+
+    clock["now"] = EPOCH + 760
+    france.store.save(france_frame(((48.0, 2.0), 8)))  # 12 min 40 après : l'adresse a déjà été servie comme immuable
+    restarted = MergedEurope(europe, france, now=lambda: clock["now"])
+    for process in (one, two, restarted):
+        assert EPOCH in process.epochs()
+        later = process.resolve_served(EPOCH, 1)
+        assert later is not None and later.stamp == alone.stamp == process.complete_stamp(EPOCH) == process.stamp(EPOCH)
+        assert later.tile(z, x, y) == alone.tile(z, x, y) == process.tile(EPOCH, z, x, y)
+    assert not list((tmp_path / "europe").rglob("*.tmp"))
+
+
+def test_a_france_image_in_time_stays_in_the_image_and_old_choices_leave(tmp_path: Path) -> None:
+    europe, france = stores(tmp_path)
+    clock = {"now": float(EPOCH + 240)}
+    merged = MergedEurope(europe, france, now=lambda: clock["now"])
+    europe.store.save(europe_frame())
+    france.store.save(france_frame(end=datetime.fromtimestamp(EPOCH + 2, tz=UTC)))
+    early = merged.complete_stamp(EPOCH)
+    clock["now"] = EPOCH + 700
+    assert merged.complete_stamp(EPOCH) == early
+    choices = tmp_path / "europe" / CHOICES_DIR
+    assert [p.name for p in choices.iterdir()] == [str(EPOCH)]
+
+    europe.store._path(EPOCH).unlink()
+    europe.store.save(europe_frame(end=datetime.fromtimestamp(EPOCH + 300, tz=UTC)))
+    clock["now"] = EPOCH + 1200
+    assert merged.complete_stamp(EPOCH + 300) is not None
+    assert [p.name for p in choices.iterdir()] == [str(EPOCH + 300)]
+
+
+def test_a_disk_that_refuses_does_not_cost_the_image(tmp_path: Path) -> None:
+    europe, france = stores(tmp_path)
+    merged = MergedEurope(europe, france, now=lambda: float(EPOCH + 700))
+    europe.store.save(europe_frame())
+    (tmp_path / "europe" / CHOICES_DIR).write_text("pas un dossier")
+    alone = merged.complete_stamp(EPOCH)
+    france.store.save(france_frame())
+    assert alone is not None and merged.complete_stamp(EPOCH) == alone
 
 
 def test_the_cache_key_follows_the_images_it_is_made_of(tmp_path: Path) -> None:

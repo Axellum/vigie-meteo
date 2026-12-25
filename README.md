@@ -111,7 +111,8 @@ jusqu'au zoom 7), sans clé, dans `app/radar_world.py` et `app/collectors/radar_
   (500 m, son masque de couverture est écrit à chaque image dans `radar/coverage.cov`), OPERA abaissé d'une classe partout ailleurs, et
   un mélange sur ~10 km au bord, qui commence à ~25 km à l'intérieur de la couverture (la lame d'eau y sous-estime la pluie : mesuré le
   18/12 sur 4 images, 2 à 8 % de points mouillés contre 12 à 18 % pour OPERA dans cette bande). Une image d'Europe n'est annoncée que
-  quand la lame d'eau de la même date est là (ou après 10 min sans elle), car l'adresse d'une tuile ne change plus. Sans la métropole
+  quand la lame d'eau de la même date est là (ou après 10 min sans elle), car l'adresse d'une tuile ne change plus.
+  Passé ces 10 min, le choix est gardé sur disque pour les deux processus (`france-choice/`) : une lame d'eau très en retard n'entre plus dans une image déjà servie. Sans la métropole
   dans `METEO_RADAR_AREAS`, ou sans clé, c'est OPERA seul. La santé reste `opera-radar-europe`.
 - **`north-america`** : la mosaïque nord-américaine d'**ECCC** (`RADAR_1KM_RRAI` de GeoMet WMS, `METEO_GEOMET_WMS_URL`), radars du
   Canada et des États-Unis, 1 km, toutes les 6 minutes. GeoMet ne sert que des images : une image entière de la grille (Web Mercator
