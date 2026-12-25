@@ -64,6 +64,10 @@ def _opt_float(val: Any) -> float | None:
 PIAF_SOURCE_MODEL = "meteofrance-piaf"
 PIAF_ATTRIBUTION = "Source : Météo-France, prévision immédiate PIAF (portail-api.meteofrance.fr)"
 PIAF_STEP_SECONDS = 300
+# Au-delà de cet âge un run est dit « stale », même si le portail répond. Un run paraît 10 à 13 min après son heure et toutes les 5 min : celui
+# qui est servi a normalement 10 à 20 min, 30 min en laissent manquer deux. C'est aussi l'âge où 18 échéances (+1 h 30) ne couvrent plus l'heure
+# qui vient. Ses tranches à venir restent servies : la pluie ne disparaît pas pour un retard.
+PIAF_FRESH_RUN_MINUTES = 30
 PIAF_FORMAT = "application/wmo-grib"
 _PIAF_COVERAGE = "TOTAL_PRECIPITATION_RATE__GROUND_OR_WATER_SURFACE___{run}_PT5M"
 
@@ -479,17 +483,17 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             payload, updated_ts = cached
             age = max(0, int(now_ts - updated_ts))
             if age < self._settings.piaf_ttl_seconds:
-                return self._block(payload, self._build_status("fresh", updated_ts, age))
+                return self._block(payload, self._build_status("fresh", updated_ts, age), ref_now)
 
         if await self._cache.ais_circuit_open(self.provider_name):
             payload, status = await self._fallback_from_cache(cached, now_ts)
-            return self._block(payload, status)
+            return self._block(payload, status, ref_now)
 
         try:
             piaf = await self._current_run(headers, ref_now)
             if piaf.is_over(ref_now):  # le portail répond, mais ne publie plus : ni panne à compter, ni pluie à annoncer
                 stale = await self._fallback_from_cache(cached, now_ts, last_error="aucun run PIAF récent")
-                return self._block(*stale)
+                return self._block(*stale, ref_now)
             slices = self._slices(piaf, s_lat, s_lon)
         except PiafOutsideError:
             status = SourceStatus(status="unavailable", provider=self.provider_name, last_error="hors de la zone PIAF")
@@ -503,24 +507,39 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
                 self._settings.circuit_cooldown_seconds,
             )
             payload, status = await self._fallback_from_cache(cached, now_ts, last_error=err_msg)
-            return self._block(payload, status)
+            return self._block(payload, status, ref_now)
 
         payload = [s.model_dump(mode="json") for s in slices]
         updated_ts = await self._cache.aset_cache(cache_key, self.provider_name, payload)
         await self._cache.arecord_success(self.provider_name)
-        return self._block(payload, self._build_status("fresh", updated_ts, 0))
+        return self._block(payload, self._build_status("fresh", updated_ts, 0), ref_now)
 
     @staticmethod
     def _still_ahead(payload: Any, now: datetime) -> bool:
         """Vrai si la dernière tranche gardée finit après `now`."""
         return isinstance(payload, list) and bool(payload) and RainNowcastSlice.model_validate(payload[-1]).time >= now
 
-    def _block(self, payload: Any, status: SourceStatus) -> tuple[RainNowcastBlock, SourceStatus]:
+    def _too_old(self, run: datetime, now: datetime) -> bool:
+        """Vrai si ce run est trop vieux pour être dit « fresh », même si le portail répond et n'a rien de plus récent."""
+        return now - run > timedelta(minutes=max(PIAF_FRESH_RUN_MINUTES, self._settings.piaf_publish_delay_minutes + 20))
+
+    async def latest_run_too_old(self, now: datetime) -> bool:
+        """Vrai si le dernier run connu (en mémoire ou rangé par l'autre processus) est trop vieux ; faux sans run connu."""
+        known = [] if self._run is None else [epoch_of(self._run.run)]
+        if self._store is not None and (newest := await asyncio.to_thread(self._store.newest)) is not None:
+            known.append(newest[0])
+        return bool(known) and self._too_old(datetime.fromtimestamp(max(known), tz=UTC), now)
+
+    def _block(self, payload: Any, status: SourceStatus, now: datetime) -> tuple[RainNowcastBlock, SourceStatus]:
         slices = [RainNowcastSlice.model_validate(item) for item in payload] if isinstance(payload, list) else []
+        run = slices[0].time - timedelta(seconds=PIAF_STEP_SECONDS) if slices else None
+        if run is not None and status.status == "fresh" and self._too_old(run, now):
+            status = status.model_copy(update={"status": "stale", "last_error": f"aucun run PIAF depuis celui de {run:%H:%M} UTC"})
         return RainNowcastBlock(
             status=status.status,
             slices=slices,
             updated_at=status.updated_at,
+            run=run,
             source_model=PIAF_SOURCE_MODEL if slices else None,
         ), status
 

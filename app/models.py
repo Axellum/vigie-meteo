@@ -103,7 +103,11 @@ class RainNowcastBlock(BaseModel):
 
     status: FreshnessStatus
     slices: list[RainNowcastSlice] = Field(default_factory=list)
-    updated_at: datetime | None = None
+    updated_at: datetime | None = Field(default=None, description="Quand la source a été lue (UTC) : ce n'est pas l'âge de la prévision, voir `run`.")
+    run: datetime | None = Field(
+        default=None,
+        description="Heure du calcul PIAF (UTC) ; au-delà de 30 min `status` vaut `stale`. Absent pour le repli AROME, dont l'heure du calcul n'est pas donnée.",
+    )
     source_model: str | None = Field(
         default=None,
         description="Modèle ou API source (ex: meteofrance-nowcast, meteofrance_arome_france_hd_15min).",

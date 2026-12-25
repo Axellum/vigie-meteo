@@ -671,6 +671,10 @@ def create_app(
                 status_val = "stale"
             else:
                 status_val = breaker_freshness(st["last_success_at"], max_age_s)
+                if status_val == "fresh" and provider == "meteofrance-nowcast":
+                    now_collector: MeteoFranceNowcastCollector = request.app.state.now_collector
+                    if await now_collector.latest_run_too_old(datetime.now(UTC)):  # le portail répond, mais ne publie plus
+                        status_val = "stale"
             sources[provider] = SourceStatus(
                 status=status_val,
                 provider=provider,

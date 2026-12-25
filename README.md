@@ -60,7 +60,9 @@ de repli, pas pour les proxys.
 
 Un refus 400, 414 ou 422 vient de la demande (coordonnées hors du monde, variable inconnue) : il ne compte pas dans le disjoncteur,
 commun à tous les clients. L'adresse de secours a son propre disjoncteur (`open-meteo-fallback`) : son succès n'efface plus les pannes
-de l'instance principale. `/v1/health` ne dit « fresh » que si le dernier succès a moins de 24 h (PIAF : 1 h, DPClim : 48 h).
+de l'instance principale. `/v1/health` ne dit « fresh » que si le dernier succès a moins de 24 h (PIAF : 1 h, DPClim : 48 h). Pour PIAF il faut aussi que le dernier run ait moins
+de 30 min : un run paraît 10 à 13 min après son heure, toutes les 5 min ; au-delà de 30 min il en manque au moins deux, et 18 échéances ne couvrent plus l'heure
+qui vient. `/v1/rain-nowcast` dit alors `stale` et donne l'heure du calcul (`run`), mais sert toujours les tranches à venir.
 
 **Réponses prêtes** : `/v1/weather` et `/v1/compact` gardent les octets de leur réponse (table `ready_responses` de la même base, partagée
 par les deux processus) le temps de leur `Cache-Control` (180 s) et jamais au-delà de l'heure ronde suivante : la requête suivante sur
