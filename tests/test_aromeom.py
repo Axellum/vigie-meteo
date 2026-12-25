@@ -8,6 +8,8 @@ petites (la grille entière n'est pas utile aux tests) mais gardent la même ori
 from __future__ import annotations
 
 import threading
+import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -17,7 +19,15 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.aromeom_grid import STEPS, VARIABLES, AromeOmStore, crop_of, find_window, merged_series
-from app.collectors.aromeom import KEYS, AromeOmCollector, extract_step, run_candidates, run_stamp
+from app.collectors.aromeom import (
+    KEYS,
+    RETRY_EVERY_S,
+    AromeOmCollector,
+    RunIncompleteError,
+    extract_step,
+    run_candidates,
+    run_stamp,
+)
 from app.collectors.grib2 import LatLonGrid
 from app.collectors.grib2_fields import decode_fields
 from app.config import Settings
@@ -315,6 +325,107 @@ def test_collector_downloads_a_run_only_when_listed_and_stores_the_fifteenth_hou
 
     asyncio.run(go())
     assert any("referencetime=2026-11-18T00%3A00%3A00Z" in u for u in asked)
+
+
+def test_an_interrupted_territory_resumes_at_the_missing_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    published = {"until": 3}
+    asked: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/product" not in request.url.path:
+            return httpx.Response(200, json={"links": [{"time": "000H"}]})
+        if "ANTIL" not in request.url.path:
+            return httpx.Response(404)
+        lead = int(request.url.params["time"][:3])
+        if lead > published["until"]:
+            return httpx.Response(404)
+        asked.append(lead)
+        return httpx.Response(200, content=sp1(lead, rain_cumul=0.5 * lead))
+
+    async def go() -> None:
+        store = AromeOmStore(tmp_path / "aromeom")
+        work = store.work_dir(int(RUN.timestamp()))
+        now = (RUN + timedelta(hours=9)).timestamp()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+
+            async def one_pass() -> list[int]:
+                collector = AromeOmCollector(client, store, settings_for(tmp_path))  # comme après un redémarrage
+                monkeypatch.setattr(collector, "_paced", lambda url, params, timeout: client.get(url, params=params, headers=collector._headers()))
+                asked.clear()
+                assert await collector.refresh(now) is False
+                return list(asked)
+
+            assert await one_pass() == [0, 1, 2, 3]
+            assert await one_pass() == []  # rien de nouveau : rien n'est retéléchargé
+            (damaged,) = work.glob("*-002.step.npz")
+            damaged.write_bytes(damaged.read_bytes()[:500])
+            published["until"] = 48
+            assert await one_pass() == [2, *range(4, STEPS)]
+        assert not list(work.glob("*.step*"))  # le territoire est rangé : ses échéances ne servent plus
+        rain = np.load(work / "guadeloupe-martinique.npy")[:, 5, 5, VARIABLES.index("precip_mm")]
+        assert np.allclose(rain[2:], 0.5, atol=0.02)  # la différence d'une échéance gardée à une échéance relue
+
+    import asyncio
+
+    asyncio.run(go())
+
+
+def test_steps_of_different_maps_are_all_read_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from app.collectors import aromeom
+
+    shifted = {"lead": 1}
+    asked: list[int] = []
+    real = aromeom.extract_step
+
+    def extract(content: bytes, lead: int, territory: aromeom.Territory):  # type: ignore[no-untyped-def]
+        steps, crops = real(content, lead, territory)
+        return steps, {n: replace(c, lat0=c.lat0 + 1.0) if lead == shifted["lead"] else c for n, c in crops.items()}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        lead = int(request.url.params["time"][:3])
+        asked.append(lead)
+        return httpx.Response(200, content=sp1(lead)) if lead < 3 else httpx.Response(404)
+
+    async def go() -> None:
+        monkeypatch.setattr(aromeom, "extract_step", extract)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            collector = AromeOmCollector(client, AromeOmStore(tmp_path / "aromeom"), settings_for(tmp_path))
+            monkeypatch.setattr(collector, "_paced", lambda url, params, timeout: client.get(url, params=params))
+            work = tmp_path / "work"
+            with pytest.raises(ValueError, match="géométrie"):
+                await collector._download_territory(RUN, aromeom.TERRITORIES[0], work)
+            shifted["lead"] = -1  # le portail donne de nouveau les bonnes cartes
+            asked.clear()
+            with pytest.raises(RunIncompleteError):
+                await collector._download_territory(RUN, aromeom.TERRITORIES[0], work)
+            assert asked == [0, 1, 2, 3]
+
+    asyncio.run(go())
+
+
+def test_the_wait_after_a_failure_starts_when_the_pass_ends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    elapsed = {"s": 0.0}
+
+    async def slow_failure(now: float) -> bool:
+        elapsed["s"] += 1200.0  # vingt minutes de téléchargement, puis une échéance absente
+        raise RunIncompleteError("échéance 012H pas encore publiée")
+
+    async def go() -> None:
+        async with httpx.AsyncClient() as client:
+            collector = AromeOmCollector(client, AromeOmStore(tmp_path / "aromeom"), settings_for(tmp_path))
+            monkeypatch.setattr(collector, "_fetch_new", slow_failure)
+            real = time.monotonic
+            monkeypatch.setattr("app.collectors.aromeom.time.monotonic", lambda: real() + elapsed["s"])
+            now = (RUN + timedelta(hours=9)).timestamp()
+            assert await collector.refresh(now) is False
+            assert not collector.due(now + 1260)  # une minute après la fin
+            assert collector.due(now + 1200 + RETRY_EVERY_S + 5)
+
+    asyncio.run(go())
 
 
 def test_route_serves_the_hours_and_refuses_outside_windows_and_without_a_run(tmp_path: Path) -> None:

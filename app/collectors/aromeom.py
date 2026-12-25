@@ -11,7 +11,8 @@ l'échéance 0 n'a ni rafale, ni nébulosité, ni pluie ; la pluie (`0-1-52`) es
 la rafale (`0-2-22`) un maximum de l'heure précédente (processus 2, durée 1 h) ; la pluie horaire est donc la différence de deux échéances.
 
 Une fenêtre est écrite quand son territoire est lu en entier ; un run n'est servi que quand tous les territoires le sont (`meta.json` écrit en dernier).
-Reprise : les territoires déjà rangés du run en cours ne sont pas relus.
+Reprise : les territoires déjà rangés du run en cours ne sont pas relus, ni les échéances déjà lues du territoire interrompu (`*.step.npz`,
+effacées quand il est rangé).
 """
 
 from __future__ import annotations
@@ -19,7 +20,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
+import zipfile
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -129,6 +133,37 @@ def extract_step(content: bytes, lead: int, territory: Territory) -> tuple[dict[
     return out, crops
 
 
+def step_path(work: Path, territory: Territory, lead: int) -> Path:
+    return work / f"{territory.key}-{lead:03d}.step.npz"
+
+
+def save_step(path: Path, steps: dict[str, np.ndarray], crops: dict[str, Crop]) -> None:
+    """Range ce que `extract_step` a tiré d'une échéance (écriture atomique), pour ne pas la retélécharger si la suite échoue."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "wb") as handle:
+        np.savez(handle, crops=np.array(json.dumps({name: asdict(crop) for name, crop in crops.items()})), **steps)
+    tmp.replace(path)
+
+
+def drop_steps(work: Path) -> None:
+    for path in work.glob("*.step.npz*"):
+        path.unlink(missing_ok=True)
+
+
+def load_step(path: Path, territory: Territory) -> tuple[dict[str, np.ndarray], dict[str, Crop]] | None:
+    """Une échéance rangée par `save_step`, ou `None` si elle est absente, abîmée ou d'autres fenêtres : elle est alors relue du portail."""
+    try:
+        with np.load(path) as saved:
+            crops = {name: Crop(**crop) for name, crop in json.loads(str(saved["crops"])).items()}
+            steps = {name: saved[name] for name in crops}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError, zipfile.BadZipFile):
+        return None
+    good = set(crops) == {w.name for w in windows_of(territory.key)}
+    good = good and all(steps[name].shape == (*crop.shape, len(VARIABLES)) for name, crop in crops.items())
+    return (steps, crops) if good else None
+
+
 class AromeOmCollector:
     """Lit un run AROME-OM quand il est publié et range ses fenêtres sur disque."""
 
@@ -198,15 +233,22 @@ class AromeOmCollector:
         crops: dict[str, Crop] = {}
         previous_rain: dict[str, np.ndarray] = {}
         for lead in range(STEPS):
-            content = await self._fetch_step(run, territory, lead)
-            async with self._decode_lock:
-                steps, step_crops = await asyncio.to_thread(extract_step, content, lead, territory)
-            del content
+            path = step_path(work, territory, lead)
+            known = await asyncio.to_thread(load_step, path, territory)
+            if known is None:
+                content = await self._fetch_step(run, territory, lead)
+                async with self._decode_lock:
+                    known = await asyncio.to_thread(extract_step, content, lead, territory)
+                del content
+                await asyncio.to_thread(save_step, path, *known)
+            steps, step_crops = known
             for name, stack in steps.items():
                 if name not in arrays:
                     arrays[name] = np.full((STEPS, *stack.shape), np.nan, dtype=np.float16)
                     crops[name] = step_crops[name]
                 elif step_crops[name] != crops[name]:
+                    # Une des échéances gardées est fausse, sans dire laquelle : tout le territoire est à relire.
+                    await asyncio.to_thread(drop_steps, work)
                     raise ValueError("géométrie différente d'une échéance à l'autre")
                 rain = stack[:, :, VARIABLES.index("precip_mm")].copy()
                 hourly = stack.copy()
@@ -251,6 +293,7 @@ class AromeOmCollector:
             got = await self._download_territory(run, territory, work)
             crops.update(got)
             await asyncio.to_thread(_save_crops)
+            await asyncio.to_thread(drop_steps, work)
         if set(crops) != set(WINDOWS_BY_NAME):
             raise ValueError("fenêtres manquantes à la fin du run")
         await asyncio.to_thread(self.store.finish, epoch, crops)
@@ -268,6 +311,7 @@ class AromeOmCollector:
         if not self.enabled() or not await asyncio.to_thread(self.due, now):
             return False
         self._last_try = now
+        started = time.monotonic()
         async with _aexclusive(self.store.directory) as mine:
             if not mine:
                 return False
@@ -281,6 +325,8 @@ class AromeOmCollector:
                 self.last_error = redact_secret(f"{type(exc).__name__}: {exc}", self._settings)[:300]
                 log.warning("AROME-OM : %s", self.last_error)
                 return False
+            finally:  # l'attente se compte depuis la fin : une lecture qui échoue après 20 min ne repart pas aussitôt
+                self._last_try = now + (time.monotonic() - started)
 
     async def _fetch_new(self, now: float) -> bool:
         epochs = await asyncio.to_thread(self.store.epochs)
