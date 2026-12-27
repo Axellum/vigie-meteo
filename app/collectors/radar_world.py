@@ -146,7 +146,11 @@ class WorldRadarCollector:
     async def run_forever(self) -> None:
         """Tâche de fond : une vérification par minute, une lecture seulement quand une image est due."""
         while True:
-            await self.refresh()
+            try:
+                await self.refresh()
+            except Exception as exc:  # disque plein ou illisible avant la lecture : la tâche de fond doit survivre et réessayer
+                self.last_error = f"{type(exc).__name__}: {exc}"[:300]
+                log.warning("radar %s : vérification interrompue : %s", self.area.slug, self.last_error)
             await asyncio.sleep(60)
 
 

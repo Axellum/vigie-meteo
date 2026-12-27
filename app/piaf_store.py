@@ -19,6 +19,7 @@ import os
 import threading
 import time
 import zipfile
+import zlib
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -182,7 +183,7 @@ class PiafStore:
                 steps = [LatLonGrid(data[f"s{k}"], lat0, lon0, dlat, dlon) for k in range(expected_steps)]
                 if f"s{expected_steps}" in data.files:
                     return None
-        except (FileNotFoundError, ValueError, KeyError, OSError, EOFError, zipfile.BadZipFile):
+        except (FileNotFoundError, ValueError, KeyError, OSError, EOFError, zipfile.BadZipFile, zlib.error):
             return None
         return steps, checked
 
