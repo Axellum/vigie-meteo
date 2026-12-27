@@ -153,6 +153,9 @@ AROME_PRODUCTS = (
 # ------------------------------------------------------------------------------------------------ PE-ARPEGE
 ARPEGE_HOURS = (24, 48, 72, 96)
 ARPEGE_THRESHOLDS_MM = {"rain_1mm": 1.0, "rain_5mm": 5.0, "rain_10mm": 10.0, "rain_20mm": 20.0}
+# Au-delà de ces bornes (mm en 24 h, record mondial 1 825), ce n'est pas une pluie mais une valeur « manquante » (9999, NaN) ou un fichier
+# abîmé. Un peu moins que zéro est permis : c'est l'arrondi de l'empaquetage.
+ARPEGE_POSSIBLE_MM = (-1.0, 3000.0)
 ARPEGE_COVERAGE = "TOTAL_PRECIPITATION__GROUND_OR_WATER_SURFACE___{run}_P1D"
 PARTIAL_MAX_AGE_S = 2 * 86400  # les cartes d'un run jamais fini : jetées après 2 jours
 
@@ -789,6 +792,10 @@ class PeArpegeCollector(_EnsembleCollector):
                 # le faire sans emprise (20 sur 20).
                 full = await self._grid(self._member_url(member), ARPEGE_COVERAGE.format(run=run_stamp(run)), hour * 3600, bbox=False)
             grid = await asyncio.to_thread(crop_to_box, full, 41.0, -6.0, 51.5, 10.5)
+            least, most = float(grid.values.min()), float(grid.values.max())  # NaN s'il y en a un seul
+            if not (ARPEGE_POSSIBLE_MM[0] <= least and most <= ARPEGE_POSSIBLE_MM[1]):
+                # Comptée, elle vaudrait une forte pluie (9999) ou un temps sec (NaN) ; le run précédent reste servi.
+                raise ValueError(f"pluie PE-ARPEGE de {least:g} à {most:g} mm (membre {member:03d}, +{hour} h) : impossible")
             geometry = GridGeometry.of(grid, 1)
             if self._geometry is None:
                 self._geometry = geometry
