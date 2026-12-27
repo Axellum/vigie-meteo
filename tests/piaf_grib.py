@@ -7,6 +7,7 @@ La géométrie par défaut est celle du WCS PIAF relevée le 17/11/2026 : 1651 x
 from __future__ import annotations
 
 import struct
+from datetime import datetime
 
 import numpy as np
 
@@ -75,6 +76,12 @@ def encode(
     sections = s1 + s3 + s4 + s5 + s6 + s7
     total = 16 + len(sections) + 4
     return b"GRIB" + b"\x00\x00" + bytes([0, 2]) + struct.pack(">Q", total) + sections + b"7777"
+
+
+def dated(message: bytes, run: datetime) -> bytes:
+    """Le même message avec `run` comme date de référence (section 1, octets 13 à 19) ; `encode` la laisse à zéro."""
+    stamp = struct.pack(">HBBBBB", run.year, run.month, run.day, run.hour, run.minute, run.second)
+    return message[:28] + stamp + message[35:]
 
 
 _FILLED: dict[float, bytes] = {}

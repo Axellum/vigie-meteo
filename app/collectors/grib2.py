@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 import numpy as np
 
@@ -67,6 +68,25 @@ def check_layout(scan: int, di: float, dj: float) -> None:
         raise ValueError(f"balayage GRIB2 {scan:#04x} : non pris en charge")
     if not (0 < di <= 360 and 0 < dj <= 180):
         raise ValueError("pas de la grille GRIB2 absent ou impossible")
+
+
+class WrongRunError(ValueError):
+    """La carte reçue est celle d'un autre run : la redemander aussitôt rendrait la même."""
+
+
+def check_run(data: bytes, run: datetime) -> None:
+    """`WrongRunError` si la date de référence écrite dans le message (section 1) n'est pas celle du run demandé.
+
+    Sans cela, une carte de la veille serait rangée et servie comme celle du run demandé. Une date absente (que des zéros) ou illisible ne
+    prouve rien : le message est laissé au décodeur."""
+    if len(data) < 35 or data[20] != 1:
+        return
+    try:
+        found = datetime(*struct.unpack(">HBBBBB", data[28:35]), tzinfo=UTC)
+    except ValueError:
+        return
+    if found != run:
+        raise WrongRunError(f"carte du run {found:%Y-%m-%d %H:%M} UTC reçue pour celui de {run.astimezone(UTC):%Y-%m-%d %H:%M} UTC")
 
 
 def decode_latlon_simple(data: bytes) -> LatLonGrid:
