@@ -86,7 +86,7 @@ def test_reduce_step_stores_each_product_in_its_own_unit() -> None:
 
 @pytest.mark.parametrize(
     ("key", "value"),
-    [("gust", 9999.0), ("gust", np.nan), ("hail", 9999.0), ("hail", np.nan), ("visibility", 1e20), ("visibility", np.nan)]
+    [("gust", 9999.0), ("gust", np.nan), ("hail", 9999.0), ("hail", np.nan), ("visibility", 99999.0), ("visibility", np.nan)]
     + [("ptype", 9999.0), ("ptype", np.nan), ("rain", 9999.0), ("rain", np.nan), ("rain", -999.0)],
 )
 def test_a_map_with_an_impossible_value_is_refused(monkeypatch: pytest.MonkeyPatch, key: str, value: float) -> None:
@@ -100,7 +100,7 @@ def test_a_map_with_an_impossible_value_is_refused(monkeypatch: pytest.MonkeyPat
         decode_and_reduce(product, b"")
 
 
-@pytest.mark.parametrize(("key", "value"), [("gust", 113.0), ("visibility", 20000.0), ("ptype", 213.0), ("rain", 198.0), ("rain", -0.004)])
+@pytest.mark.parametrize(("key", "value"), [("gust", 113.0), ("visibility", 20000.0), ("ptype", 213.0), ("rain", 198.0), ("rain", -0.004), ("ptype", -1e-7)])
 def test_an_extreme_but_real_value_is_kept(monkeypatch: pytest.MonkeyPatch, key: str, value: float) -> None:
     product = next(p for p in PRODUCTS if p.key == key)
     grid = LatLonGrid(np.full((4, 4), value, dtype=np.float32), 41.0, 354.0, 0.01, 0.01)

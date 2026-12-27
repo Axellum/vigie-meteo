@@ -180,7 +180,7 @@ class AromePiStore:
 # Au-delà de ces bornes, ce n'est pas une prévision mais une valeur « manquante » (9999, NaN) ou un fichier abîmé. Elles sont larges exprès :
 # rafale en m/s (record mondial 113), grêle en kg/m2, visibilité en m (plafonnée à 20 000 par Météo-France), type en code d'un octet,
 # pluie de 15 min en mm (record mondial 198). Un peu moins que zéro est permis : c'est l'arrondi de l'empaquetage.
-POSSIBLE = {"gust": (-1.0, 150.0), "hail": (-1.0, 5000.0), "visibility": (-1.0, 100_000.0), "ptype": (0.0, 255.0), "rain": (-1.0, 500.0)}
+POSSIBLE = {"gust": (-1.0, 150.0), "hail": (-1.0, 5000.0), "visibility": (-1.0, 50_000.0), "ptype": (-1.0, 255.0), "rain": (-1.0, 500.0)}
 
 
 def check_possible(product: Product, values: np.ndarray) -> None:
