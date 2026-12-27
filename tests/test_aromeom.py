@@ -205,6 +205,17 @@ def test_store_lists_loads_purges_and_reads_a_point(tmp_path: Path) -> None:
     assert store.latest_runs(1)[0] is runs[0]  # le même objet tant qu'aucun run plus récent n'est écrit
 
 
+@pytest.mark.parametrize("kept", [0, 50, 200])
+def test_a_damaged_newest_run_gives_way_to_the_previous_one(tmp_path: Path, kept: int) -> None:
+    store = AromeOmStore(tmp_path)
+    write_run(store, RUN, temperature=20.0)
+    newer = RUN + timedelta(hours=6)
+    write_run(store, newer, temperature=30.0)
+    damaged = tmp_path / str(int(newer.timestamp())) / "guadeloupe-martinique.npy"
+    damaged.write_bytes(damaged.read_bytes()[:kept])  # 0 : le fichier vide que laisse une coupure de courant
+    assert [r.run for r in store.latest_runs(2)] == [RUN]
+
+
 def test_an_unfinished_run_is_never_listed_or_served(tmp_path: Path) -> None:
     store = AromeOmStore(tmp_path)
     (store.work_dir(int(RUN.timestamp()))).mkdir(parents=True)
