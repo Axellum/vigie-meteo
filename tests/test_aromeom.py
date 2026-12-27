@@ -196,6 +196,29 @@ def test_a_file_with_an_impossible_value_in_a_window_is_refused(monkeypatch: pyt
     extract_step(sp1(6), 6, TERRITORIES[0])
 
 
+@pytest.mark.parametrize(
+    ("name", "raw", "expected"),
+    [("rh", 100.57, 100.0), ("cloud", 100.57, 100.0), ("dd", 360.4, 360.0), ("ff", -0.02, 0.0), ("gust", -0.02, 0.0), ("rh", -0.1, 0.0)],
+)
+def test_the_noise_of_the_packing_is_brought_back_to_the_edge(monkeypatch: pytest.MonkeyPatch, name: str, raw: float, expected: float) -> None:
+    """vigie-api refuse toute la réponse d'un point pour une humidité de 100,57 % : le bruit ne sort pas d'ici."""
+    from app.aromeom_grid import TERRITORIES
+    from app.collectors import aromeom
+
+    real = aromeom.decode_fields
+
+    def decode(content: bytes, wanted: set):  # type: ignore[no-untyped-def,type-arg]
+        for field in real(content, wanted):
+            if field.key == KEYS[name]:
+                field.grid.values[:] = raw
+            yield field
+
+    monkeypatch.setattr(aromeom, "decode_fields", decode)
+    k = ("t", "rh", "ff", "dd", "gust", "pmsl", "cloud", "rain").index(name)
+    stack = extract_step(sp1(6), 6, TERRITORIES[0])[0]["guadeloupe-martinique"]
+    assert stack[5, 5, k] == expected
+
+
 # ------------------------------------------------------------------------------------------------ le run, le disque, le recollage
 
 
