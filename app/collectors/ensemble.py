@@ -583,9 +583,9 @@ class _EnsembleCollector:
                 self._listed.add(int(run.timestamp()))
             try:
                 loaded = await self._download(run)
-            except RunIncompleteError as exc:
+            except (RunIncompleteError, ValueError) as exc:  # une carte pas publiée, ou illisible à chaque essai
                 if run != started or run == newest:
-                    raise  # le run le plus récent se publie encore : on reprend dans 3 minutes
+                    raise  # le run le plus récent : on reprend dans 3 minutes
                 # Un run plus récent est dû : la carte qui manque à celui-ci ne viendra plus. Sans cela, il retiendrait le plus
                 # récent jusqu'à ne plus être frais (14 ou 20 h), alors que le code d'avant lisait le plus récent tout de suite.
                 self._given_up.add(int(run.timestamp()))
