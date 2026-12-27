@@ -149,7 +149,7 @@ class PiafOutsideError(LookupError):
 
 
 class PiafValueError(ValueError):
-    """La carte n'a pas de valeur lisible en ce point : une panne de la source seulement si toute la carte est ainsi."""
+    """La carte n'a pas de valeur lisible en ce point : une panne de la source seulement si une échéance entière est ainsi."""
 
 
 class _NoPublishedPiafRunError(LookupError):
@@ -170,6 +170,7 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
     ) -> None:
         super().__init__(client, cache, settings)
         self._run: PiafRun | None = None
+        self._readable: tuple[PiafRun, bool] | None = None  # la dernière carte examinée par `_has_a_value`
         self._lock = asyncio.Lock()
         # Serialize GRIB2 decoding across steps to cap peak memory within the container budget.
         self._decode_lock = asyncio.Lock()
@@ -488,15 +489,11 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             if age < self._settings.piaf_ttl_seconds:
                 return self._block(payload, self._build_status("fresh", updated_ts, age), ref_now)
 
-        in_memory: PiafRun | None = None
         if await self._cache.ais_circuit_open(self.provider_name):
-            in_memory = self.current_run()  # encore bonne : le disjoncteur arrête les requêtes, pas la pluie déjà lue
-            if in_memory is None or self._now_ts(ref_now) - in_memory.loaded_at >= self._settings.piaf_grid_max_stale_seconds:
-                payload, status = await self._fallback_from_cache(cached, now_ts)
-                return self._block(payload, status, ref_now)
+            return await self._rain_without_the_portal(cached, now_ts, ref_now, s_lat, s_lon)
 
         try:
-            piaf = in_memory or await self._current_run(headers, ref_now)
+            piaf = await self._current_run(headers, ref_now)
             if piaf.is_over(ref_now):  # le portail répond, mais ne publie plus : ni panne à compter, ni pluie à annoncer
                 stale = await self._fallback_from_cache(cached, now_ts, last_error="aucun run PIAF récent")
                 return self._block(*stale, ref_now)
@@ -506,7 +503,7 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             return RainNowcastBlock(status="unavailable", slices=[]), status
         except (httpx.HTTPError, ValueError) as exc:
             err_msg = redact_secret(str(exc), self._settings)
-            if not isinstance(exc, PiafValueError) or not await asyncio.to_thread(_has_a_value, piaf):
+            if not isinstance(exc, PiafValueError) or not await self._has_a_value(piaf):
                 await self._cache.arecord_failure(
                     self.provider_name,
                     err_msg,
@@ -520,6 +517,38 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
         updated_ts = await self._cache.aset_cache(cache_key, self.provider_name, payload)
         # Pas de succès compté ici : une carte servie de la mémoire ne dit rien du portail (voir `_load`).
         return self._block(payload, self._build_status("fresh", updated_ts, 0), ref_now)
+
+    async def _has_a_value(self, run: PiafRun) -> bool:
+        """`_has_a_value`, calculé une seule fois par carte."""
+        if self._readable is None or self._readable[0] is not run:
+            self._readable = (run, await asyncio.to_thread(_has_a_value, run))
+        return self._readable[1]
+
+    async def _rain_without_the_portal(
+        self, cached: tuple[Any, float] | None, now_ts: float, now: datetime, lat: float, lon: float
+    ) -> tuple[RainNowcastBlock, SourceStatus]:
+        """Disjoncteur ouvert : la carte déjà lue (mémoire ou disque) si elle est encore bonne, sinon la réponse gardée.
+
+        Rien n'est demandé au portail : aucun échec n'est compté (il prolongerait la pause) et la réponse, dite « stale » à
+        l'heure du dernier contrôle de la carte, n'est pas rangée comme neuve.
+        """
+        piaf = await self._adopt_newer_from_disk(self.current_run()) or self.current_run()
+        if piaf is not None and not piaf.is_over(now):
+            age = self._now_ts(now) - piaf.loaded_at
+            if age < self._settings.piaf_grid_max_stale_seconds:
+                try:
+                    payload = [s.model_dump(mode="json") for s in self._slices(piaf, lat, lon)]
+                except PiafOutsideError:
+                    status = SourceStatus(status="unavailable", provider=self.provider_name, last_error="hors de la zone PIAF")
+                    return RainNowcastBlock(status="unavailable", slices=[]), status
+                except PiafValueError as exc:
+                    return self._block(*await self._fallback_from_cache(cached, now_ts, last_error=str(exc)), now)
+                state = await self._cache.aget_provider_state(self.provider_name)
+                status = self._build_status(
+                    "stale", piaf.loaded_at, max(0, int(age)), circuit_open=True, last_error=state["last_error"]
+                )
+                return self._block(payload, status, now)
+        return self._block(*await self._fallback_from_cache(cached, now_ts), now)
 
     @staticmethod
     def _still_ahead(payload: Any, now: datetime) -> bool:

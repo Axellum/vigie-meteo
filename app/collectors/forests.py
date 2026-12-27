@@ -38,7 +38,19 @@ STALE_AFTER_S = 12 * 3600  # le dernier contrôle du portail n'est plus « frais
 
 
 class ForestsUnreadableError(ValueError):
-    """Le portail a répondu un fichier, mais rien ne s'y lit : son format a changé."""
+    """Le portail a répondu, mais rien ne s'y lit. `published` : c'est bien un tableau, donc la saison est ouverte."""
+
+    def __init__(self, message: str, published: bool) -> None:
+        super().__init__(message)
+        self.published = published
+
+
+def _is_a_table(text: str) -> bool:
+    """Vrai pour un CSV avec au moins une ligne de données, même aux colonnes inconnues ; faux pour une page HTML ou du vide."""
+    lines = text.lstrip("\ufeff").split("\n")
+    if lines[0].lstrip().startswith("<"):
+        return False
+    return any(lines[0].count(sep) >= 2 and any(line.count(sep) == lines[0].count(sep) for line in lines[1:]) for sep in ";,")
 
 
 def _level(raw: str | None) -> int | None:
@@ -118,9 +130,9 @@ class ForestsCollector:
                 resp.raise_for_status()
                 stamp, departments = parse_forests_csv(resp.text)
                 if not departments:
-                    raise ForestsUnreadableError("aucun département lisible dans le fichier")
+                    raise ForestsUnreadableError("aucun département lisible dans le fichier", _is_a_table(resp.text))
                 if all(d.level_d1 is None and d.level_d2 is None for d in departments):
-                    raise ForestsUnreadableError("aucun niveau de danger lisible dans le fichier")
+                    raise ForestsUnreadableError("aucun niveau de danger lisible dans le fichier", True)
                 payload = {
                     "state": "available",
                     "reference_time": stamp.isoformat() if stamp else None,
@@ -134,16 +146,19 @@ class ForestsCollector:
             )
             log.warning("Météo des forêts: %s", message)
             if isinstance(exc, ForestsUnreadableError):
-                await self._forget_contradicted()
+                await self._forget_contradicted(exc.published)
             return
         await self._cache.aset_cache(KEY, PROVIDER, payload)
         await self._cache.arecord_success(PROVIDER)
         self.last_error = None
 
-    async def _forget_contradicted(self) -> None:
-        """Le portail publie un fichier illisible : « hors saison » est devenu faux, et la carte gardée ne sert plus que 12 h."""
+    async def _forget_contradicted(self, published: bool) -> None:
+        """Un tableau publié dément « hors saison » ; sans lui (page d'erreur, vide), l'état gardé ne sert plus que 12 h."""
         latest = await self.alatest()
-        if latest is not None and (latest[0].get("state") == "out_of_season" or time.time() - latest[1] > STALE_AFTER_S):
+        if latest is None:
+            return
+        denied = published and latest[0].get("state") == "out_of_season"
+        if denied or (time.time() - latest[1] > STALE_AFTER_S):
             await self._cache.adelete_cache(KEY)
 
     async def run_forever(self) -> None:

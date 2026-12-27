@@ -85,13 +85,16 @@ async def test_the_breaker_opens_under_traffic_and_the_rain_in_memory_is_still_g
     piaf.down = True
     piaf.minutes = 18
     for k in range(3):  # entre deux échecs du fond, un visiteur est servi de la mémoire
-        await piaf.collector.poll_once()
         assert await piaf.rain(k) == ("fresh", 12)
+        await piaf.collector.poll_once()
         piaf.minutes += 0.25
     assert piaf.open
     asked = piaf.asked
     for k in range(10, 20):
-        assert await piaf.rain(k) == ("fresh", 12)  # points jamais demandés : la carte lue sert encore
+        block, status = await piaf.collector.get_rain_nowcast(42.0 + k / 100, 1.0, now=piaf.now())
+        assert (block.status, len(block.slices)) == ("stale", 12)  # points jamais demandés : la carte lue sert encore
+        assert status.circuit_open and status.last_error and status.updated_at == RUN + timedelta(minutes=12)
+        assert piaf.cache.get_cache(f"mf:piaf:{42.0 + k / 100}:1.0") is None  # pas rangée comme une réponse neuve
     assert piaf.asked == asked
     piaf.down = False
     piaf.published.add(piaf_coverage_id(RUN + timedelta(minutes=10)))
@@ -106,6 +109,30 @@ async def test_an_open_breaker_never_gives_a_map_too_old(tmp_path: Path) -> None
     piaf.minutes = 28  # la carte a 16 minutes, la limite est de 15
     piaf.cache.record_failure(piaf.collector.provider_name, "panne", 1, 120)
     assert await piaf.rain(0) == ("unavailable", 0)
+
+
+async def test_the_map_on_disk_is_given_after_a_restart_with_the_breaker_open(tmp_path: Path) -> None:
+    piaf = Piaf(tmp_path)
+    assert await piaf.collector.poll_once()
+    piaf.cache.record_failure(piaf.collector.provider_name, "panne", 1, 120)
+    piaf.minutes = 13
+    again = Piaf(tmp_path)
+    again.minutes = 13
+    assert await again.rain(0) == ("stale", 12) and again.asked == 0
+
+
+async def test_visits_never_prolong_the_pause_of_an_unreadable_map(tmp_path: Path) -> None:
+    piaf = Piaf(tmp_path)
+    assert await piaf.collector.poll_once()
+    for step in piaf.collector.current_run().steps:  # type: ignore[union-attr]
+        step.values[:] = np.nan
+    for k in range(3):
+        assert await piaf.rain(k) == ("unavailable", 0)
+    assert piaf.open  # toute la carte est illisible : c'est une panne
+    piaf.minutes += 1.5
+    assert await piaf.rain(5) == ("unavailable", 0)
+    piaf.minutes += 0.6  # deux minutes après l'ouverture, pas après la dernière visite
+    assert not piaf.open
 
 
 async def test_a_run_read_after_a_visit_clears_the_failures(tmp_path: Path) -> None:
@@ -153,12 +180,20 @@ def forests(tmp_path: Path):  # type: ignore[no-untyped-def]
         yield check, app
 
 
-@pytest.mark.parametrize("text", [RENAMED, OTHER])
+@pytest.mark.parametrize("text", [RENAMED, RENAMED.replace("dep_code", "departement")])
 def test_a_fire_map_that_cannot_be_read_never_says_out_of_season(forests: tuple[Callable, object], text: str) -> None:
     check, app = forests
     assert check(httpx.Response(404)).json()["status"] == "out_of_season"
     assert check(httpx.Response(502)).json()["status"] == "out_of_season"  # une panne ne dément rien
     assert check(httpx.Response(200, text=text)).status_code == 503
+    assert "lisible" in app.state.forests.last_error  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("text", ["", OTHER, "<!DOCTYPE html>\n<p>a, b, c</p>\n<p>d, e, f</p>", GOOD.splitlines()[0]])
+def test_an_answer_that_is_not_a_published_table_leaves_out_of_season(forests: tuple[Callable, object], text: str) -> None:
+    check, app = forests
+    check(httpx.Response(404))
+    assert check(httpx.Response(200, text=text)).json()["status"] == "out_of_season"
     assert "lisible" in app.state.forests.last_error  # type: ignore[attr-defined]
 
 
