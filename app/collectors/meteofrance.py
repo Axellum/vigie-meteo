@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 import httpx
 import numpy as np
@@ -170,8 +171,10 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
     ) -> None:
         super().__init__(client, cache, settings)
         self._run: PiafRun | None = None
-        self._readable: tuple[PiafRun, bool] | None = None  # la dernière carte examinée par `_has_a_value`
+        self._readable: tuple[int, bool] | None = None  # le dernier run examiné par `_has_a_value` (son heure, pas la carte)
         self._lock = asyncio.Lock()
+        # Un verrou par run lu sur le disque : une carte pèse plus de 100 Mo, les appels simultanés n'en lisent qu'une.
+        self._adopt_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         # Serialize GRIB2 decoding across steps to cap peak memory within the container budget.
         self._decode_lock = asyncio.Lock()
         self._refresh: asyncio.Task[None] | None = None
@@ -282,13 +285,17 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             return None
         if current is not None and epoch < epoch_of(current.run):
             return None
-        loaded = await asyncio.to_thread(self._store.load, epoch, self._settings.piaf_steps)
-        if loaded is None:
-            return None
-        steps, checked = loaded
-        candidate = PiafRun(run=datetime.fromtimestamp(epoch, tz=UTC), steps=steps, loaded_at=checked)
-        async with self._lock:
-            committed, is_new = self._commit_run_locked(candidate)
+        lock = self._adopt_locks.setdefault(epoch, asyncio.Lock())
+        async with lock:
+            if self._run is not None and epoch <= epoch_of(self._run.run):
+                return None  # un autre appel l'a adopté pendant l'attente : il est dans `self._run`
+            loaded = await asyncio.to_thread(self._store.load, epoch, self._settings.piaf_steps)
+            if loaded is None:
+                return None
+            steps, checked = loaded
+            candidate = PiafRun(run=datetime.fromtimestamp(epoch, tz=UTC), steps=steps, loaded_at=checked)
+            async with self._lock:
+                committed, is_new = self._commit_run_locked(candidate)
         if is_new:
             self._notify_new_run(committed)
             return committed
@@ -398,8 +405,7 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
         now_ts = self._now_ts(ref_now)
         current = self.current_run()
         adopted = await self._adopt_newer_from_disk(current)
-        if adopted is not None:
-            current = adopted
+        current = adopted or self.current_run()  # un autre appel a pu l'adopter pendant l'attente
         age = (now_ts - current.loaded_at) if current is not None else None
         neg = await self._shared_negative_probe()
 
@@ -520,9 +526,10 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
 
     async def _has_a_value(self, run: PiafRun) -> bool:
         """`_has_a_value`, calculé une seule fois par carte."""
-        if self._readable is None or self._readable[0] is not run:
-            self._readable = (run, await asyncio.to_thread(_has_a_value, run))
-        return self._readable[1]
+        known, epoch = self._readable, epoch_of(run.run)
+        if known is None or known[0] != epoch:
+            known = self._readable = (epoch, await asyncio.to_thread(_has_a_value, run))
+        return known[1]
 
     async def _rain_without_the_portal(
         self, cached: tuple[Any, float] | None, now_ts: float, now: datetime, lat: float, lon: float

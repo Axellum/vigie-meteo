@@ -118,7 +118,23 @@ async def test_the_map_on_disk_is_given_after_a_restart_with_the_breaker_open(tm
     piaf.minutes = 13
     again = Piaf(tmp_path)
     again.minutes = 13
-    assert await again.rain(0) == ("stale", 12) and again.asked == 0
+    store, loads = again.collector._store, []
+    assert store is not None
+    load = store.load
+    store.load = lambda *args: loads.append(args) or load(*args)  # type: ignore[method-assign,func-returns-value]
+    assert await asyncio.gather(*(again.rain(k) for k in range(20))) == [("stale", 12)] * 20
+    assert len(loads) == 1 and again.asked == 0  # vingt visites ensemble : une seule lecture de la carte
+
+
+async def test_the_frames_asked_together_read_the_disk_once(tmp_path: Path) -> None:
+    assert await Piaf(tmp_path).collector.poll_once()
+    again = Piaf(tmp_path)
+    store, loads = again.collector._store, []
+    assert store is not None
+    load = store.load
+    store.load = lambda *args: loads.append(args) or load(*args)  # type: ignore[method-assign,func-returns-value]
+    runs = await asyncio.gather(*(again.collector.ensure_run(again.now()) for _ in range(20)))
+    assert [r.run for r in runs if r is not None] == [RUN] * 20 and len(loads) == 1
 
 
 async def test_visits_never_prolong_the_pause_of_an_unreadable_map(tmp_path: Path) -> None:
