@@ -16,9 +16,12 @@ from datetime import UTC, datetime
 
 import numpy as np
 
-from app.collectors.grib2 import LatLonGrid, _signed, _unpack
+from app.collectors.grib2 import LatLonGrid, _signed, _unpack, check_layout
 
 FieldKey = tuple[int, int, int, int, int]  # discipline, catégorie, numéro, type de niveau, valeur du niveau
+
+
+_AEC_DATA_MSB = 4  # drapeau de libaec
 
 
 @dataclass(frozen=True)
@@ -60,7 +63,8 @@ def _values(s3: bytes, s5: bytes, s6: bytes | None, s7: bytes) -> np.ndarray:
     elif template == 42:
         import imagecodecs  # noqa: PLC0415 - dépendance lourde, chargée à la première lecture
 
-        flags, block, rsi = s5[21], s5[22], struct.unpack(">H", s5[23:25])[0]
+        # AEC_DATA_MSB ne décrit que l'ordre des octets une fois décodés, pas le message : le demander toujours, car on relit en grand-boutiste.
+        flags, block, rsi = s5[21] | _AEC_DATA_MSB, s5[22], struct.unpack(">H", s5[23:25])[0]
         raw = imagecodecs.aec_decode(bytes(s7[5:]), bitspersample=nbits, flags=flags, blocksize=block, rsi=rsi)
         width = (nbits + 7) // 8
         if width == 3:
@@ -82,8 +86,9 @@ def _grid(s3: bytes, flat: np.ndarray) -> LatLonGrid:
     di = struct.unpack(">I", s3[63:67])[0] * unit
     dj = struct.unpack(">I", s3[67:71])[0] * unit
     scan = s3[71]
-    if ni * nj != flat.size or scan & 0x20:
-        raise ValueError("grille GRIB2 incohérente ou balayée par colonnes")
+    if ni * nj != flat.size:
+        raise ValueError("grille GRIB2 incohérente (Ni x Nj ≠ nombre de points)")
+    check_layout(scan, di, dj)
     grid = flat.reshape(nj, ni)
     dlat = dj if scan & 0x40 else -dj
     dlon = -di if scan & 0x80 else di

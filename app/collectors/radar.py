@@ -317,6 +317,10 @@ class RadarCollector:
         resp.raise_for_status()
         async with self._decode_lock:
             end, data = await asyncio.to_thread(read_hdf5, resp.content, self.area)
+            if epochs and int(end.timestamp()) <= epochs[-1]:
+                # L'annonce avance avant le fichier : récrire l'image gardée changerait son adresse et ferait redessiner ses tuiles.
+                log.info("radar %s : le fichier donne encore l'image de %s UTC, pas celle annoncée", self.area.slug, f"{end:%H:%M}")
+                return False
             codes = await asyncio.to_thread(encode_acrr, data)
         frame = RadarFrame(end=end, codes=codes, area=self.area)
         if self.area is METROPOLE:
@@ -343,5 +347,9 @@ class RadarCollector:
     async def run_forever(self) -> None:
         """Tâche de fond : une vérification par minute, un téléchargement seulement quand une image est due."""
         while True:
-            await self.refresh()
+            try:
+                await self.refresh()
+            except Exception as exc:  # disque plein ou illisible avant la lecture : la tâche de fond doit survivre et réessayer
+                self.last_error = redact_secret(str(exc) or type(exc).__name__, self._settings)[:300]
+                log.warning("radar %s : vérification interrompue : %s", self.area.slug, self.last_error)
             await asyncio.sleep(60)

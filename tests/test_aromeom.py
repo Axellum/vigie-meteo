@@ -95,6 +95,16 @@ def test_decode_fields_can_skip_unwanted_fields_and_refuses_a_truncated_file() -
         list(decode_fields(data[:-300]))
 
 
+def test_ccsds_is_read_the_same_whatever_byte_order_its_flags_announce() -> None:
+    values = np.arange(4096, dtype=np.float32).reshape(64, 64) / 10
+    message = bytearray(field_message(values, KEYS["t"], RUN, 0, 10.0, 300.0))
+    flags = 16 + 21 + 72 + 34 + 21  # entête, sections 1, 3 et 4, puis l'octet 22 de la section 5
+    assert message[flags] == 14
+    message[flags] = 10  # le même message sans AEC_DATA_MSB : ses données compressées ne changent pas
+    (field,) = decode_fields(bytes(message))
+    assert field.grid.values[::-1] == pytest.approx(values, abs=0.01)
+
+
 def test_simple_packing_is_still_read() -> None:
     message = field_message(np.full((4, 4), 7.0, dtype=np.float32), KEYS["t"], RUN, 0, 10.0, 300.0, packing=0)
     (field,) = decode_fields(message)
@@ -203,6 +213,17 @@ def test_store_lists_loads_purges_and_reads_a_point(tmp_path: Path) -> None:
     assert runs[0].node_latlon(lat, lon) is not None
     assert runs[0].hours(48.85, 2.35) is None
     assert store.latest_runs(1)[0] is runs[0]  # le même objet tant qu'aucun run plus récent n'est écrit
+
+
+@pytest.mark.parametrize("kept", [0, 50, 200])
+def test_a_damaged_newest_run_gives_way_to_the_previous_one(tmp_path: Path, kept: int) -> None:
+    store = AromeOmStore(tmp_path)
+    write_run(store, RUN, temperature=20.0)
+    newer = RUN + timedelta(hours=6)
+    write_run(store, newer, temperature=30.0)
+    damaged = tmp_path / str(int(newer.timestamp())) / "guadeloupe-martinique.npy"
+    damaged.write_bytes(damaged.read_bytes()[:kept])  # 0 : le fichier vide que laisse une coupure de courant
+    assert [r.run for r in store.latest_runs(2)] == [RUN]
 
 
 def test_an_unfinished_run_is_never_listed_or_served(tmp_path: Path) -> None:

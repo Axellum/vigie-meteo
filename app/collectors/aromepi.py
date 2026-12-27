@@ -28,6 +28,8 @@ import logging
 import os
 import threading
 import time
+import zipfile
+import zlib
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -137,7 +139,7 @@ class AromePiStore:
                     ptype=data["ptype"],
                     rain_mm=data["rain_mm"] if "rain_mm" in data.files else None,  # run écrit avant la pluie
                 )
-        except (FileNotFoundError, ValueError, KeyError, OSError):
+        except (ValueError, KeyError, OSError, EOFError, zipfile.BadZipFile, zlib.error):
             return None
         if run.gust_kmh.shape[0] != STEPS:
             return None
@@ -153,6 +155,8 @@ class AromePiStore:
             if newest == epochs[-1]:
                 return self._memory
             for epoch in reversed(epochs):  # un fichier illisible : le précédent
+                if epoch == newest:
+                    return self._memory  # déjà en mémoire : pas relu à chaque requête
                 run = self.load(epoch)
                 if run is not None:
                     self._memory = run
@@ -329,6 +333,7 @@ class AromePiCollector:
         if not self.enabled() or not await asyncio.to_thread(self.due, now):
             return False
         self._last_try = now
+        started = time.monotonic()
         async with _aexclusive(self.store.directory) as mine:
             if not mine:
                 return False
@@ -342,6 +347,8 @@ class AromePiCollector:
                 self.last_error = redact_secret(f"{type(exc).__name__}: {exc}", self._settings)[:300]
                 log.warning("AROME-PI : %s", self.last_error)
                 return False
+            finally:  # l'attente se compte depuis la fin : une lecture qui échoue après 6 min ne repart pas aussitôt
+                self._last_try = now + (time.monotonic() - started)
 
     async def _fetch_new(self, now: float) -> bool:
         epochs = await asyncio.to_thread(self.store.epochs)
@@ -361,5 +368,9 @@ class AromePiCollector:
     async def run_forever(self) -> None:
         """Tâche de fond : une vérification par minute, un téléchargement seulement quand un run est dû."""
         while True:
-            await self.refresh()
+            try:
+                await self.refresh()
+            except Exception as exc:  # disque plein ou illisible avant la lecture : la tâche de fond doit survivre et réessayer
+                self.last_error = redact_secret(str(exc) or type(exc).__name__, self._settings)[:300]
+                log.warning("AROME-PI : vérification interrompue : %s", self.last_error)
             await asyncio.sleep(60)

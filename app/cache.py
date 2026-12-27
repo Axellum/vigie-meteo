@@ -133,11 +133,14 @@ class CacheStore:
             return None
         return json.loads(row["payload_json"]), float(row["updated_at_ts"])
 
+    # Chaque écriture ci-dessous tient dans `with self._conn` : validée si tout passe, annulée sinon. Une transaction laissée ouverte
+    # par une écriture refusée (base occupée, disque plein) figerait les lectures de ce processus à l'état d'alors.
+
     def set_cache(self, cache_key: str, provider: str, payload: Any) -> float:
         """Enregistre ou met à jour une entrée en cache et retourne son horodatage UNIX."""
         now_ts = self._clock()
         serialized = json.dumps(payload, ensure_ascii=False)
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(
                 """
                 INSERT INTO cache_entries (cache_key, provider, payload_json, updated_at_ts)
@@ -149,7 +152,6 @@ class CacheStore:
                 """,
                 (cache_key, provider, serialized, now_ts),
             )
-            self._conn.commit()
         return now_ts
 
     def get_ready(self, cache_key: str, now_ts: float | None = None) -> tuple[bytes, float] | None:
@@ -167,7 +169,7 @@ class CacheStore:
     def set_ready(self, cache_key: str, body: bytes, expires_at_ts: float) -> None:
         """Garde les octets d'une réponse jusqu'à `expires_at_ts` ; les réponses expirées partent au passage (une fois par minute)."""
         now_ts = self._clock()
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(
                 """
                 INSERT INTO ready_responses (cache_key, body, expires_at_ts) VALUES (?, ?, ?)
@@ -178,7 +180,6 @@ class CacheStore:
             if now_ts - self._ready_purged_at >= self.READY_PURGE_EVERY_S:
                 self._conn.execute("DELETE FROM ready_responses WHERE expires_at_ts <= ?", (now_ts,))
                 self._ready_purged_at = now_ts
-            self._conn.commit()
 
     def purge_older_than(self, max_age_seconds: float, keep_providers: tuple[str, ...] = ()) -> int:
         """Supprime les entrées plus vieilles que `max_age_seconds` (hors `keep_providers`) et rend leur nombre.
@@ -188,9 +189,8 @@ class CacheStore:
         cutoff = self._clock() - max_age_seconds
         marks = ",".join("?" for _ in keep_providers)
         sql = "DELETE FROM cache_entries WHERE updated_at_ts < ?" + (f" AND provider NOT IN ({marks})" if marks else "")
-        with self._lock:
+        with self._lock, self._conn:
             removed = self._conn.execute(sql, (cutoff, *keep_providers)).rowcount
-            self._conn.commit()
         return removed
 
     def is_circuit_open(self, provider: str) -> bool:
@@ -208,7 +208,7 @@ class CacheStore:
     def record_success(self, provider: str) -> None:
         """Réinitialise le compteur d'échecs d'un fournisseur après un appel réussi."""
         now_ts = self._clock()
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(
                 """
                 INSERT INTO circuit_state (provider, fail_count, open_until_ts, last_success_ts, last_error)
@@ -221,7 +221,6 @@ class CacheStore:
                 """,
                 (provider, now_ts),
             )
-            self._conn.commit()
 
     def record_failure(
         self,
@@ -232,7 +231,7 @@ class CacheStore:
     ) -> None:
         """Incrémente les échecs et ouvre le circuit breaker si le seuil est atteint."""
         now_ts = self._clock()
-        with self._lock:
+        with self._lock, self._conn:
             row = self._conn.execute(
                 "SELECT fail_count FROM circuit_state WHERE provider = ?",
                 (provider,),
@@ -251,7 +250,6 @@ class CacheStore:
                 """,
                 (provider, new_fails, open_until, error_msg[:500]),
             )
-            self._conn.commit()
 
     def get_provider_state(self, provider: str) -> dict[str, Any]:
         """Retourne l'état synthétique d'un fournisseur pour `/v1/health`."""

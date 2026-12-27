@@ -18,8 +18,10 @@ import pytest
 
 from app.cache import CacheStore
 from app.collectors.grib2 import decode_latlon_simple
+from app.collectors.grib2_fields import decode_fields
 from app.collectors.meteofrance import MeteoFranceNowcastCollector
 from app.config import Settings
+from tests.grib_fields import field_message
 from tests.piaf_grib import PIAF_NI, PIAF_NJ, encode, piaf_filled
 
 NOW = datetime(2026, 11, 17, 21, 3, 0, tzinfo=UTC)  # dernier run candidat : 20 h 50
@@ -57,6 +59,31 @@ def test_decoder_south_to_north_and_other_bit_widths() -> None:
     grid = decode_latlon_simple(encode(values, la1=40.0, lo1=0.0, step=0.5, north_to_south=False, decimal=1, nbits=7))
     assert grid.lat0 == pytest.approx(40.0) and grid.lon0 == pytest.approx(0.0)
     np.testing.assert_allclose(grid.values, values, atol=1e-6)
+
+
+SECTION_3 = 16 + 21  # après l'entête et la section 1
+
+
+@pytest.mark.parametrize(
+    ("offset", "raw", "reason"),
+    [
+        (71, b"\x10", "balayage"),  # une ligne sur deux à l'envers : Brest lirait la valeur d'un point à l'est
+        (71, b"\x20", "balayage"),  # par colonnes
+        (71, b"\x08", "balayage"),  # lignes décalées d'un demi-pas
+        (63, b"\xff" * 4, "pas de la grille"),  # pas en longitude absent : tous les points liraient la première colonne
+        (67, b"\xff" * 4, "pas de la grille"),  # pas en latitude absent
+        (67, b"\x00" * 4, "pas de la grille"),
+    ],
+)
+def test_a_grid_the_decoders_would_misplace_is_refused(offset: int, raw: bytes, reason: str) -> None:
+    whole = piaf_filled(0.0)
+    small = field_message(np.zeros((4, 4)), (0, 0, 0, 103, 2), datetime(2026, 11, 18, tzinfo=UTC), 0, 10.0, 300.0)
+    for message, read in ((whole, decode_latlon_simple), (small, lambda data: list(decode_fields(data)))):
+        read(message)  # sans la retouche, il se lit
+        odd = bytearray(message)
+        odd[SECTION_3 + offset : SECTION_3 + offset + len(raw)] = raw
+        with pytest.raises(ValueError, match=reason):
+            read(bytes(odd))
 
 
 def test_decoder_refuses_what_it_does_not_handle() -> None:
