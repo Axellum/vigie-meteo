@@ -95,6 +95,16 @@ def test_decode_fields_can_skip_unwanted_fields_and_refuses_a_truncated_file() -
         list(decode_fields(data[:-300]))
 
 
+def test_ccsds_is_read_the_same_whatever_byte_order_its_flags_announce() -> None:
+    values = np.arange(4096, dtype=np.float32).reshape(64, 64) / 10
+    message = bytearray(field_message(values, KEYS["t"], RUN, 0, 10.0, 300.0))
+    flags = 16 + 21 + 72 + 34 + 21  # entête, sections 1, 3 et 4, puis l'octet 22 de la section 5
+    assert message[flags] == 14
+    message[flags] = 10  # le même message sans AEC_DATA_MSB : ses données compressées ne changent pas
+    (field,) = decode_fields(bytes(message))
+    assert field.grid.values[::-1] == pytest.approx(values, abs=0.01)
+
+
 def test_simple_packing_is_still_read() -> None:
     message = field_message(np.full((4, 4), 7.0, dtype=np.float32), KEYS["t"], RUN, 0, 10.0, 300.0, packing=0)
     (field,) = decode_fields(message)

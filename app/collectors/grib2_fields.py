@@ -21,6 +21,9 @@ from app.collectors.grib2 import LatLonGrid, _signed, _unpack
 FieldKey = tuple[int, int, int, int, int]  # discipline, catégorie, numéro, type de niveau, valeur du niveau
 
 
+_AEC_DATA_MSB = 4  # drapeau de libaec
+
+
 @dataclass(frozen=True)
 class Field:
     key: FieldKey
@@ -60,7 +63,8 @@ def _values(s3: bytes, s5: bytes, s6: bytes | None, s7: bytes) -> np.ndarray:
     elif template == 42:
         import imagecodecs  # noqa: PLC0415 - dépendance lourde, chargée à la première lecture
 
-        flags, block, rsi = s5[21], s5[22], struct.unpack(">H", s5[23:25])[0]
+        # AEC_DATA_MSB ne décrit que l'ordre des octets une fois décodés, pas le message : le demander toujours, car on relit en grand-boutiste.
+        flags, block, rsi = s5[21] | _AEC_DATA_MSB, s5[22], struct.unpack(">H", s5[23:25])[0]
         raw = imagecodecs.aec_decode(bytes(s7[5:]), bitspersample=nbits, flags=flags, blocksize=block, rsi=rsi)
         width = (nbits + 7) // 8
         if width == 3:
