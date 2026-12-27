@@ -81,14 +81,16 @@ def run_stamp(run: datetime) -> str:
     return run.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def extract_step(content: bytes, lead: int, territory: Territory) -> tuple[dict[str, np.ndarray], dict[str, Crop]]:
+def extract_step(content: bytes, run: datetime, lead: int, territory: Territory) -> tuple[dict[str, np.ndarray], dict[str, Crop]]:
     """Un fichier `SP1` : pour chaque fenêtre du territoire, un tableau `[j, i, grandeur]` en float32 (unités de `VARIABLES`).
 
     La pluie est le **cumul** depuis le début du run (la différence entre échéances se fait après). Une grandeur absente de l'échéance 0
-    vaut NaN ; absente ailleurs, ou d'une échéance autre que celle demandée, c'est une erreur."""
+    vaut NaN ; absente ailleurs, ou d'un autre run ou d'une autre échéance que ceux demandés, c'est une erreur."""
     found = {}
     wanted = set(KEYS.values())
     for field in decode_fields(content, wanted):
+        if field.reference_time != run:
+            raise ValueError(f"run {run_stamp(field.reference_time)} dans le fichier du run {run_stamp(run)}")
         if field.lead_hours != lead:
             raise ValueError(f"échéance {field.lead_hours} h dans le fichier de l'échéance {lead} h")
         found[field.key] = field.grid
@@ -238,7 +240,7 @@ class AromeOmCollector:
             if known is None:
                 content = await self._fetch_step(run, territory, lead)
                 async with self._decode_lock:
-                    known = await asyncio.to_thread(extract_step, content, lead, territory)
+                    known = await asyncio.to_thread(extract_step, content, run, lead, territory)
                 del content
                 await asyncio.to_thread(save_step, path, *known)
             steps, step_crops = known
