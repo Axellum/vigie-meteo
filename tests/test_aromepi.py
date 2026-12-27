@@ -19,6 +19,7 @@ from app.collectors.aromepi import (
     PRODUCTS,
     AromePiCollector,
     AromePiStore,
+    decode_and_reduce,
     reduce_step,
     run_candidates,
     run_stamp,
@@ -81,6 +82,31 @@ def test_reduce_step_stores_each_product_in_its_own_unit() -> None:
     assert reduce_step(by_key["visibility"], LatLonGrid(np.full((4, 4), 20000.0, dtype=np.float32), 41.0, 354.0, 0.01, 0.01)).dtype == np.uint16
     assert reduce_step(by_key["hail"], grid).dtype == np.float16
     assert reduce_step(by_key["ptype"], grid).dtype == np.uint8
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("gust", 9999.0), ("gust", np.nan), ("hail", 9999.0), ("hail", np.nan), ("visibility", 1e20), ("visibility", np.nan)]
+    + [("ptype", 9999.0), ("ptype", np.nan), ("rain", 9999.0), ("rain", np.nan), ("rain", -999.0)],
+)
+def test_a_map_with_an_impossible_value_is_refused(monkeypatch: pytest.MonkeyPatch, key: str, value: float) -> None:
+    product = next(p for p in PRODUCTS if p.key == key)
+    values = np.zeros((8, 8), dtype=np.float32)
+    grid = LatLonGrid(values, 41.0, 354.0, 0.01, 0.01)
+    monkeypatch.setattr("app.collectors.aromepi.decode_latlon_simple", lambda _content: grid)
+    assert decode_and_reduce(product, b"")[1].tolist() == [[0, 0], [0, 0]]
+    values[5, 6] = value  # un seul nœud
+    with pytest.raises(ValueError, match="impossibles"):
+        decode_and_reduce(product, b"")
+
+
+@pytest.mark.parametrize(("key", "value"), [("gust", 113.0), ("visibility", 20000.0), ("ptype", 213.0), ("rain", 198.0), ("rain", -0.004)])
+def test_an_extreme_but_real_value_is_kept(monkeypatch: pytest.MonkeyPatch, key: str, value: float) -> None:
+    product = next(p for p in PRODUCTS if p.key == key)
+    grid = LatLonGrid(np.full((4, 4), value, dtype=np.float32), 41.0, 354.0, 0.01, 0.01)
+    monkeypatch.setattr("app.collectors.aromepi.decode_latlon_simple", lambda _content: grid)
+    expected = {"gust": 255.0}.get(key, max(value, 0.0))  # 113 m/s = 407 km/h, rangé 255 : le plafond du format
+    assert decode_and_reduce(product, b"")[1].tolist() == [[expected]]
 
 
 def test_geometry_finds_the_block_of_a_point_and_knows_its_edges() -> None:
@@ -296,6 +322,29 @@ async def test_a_failing_source_leaves_the_kept_run_and_hides_the_key(tmp_path: 
     assert collector.last_error is not None and "secret-mf-token-123" not in collector.last_error
     kept = collector.store.latest()
     assert kept is not None and kept.run == datetime(2026, 11, 18, 9, tzinfo=UTC)
+
+
+async def test_a_run_with_an_impossible_gust_leaves_the_previous_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    wcs = FakeWcs()
+    collector = make_collector(tmp_path, wcs)
+    assert await collector.refresh(NOW) is True
+
+    async def no_wait(_seconds: float) -> None: ...
+
+    monkeypatch.setattr("app.collectors.aromepi.asyncio.sleep", no_wait)
+    broken = encode(np.full((PIAF_NJ, PIAF_NI), 9999.0), decimal=0)
+    good = wcs.__call__
+
+    def portal(request: httpx.Request) -> httpx.Response:
+        is_gust = "WIND_SPEED_GUST" in request.url.params["coverageid"] and request.url.path.endswith("/GetCoverage")
+        return httpx.Response(200, content=broken) if is_gust else good(request)
+
+    collector._client = httpx.AsyncClient(transport=httpx.MockTransport(portal))
+    assert await collector.refresh(NOW + 3600 + 1200) is False
+    assert collector.last_error is not None and "impossibles" in collector.last_error
+    kept = collector.store.latest()
+    assert kept is not None and kept.run == datetime(2026, 11, 18, 9, tzinfo=UTC)
+    assert kept.point(*PARIS)["gust_kmh"][SPOT_STEP] == 90  # type: ignore[index]
 
 
 async def test_nothing_happens_without_a_key_or_when_switched_off(tmp_path: Path) -> None:
