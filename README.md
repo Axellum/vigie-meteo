@@ -325,14 +325,15 @@ le texte de la licence qui compte) :
 - si vous le transmettez, ou si vous ouvrez à d'autres, par le réseau, une version que vous avez modifiée, proposez-leur son
   code source sous la même licence ;
 - ce qui a été publié sous licence MIT avant ce changement le reste ;
-- la licence couvre le code, pas le nom Vigie ni son logo : merci de donner un autre nom à une version modifiée.
+- la licence ne donne pas le droit de prendre le nom Vigie ou son logo comme marque : merci de donner un autre nom à une
+  version modifiée.
 
 Copyright © 2026 Axel Duviella. <!-- vie-privee-ok -->
 
 **Les données n'en font pas partie** : elles gardent les conditions de leurs fournisseurs, dont le crédit est dans les réponses
-et dans les parties ci-dessus. Le modèle `app/data/rain-model.npz` est à nous, appris sur des données ouvertes créditées dans
-[`app/data/rain-model.md`](app/data/rain-model.md). [Open-Meteo](https://github.com/open-meteo/open-meteo), que la passerelle
-interroge par le réseau, est un projet à part, avec sa propre licence.
+et dans les parties ci-dessus. Le modèle `app/data/rain-model.npz`, appris ici, est sous la licence du code ; les données ouvertes
+qui ont servi à l'apprendre sont créditées dans [`app/data/rain-model.md`](app/data/rain-model.md).
+[Open-Meteo](https://github.com/open-meteo/open-meteo), que la passerelle interroge par le réseau, est un projet à part, avec sa propre licence.
 
 ## Développement & Tests locaux (Windows PowerShell)
 
