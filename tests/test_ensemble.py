@@ -7,7 +7,6 @@ Les cartes de test ont la géométrie réelle des WCS (relevée le 18/11/2026) :
 from __future__ import annotations
 
 import time
-import warnings
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -26,9 +25,9 @@ from app.collectors.ensemble import (
     ProbabilityStore,
     run_candidates,
 )
-from app.collectors.grib2 import LatLonGrid
+from app.collectors.grib2 import LatLonGrid, decode_latlon_simple
 from app.config import Settings
-from app.ensemble_grid import UNKNOWN, GridGeometry, ProbabilityRun, crop_to_box, pool_mean, to_percent
+from app.ensemble_grid import GridGeometry, ProbabilityRun, crop_to_box, pool_mean, to_percent
 from app.main import create_app
 from tests.piaf_grib import encode
 
@@ -57,27 +56,7 @@ def test_pool_mean_averages_the_blocks_and_pads_the_edges() -> None:
 
 
 def test_percent_is_clamped_never_wrapped() -> None:
-    assert to_percent(np.array([-0.4, 0.4, 49.6, 100.57, 250.0], dtype=np.float32)).tolist() == [0, 0, 50, 100, UNKNOWN]
-
-
-@pytest.mark.parametrize("bad", [np.nan, np.inf, 9999.0, -9999.0])
-def test_a_probability_that_is_missing_or_impossible_is_neither_0_nor_100(bad: float) -> None:
-    values = np.full((4, 4), 30.0, dtype=np.float32)
-    values[0, 0] = bad
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")  # la conversion d'un NaN en octet n'est pas définie : elle ne doit pas avoir lieu
-        assert to_percent(pool_mean(values, 2)).tolist() == [[UNKNOWN, 30], [30, 30]]
-
-
-def test_an_hour_with_an_unknown_value_is_left_out_and_the_others_are_kept() -> None:
-    run = make_run(datetime(2026, 11, 18, 3, tzinfo=UTC))
-    j, i = (n // 2 for n in arome_node(*PARIS))
-    run.layers["storm"][0, j, i] = UNKNOWN  # la tranche qui finit à +3 h
-    values = run.point(*PARIS)
-    assert values is not None
-    for product in AROME_PRODUCTS:
-        assert set(values[product.key]) == set(product.hours) - {3}
-    assert values["rain_1mm"][6] == 80
+    assert to_percent(np.array([-0.4, 0.4, 49.6, 100.57, 250.0], dtype=np.float32)).tolist() == [0, 0, 50, 100, 100]
 
 
 def test_geometry_finds_the_block_of_a_point_and_knows_its_edges() -> None:
@@ -209,6 +188,33 @@ async def test_a_pe_arome_run_costs_119_maps_and_a_point_reads_them(tmp_path: Pa
     assert point["hail"][9] == 100  # 100,57 borné à 100
     far = run.point(43.3, 5.4)  # Marseille : le fond
     assert far is not None and far["rain_1mm"][6] == 3
+
+
+@pytest.mark.parametrize("value", [9999.0, 250.0, float("nan"), -999.0])
+async def test_pe_arome_a_map_with_an_impossible_probability_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: float) -> None:
+    from app.collectors import ensemble
+
+    collector = arome_collector(tmp_path, FakeAromeWcs())
+    assert await collector.refresh(NOW) is True
+    maps = [0]
+
+    def decode(content: bytes) -> LatLonGrid:
+        grid = decode_latlon_simple(content)
+        maps[0] += 1
+        if maps[0] == 12:  # un nœud, dans une seule des 119 cartes
+            node = grid.index(*PARIS)
+            assert node is not None
+            grid.values[node] = value
+        return grid
+
+    monkeypatch.setattr(ensemble, "decode_latlon_simple", decode)
+    assert await collector.refresh(NOW + 6 * 3600) is False
+    assert collector.last_error is not None and "impossible" in collector.last_error
+    kept = collector.store.latest()
+    assert kept is not None and kept.run == datetime(2026, 11, 18, 9, tzinfo=UTC)  # le run précédent reste servi
+    assert await collector.refresh(NOW + 6 * 3600 + 400) is True  # la carte est redemandée, bonne cette fois
+    run = collector.store.latest()
+    assert run is not None and run.point(*PARIS)["rain_1mm"][6] == 90  # type: ignore[index]
 
 
 async def test_pe_arome_nothing_is_asked_when_the_run_is_kept_or_not_due(tmp_path: Path) -> None:
