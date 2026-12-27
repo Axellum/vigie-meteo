@@ -7,6 +7,7 @@ Les cartes de test ont la géométrie réelle des WCS (relevée le 18/11/2026) :
 from __future__ import annotations
 
 import time
+import warnings
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -27,7 +28,7 @@ from app.collectors.ensemble import (
 )
 from app.collectors.grib2 import LatLonGrid
 from app.config import Settings
-from app.ensemble_grid import GridGeometry, ProbabilityRun, crop_to_box, pool_mean, to_percent
+from app.ensemble_grid import UNKNOWN, GridGeometry, ProbabilityRun, crop_to_box, pool_mean, to_percent
 from app.main import create_app
 from tests.piaf_grib import encode
 
@@ -56,7 +57,27 @@ def test_pool_mean_averages_the_blocks_and_pads_the_edges() -> None:
 
 
 def test_percent_is_clamped_never_wrapped() -> None:
-    assert to_percent(np.array([-0.4, 0.4, 49.6, 100.57, 250.0], dtype=np.float32)).tolist() == [0, 0, 50, 100, 100]
+    assert to_percent(np.array([-0.4, 0.4, 49.6, 100.57, 250.0], dtype=np.float32)).tolist() == [0, 0, 50, 100, UNKNOWN]
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, 9999.0, -9999.0])
+def test_a_probability_that_is_missing_or_impossible_is_neither_0_nor_100(bad: float) -> None:
+    values = np.full((4, 4), 30.0, dtype=np.float32)
+    values[0, 0] = bad
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # la conversion d'un NaN en octet n'est pas définie : elle ne doit pas avoir lieu
+        assert to_percent(pool_mean(values, 2)).tolist() == [[UNKNOWN, 30], [30, 30]]
+
+
+def test_an_hour_with_an_unknown_value_is_left_out_and_the_others_are_kept() -> None:
+    run = make_run(datetime(2026, 11, 18, 3, tzinfo=UTC))
+    j, i = (n // 2 for n in arome_node(*PARIS))
+    run.layers["storm"][0, j, i] = UNKNOWN  # la tranche qui finit à +3 h
+    values = run.point(*PARIS)
+    assert values is not None
+    for product in AROME_PRODUCTS:
+        assert set(values[product.key]) == set(product.hours) - {3}
+    assert values["rain_1mm"][6] == 80
 
 
 def test_geometry_finds_the_block_of_a_point_and_knows_its_edges() -> None:

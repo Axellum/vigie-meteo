@@ -20,6 +20,9 @@ import numpy as np
 
 from app.collectors.grib2 import LatLonGrid
 
+UNKNOWN = 255  # l'octet d'une probabilité que la source n'a pas donnée
+NOISE_PCT = 2.0  # l'écart à 0..100 laissé au bruit de l'empaquetage
+
 
 def pool_mean(values: np.ndarray, pool: int) -> np.ndarray:
     """La moyenne par blocs de `pool` x `pool` nœuds (bords prolongés par leur dernière valeur)."""
@@ -47,8 +50,11 @@ def crop_to_box(grid: LatLonGrid, south: float, west: float, north: float, east:
 
 
 def to_percent(values: np.ndarray) -> np.ndarray:
-    """Des pourcentages (parfois 100,57 : bruit de l'empaquetage) rangés dans un octet, bornés à 0..100, jamais enroulés."""
-    return np.clip(np.rint(values), 0, 100).astype(np.uint8)
+    """Des pourcentages (parfois 100,57 : bruit de l'empaquetage) rangés dans un octet, bornés à 0..100, jamais enroulés.
+
+    Une valeur absente (NaN) ou qui n'est pas un pourcentage (9999...) devient `UNKNOWN`, ni 0 % ni 100 %."""
+    valid = (values >= -NOISE_PCT) & (values <= 100 + NOISE_PCT)  # faux aussi pour NaN
+    return np.where(valid, np.clip(np.rint(np.where(valid, values, 0)), 0, 100), UNKNOWN).astype(np.uint8)
 
 
 @dataclass(frozen=True)
@@ -90,11 +96,13 @@ class ProbabilityRun:
     layers: dict[str, np.ndarray]
 
     def point(self, lat: float, lon: float) -> dict[str, dict[int, int]] | None:
-        """`{grandeur: {heure: pourcentage}}` au bloc du point, ou None hors de la carte."""
+        """`{grandeur: {heure: pourcentage}}` au bloc du point, ou None hors de la carte.
+
+        Une heure dont une grandeur est inconnue est ôtée pour toutes : vigie-api refuse une fenêtre incomplète, avec toute la réponse."""
         cell = self.geometry.cell(lat, lon)
         if cell is None:
             return None
         j, i = cell
-        return {
-            key: {hour: int(self.layers[key][k, j, i]) for k, hour in enumerate(hours)} for key, hours in self.hours.items()
-        }
+        read = {key: {hour: int(self.layers[key][k, j, i]) for k, hour in enumerate(hours)} for key, hours in self.hours.items()}
+        unknown = {hour for by_hour in read.values() for hour, pct in by_hour.items() if pct == UNKNOWN}
+        return {key: {hour: pct for hour, pct in by_hour.items() if hour not in unknown} for key, by_hour in read.items()}
