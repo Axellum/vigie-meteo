@@ -154,6 +154,11 @@ class CacheStore:
             )
         return now_ts
 
+    def delete_cache(self, cache_key: str) -> None:
+        """Oublie une entrée que la source vient de démentir ; sans effet si elle est absente."""
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM cache_entries WHERE cache_key = ?", (cache_key,))
+
     def get_ready(self, cache_key: str, now_ts: float | None = None) -> tuple[bytes, float] | None:
         """Les octets d'une réponse prête et leur fin de validité, ou None si absente ou expirée."""
         now_ts = self._clock() if now_ts is None else now_ts
@@ -293,6 +298,10 @@ class CacheStore:
     async def aget_ready(self, cache_key: str, now_ts: float | None = None) -> tuple[bytes, float] | None:
         """Read a pre-rendered response payload on a worker thread."""
         return await asyncio.to_thread(self.get_ready, cache_key, now_ts)
+
+    async def adelete_cache(self, cache_key: str) -> None:
+        """Forget a cache entry on a worker thread."""
+        await asyncio.to_thread(self.delete_cache, cache_key)
 
     async def aset_ready(self, cache_key: str, body: bytes, expires_at_ts: float) -> None:
         """Store a pre-rendered response payload on a worker thread."""

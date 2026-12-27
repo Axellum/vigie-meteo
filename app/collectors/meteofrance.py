@@ -22,8 +22,10 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 import httpx
+import numpy as np
 
 from app.cache import CacheStore
 from app.collectors.base import ResilientCollector, snap_coord
@@ -92,6 +94,11 @@ def piaf_mm_5min(value: float) -> float | None:
     return v
 
 
+def _has_a_value(run: "PiafRun") -> bool:
+    """Vrai si chaque échéance a au moins un cumul lisible : un point sans valeur n'est alors pas une panne de la source."""
+    return all(bool(np.any((step.values >= 0.0) & (step.values <= 500.0))) for step in run.steps)
+
+
 def rain_slice_from_mm_5min(at: datetime, mm_5min: float) -> RainNowcastSlice:
     """Convertit un cumul 5 min en tranche ; seuils identiques au repli AROME 15 min (en mm/h)."""
     mm_h = round(mm_5min * 12.0, 2)
@@ -142,6 +149,10 @@ class PiafOutsideError(LookupError):
     """Le point est hors de la carte PIAF (France métropolitaine) : ce n'est pas une panne de la source."""
 
 
+class PiafValueError(ValueError):
+    """La carte n'a pas de valeur lisible en ce point : une panne de la source seulement si une échéance entière est ainsi."""
+
+
 class _NoPublishedPiafRunError(LookupError):
     """Aucun des runs PIAF candidats plus récents n'est encore publié (400/404 uniquement)."""
 
@@ -160,7 +171,10 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
     ) -> None:
         super().__init__(client, cache, settings)
         self._run: PiafRun | None = None
+        self._readable: tuple[int, bool] | None = None  # le dernier run examiné par `_has_a_value` (son heure, pas la carte)
         self._lock = asyncio.Lock()
+        # Un verrou par run lu sur le disque : une carte pèse plus de 100 Mo, les appels simultanés n'en lisent qu'une.
+        self._adopt_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         # Serialize GRIB2 decoding across steps to cap peak memory within the container budget.
         self._decode_lock = asyncio.Lock()
         self._refresh: asyncio.Task[None] | None = None
@@ -276,13 +290,17 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             return None
         if current is not None and epoch < epoch_of(current.run):
             return None
-        loaded = await asyncio.to_thread(self._store.load, epoch, self._settings.piaf_steps)
-        if loaded is None:
-            return None
-        steps, checked = loaded
-        candidate = PiafRun(run=datetime.fromtimestamp(epoch, tz=UTC), steps=steps, loaded_at=checked)
-        async with self._lock:
-            committed, is_new = self._commit_run_locked(candidate)
+        lock = self._adopt_locks.setdefault(epoch, asyncio.Lock())
+        async with lock:
+            if self._run is not None and epoch <= epoch_of(self._run.run):
+                return None  # un autre appel l'a adopté pendant l'attente : il est dans `self._run`
+            loaded = await asyncio.to_thread(self._store.load, epoch, self._settings.piaf_steps)
+            if loaded is None:
+                return None
+            steps, checked = loaded
+            candidate = PiafRun(run=datetime.fromtimestamp(epoch, tz=UTC), steps=steps, loaded_at=checked)
+            async with self._lock:
+                committed, is_new = self._commit_run_locked(candidate)
         if is_new:
             self._notify_new_run(committed)
             return committed
@@ -332,10 +350,7 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             )
             log.warning("sondage PIAF en échec : %s", err_msg)
             return False
-        if current is None or epoch_of(loaded.run) > epoch_of(current.run):
-            await self._cache.arecord_success(self.provider_name)
-            return True
-        return False
+        return current is None or epoch_of(loaded.run) > epoch_of(current.run)
 
     async def run_forever(self) -> None:
         """Tâche de fond : vérifie la fenêtre de publication toutes les <= 15 s (aucune requête réseau hors créneau dû)."""
@@ -395,8 +410,7 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
         now_ts = self._now_ts(ref_now)
         current = self.current_run()
         adopted = await self._adopt_newer_from_disk(current)
-        if adopted is not None:
-            current = adopted
+        current = adopted or self.current_run()  # un autre appel a pu l'adopter pendant l'attente
         age = (now_ts - current.loaded_at) if current is not None else None
         neg = await self._shared_negative_probe()
 
@@ -459,11 +473,7 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             log.warning("chargement PIAF à la demande en échec : %s", err_msg)
             return fallback
 
-        if not loaded.steps:
-            return fallback
-        if current is None or epoch_of(loaded.run) > epoch_of(current.run):
-            await self._cache.arecord_success(self.provider_name)
-        return loaded
+        return loaded if loaded.steps else fallback
 
     async def get_rain_nowcast(
         self,
@@ -492,8 +502,7 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
                 return self._block(payload, self._build_status("fresh", updated_ts, age), ref_now)
 
         if await self._cache.ais_circuit_open(self.provider_name):
-            payload, status = await self._fallback_from_cache(cached, now_ts)
-            return self._block(payload, status, ref_now)
+            return await self._rain_without_the_portal(cached, now_ts, ref_now, s_lat, s_lon)
 
         try:
             piaf = await self._current_run(headers, ref_now)
@@ -506,19 +515,53 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             return RainNowcastBlock(status="unavailable", slices=[]), status
         except (httpx.HTTPError, ValueError) as exc:
             err_msg = redact_secret(str(exc), self._settings)
-            await self._cache.arecord_failure(
-                self.provider_name,
-                err_msg,
-                self._settings.circuit_fail_threshold,
-                self._settings.circuit_cooldown_seconds,
-            )
+            if not isinstance(exc, PiafValueError) or not await self._has_a_value(piaf):
+                await self._cache.arecord_failure(
+                    self.provider_name,
+                    err_msg,
+                    self._settings.circuit_fail_threshold,
+                    self._settings.circuit_cooldown_seconds,
+                )
             payload, status = await self._fallback_from_cache(cached, now_ts, last_error=err_msg)
             return self._block(payload, status, ref_now)
 
         payload = [s.model_dump(mode="json") for s in slices]
         updated_ts = await self._cache.aset_cache(cache_key, self.provider_name, payload)
-        await self._cache.arecord_success(self.provider_name)
+        # Pas de succès compté ici : une carte servie de la mémoire ne dit rien du portail (voir `_load`).
         return self._block(payload, self._build_status("fresh", updated_ts, 0), ref_now)
+
+    async def _has_a_value(self, run: PiafRun) -> bool:
+        """`_has_a_value`, calculé une seule fois par carte."""
+        known, epoch = self._readable, epoch_of(run.run)
+        if known is None or known[0] != epoch:
+            known = self._readable = (epoch, await asyncio.to_thread(_has_a_value, run))
+        return known[1]
+
+    async def _rain_without_the_portal(
+        self, cached: tuple[Any, float] | None, now_ts: float, now: datetime, lat: float, lon: float
+    ) -> tuple[RainNowcastBlock, SourceStatus]:
+        """Disjoncteur ouvert : la carte déjà lue (mémoire ou disque) si elle est encore bonne, sinon la réponse gardée.
+
+        Rien n'est demandé au portail : aucun échec n'est compté (il prolongerait la pause) et la réponse, dite « stale » à
+        l'heure du dernier contrôle de la carte, n'est pas rangée comme neuve.
+        """
+        piaf = await self._adopt_newer_from_disk(self.current_run()) or self.current_run()
+        if piaf is not None and not piaf.is_over(now):
+            age = self._now_ts(now) - piaf.loaded_at
+            if age < self._settings.piaf_grid_max_stale_seconds:
+                try:
+                    payload = [s.model_dump(mode="json") for s in self._slices(piaf, lat, lon)]
+                except PiafOutsideError:
+                    status = SourceStatus(status="unavailable", provider=self.provider_name, last_error="hors de la zone PIAF")
+                    return RainNowcastBlock(status="unavailable", slices=[]), status
+                except PiafValueError as exc:
+                    return self._block(*await self._fallback_from_cache(cached, now_ts, last_error=str(exc)), now)
+                state = await self._cache.aget_provider_state(self.provider_name)
+                status = self._build_status(
+                    "stale", piaf.loaded_at, max(0, int(age)), circuit_open=True, last_error=state["last_error"]
+                )
+                return self._block(payload, status, now)
+        return self._block(*await self._fallback_from_cache(cached, now_ts), now)
 
     @staticmethod
     def _still_ahead(payload: Any, now: datetime) -> bool:
@@ -558,7 +601,7 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
         for k, raw in enumerate(values, start=1):
             mm = piaf_mm_5min(raw)
             if mm is None:
-                raise ValueError(f"valeur PIAF illisible pour le run {piaf_coverage_id(piaf.run)}")
+                raise PiafValueError(f"valeur PIAF illisible pour le run {piaf_coverage_id(piaf.run)}")
             slices.append(rain_slice_from_mm_5min(piaf.run + timedelta(seconds=PIAF_STEP_SECONDS * k), mm))
         return slices
 
@@ -610,6 +653,7 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             raise
         if is_new:
             self._notify_new_run(run)
+            await self._cache.arecord_success(self.provider_name)
         return run
 
     async def _load_locked(self, headers: dict[str, str], now: datetime, seen: PiafRun | None) -> tuple[PiafRun, bool]:
