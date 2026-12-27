@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 
 import numpy as np
 
-from app.collectors.grib2 import LatLonGrid, _signed, _unpack
+from app.collectors.grib2 import LatLonGrid, _signed, _unpack, check_layout
 
 FieldKey = tuple[int, int, int, int, int]  # discipline, catégorie, numéro, type de niveau, valeur du niveau
 
@@ -82,8 +82,9 @@ def _grid(s3: bytes, flat: np.ndarray) -> LatLonGrid:
     di = struct.unpack(">I", s3[63:67])[0] * unit
     dj = struct.unpack(">I", s3[67:71])[0] * unit
     scan = s3[71]
-    if ni * nj != flat.size or scan & 0x20:
-        raise ValueError("grille GRIB2 incohérente ou balayée par colonnes")
+    if ni * nj != flat.size:
+        raise ValueError("grille GRIB2 incohérente (Ni x Nj ≠ nombre de points)")
+    check_layout(scan, di, dj)
     grid = flat.reshape(nj, ni)
     dlat = dj if scan & 0x40 else -dj
     dlon = -di if scan & 0x80 else di

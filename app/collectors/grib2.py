@@ -58,6 +58,17 @@ def _unpack(data: bytes, nbits: int, count: int) -> np.ndarray:
     return (bits.astype(np.uint64) @ weights).astype(np.uint32)
 
 
+def check_layout(scan: int, di: float, dj: float) -> None:
+    """`ValueError` pour une grille que le décodeur mettrait au mauvais endroit (drapeaux de balayage : table 3.4 de l'OMM).
+
+    Seuls les deux premiers bits sont lus (sens des lignes et des colonnes). Les autres disent : rangée par colonnes, une ligne sur
+    deux à l'envers, lignes décalées. Un pas absent (tous les bits à 1) ou nul donnerait à tous les points la valeur d'un coin."""
+    if scan & 0x3F:
+        raise ValueError(f"balayage GRIB2 {scan:#04x} : non pris en charge")
+    if not (0 < di <= 360 and 0 < dj <= 180):
+        raise ValueError("pas de la grille GRIB2 absent ou impossible")
+
+
 def decode_latlon_simple(data: bytes) -> LatLonGrid:
     """Décode un message GRIB2 (grille 3.0, empaquetage 5.0, sans masque) en grille latitude/longitude."""
     if data[:4] != b"GRIB" or len(data) < 16 or data[7] != 2:
@@ -98,8 +109,7 @@ def decode_latlon_simple(data: bytes) -> LatLonGrid:
     scan = s3[71]
     if ni * nj != npoints:
         raise ValueError("grille GRIB2 incohérente (Ni x Nj ≠ nombre de points)")
-    if scan & 0x20:
-        raise ValueError("balayage GRIB2 par colonnes : non pris en charge")
+    check_layout(scan, di, dj)
 
     # Section 5, modèle 5.0 : Y = (R + X * 2^E) / 10^D.
     if struct.unpack(">H", s5[9:11])[0] != 0:
