@@ -170,6 +170,32 @@ def test_extract_step_zero_has_no_gust_cloud_or_rain_and_a_wrong_lead_is_refused
         extract_step(only_temperature, 2, TERRITORIES[0])  # l'échéance 2 doit avoir tous les champs
 
 
+@pytest.mark.parametrize(
+    ("name", "raw"),
+    [("t", 9999.0), ("t", 0.0), ("rh", 9999.0), ("ff", 9999.0), ("dd", 9999.0), ("gust", 9999.0), ("pmsl", 9999.0), ("cloud", 9999.0), ("rain", 9999.0), ("rain", float("nan"))],
+)
+def test_a_file_with_an_impossible_value_in_a_window_is_refused(monkeypatch: pytest.MonkeyPatch, name: str, raw: float) -> None:
+    """Un nœud à 9999 dans le champ `name` : servi tel quel, 9999 K serait une température de 9 726 °C."""
+    from app.aromeom_grid import TERRITORIES
+    from app.collectors import aromeom
+
+    real = aromeom.decode_fields
+    crop = extract_step(sp1(6), 6, TERRITORIES[0])[1]["guadeloupe-martinique"]
+    spot = [(crop.j0 + 5, crop.i0 + 5)]
+
+    def decode(content: bytes, wanted: set):  # type: ignore[no-untyped-def,type-arg]
+        for field in real(content, wanted):
+            if field.key == KEYS[name]:
+                field.grid.values[spot[0]] = raw
+            yield field
+
+    monkeypatch.setattr(aromeom, "decode_fields", decode)
+    with pytest.raises(ValueError, match="impossible"):
+        extract_step(sp1(6), 6, TERRITORIES[0])
+    spot[0] = (0, 0)  # en pleine mer, hors de toutes les fenêtres : jamais servi, sans importance
+    extract_step(sp1(6), 6, TERRITORIES[0])
+
+
 # ------------------------------------------------------------------------------------------------ le run, le disque, le recollage
 
 
