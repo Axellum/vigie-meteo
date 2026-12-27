@@ -22,7 +22,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from app import __version__
+from app import LICENCE, SOURCE_CODE_URL, __version__
 from app.aromeom_grid import AromeOmStore, find_window, merged_series
 from app.aromepi_grid import STEP_SECONDS, STEPS, AromePiRun, rain_grid
 from app.cache import CacheStore
@@ -605,8 +605,10 @@ def create_app(
         description=(
             "API météo résiliente pour la France : fusion Open-Meteo (AROME HD + ARPEGE) "
             "et pluie dans l'heure officielle Météo-France (PIAF), "
-            "avec cache SQLite WAL et circuit breaker."
+            "avec cache SQLite WAL et circuit breaker. "
+            f"Code libre ({LICENCE}) : {SOURCE_CODE_URL} ; les données gardent les conditions de leurs fournisseurs."
         ),
+        license_info={"name": LICENCE, "identifier": LICENCE},
         lifespan=lifespan,
     )
     app.add_middleware(ApiKeyMiddleware, settings=cfg)

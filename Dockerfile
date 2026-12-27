@@ -16,6 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl \
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
+COPY LICENSE ./
 COPY app/ ./app/
 
 # Non-root user, persistent SQLite WAL directory, and Prometheus multiprocess directory
