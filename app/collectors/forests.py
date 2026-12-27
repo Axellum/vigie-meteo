@@ -7,8 +7,8 @@ Le fichier lu est `GET /carte/encours` : le CSV `tableau-meteo-foret.csv` de tou
 Météo-France sur data.gouv.fr (`DONNEES_EXPERTISEES_MeteoDesForets_echantillons.zip`, Licence Ouverte 2.0, fichier du 22/05/2024) : en-tête
 `reference_time;dep_code;niveau_j1;niveau_j2;dep_nom`, séparateur `;`, niveaux de 1 (faible) à 4 (très élevé). Les archives annuelles du même jeu
 (`mdf_2025.csv.gz`) ont un autre en-tête (`date,num_dep,...`, séparateur `,`) : l'analyse accepte les deux. **Le fichier servi aujourd'hui par le portail n'a
-pas pu être lu hors saison** : si son format a changé depuis 2024, l'analyse ne trouve aucun département, le contrôle compte comme une erreur (santé « stale »
-puis « unavailable », message dans `last_error`) au lieu de servir une carte vide.
+pas pu être lu hors saison** : si son format a changé depuis 2024, l'analyse ne trouve aucun département ou aucun niveau, le contrôle compte comme une erreur
+(message dans `last_error`) au lieu de servir une carte vide : la dernière carte lisible reste 12 h, puis la route répond 503.
 """
 
 from __future__ import annotations
@@ -35,6 +35,10 @@ SOURCE_MODEL = "meteofrance-forests"
 ATTRIBUTION = "Source : Météo-France, Météo des forêts, Licence Ouverte 2.0"
 KEY = "forests:latest"
 STALE_AFTER_S = 12 * 3600  # le dernier contrôle du portail n'est plus « frais » au-delà
+
+
+class ForestsUnreadableError(ValueError):
+    """Le portail a répondu un fichier, mais rien ne s'y lit : son format a changé."""
 
 
 def _level(raw: str | None) -> int | None:
@@ -114,7 +118,9 @@ class ForestsCollector:
                 resp.raise_for_status()
                 stamp, departments = parse_forests_csv(resp.text)
                 if not departments:
-                    raise ValueError("aucun département lisible dans le fichier")
+                    raise ForestsUnreadableError("aucun département lisible dans le fichier")
+                if all(d.level_d1 is None and d.level_d2 is None for d in departments):
+                    raise ForestsUnreadableError("aucun niveau de danger lisible dans le fichier")
                 payload = {
                     "state": "available",
                     "reference_time": stamp.isoformat() if stamp else None,
@@ -127,10 +133,18 @@ class ForestsCollector:
                 PROVIDER, message, self._settings.circuit_fail_threshold, self._settings.circuit_cooldown_seconds
             )
             log.warning("Météo des forêts: %s", message)
+            if isinstance(exc, ForestsUnreadableError):
+                await self._forget_contradicted()
             return
         await self._cache.aset_cache(KEY, PROVIDER, payload)
         await self._cache.arecord_success(PROVIDER)
         self.last_error = None
+
+    async def _forget_contradicted(self) -> None:
+        """Le portail publie un fichier illisible : « hors saison » est devenu faux, et la carte gardée ne sert plus que 12 h."""
+        latest = await self.alatest()
+        if latest is not None and (latest[0].get("state") == "out_of_season" or time.time() - latest[1] > STALE_AFTER_S):
+            await self._cache.adelete_cache(KEY)
 
     async def run_forever(self) -> None:
         while True:

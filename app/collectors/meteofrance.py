@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import numpy as np
 
 from app.cache import CacheStore
 from app.collectors.base import ResilientCollector, snap_coord
@@ -92,6 +93,11 @@ def piaf_mm_5min(value: float) -> float | None:
     return v
 
 
+def _has_a_value(run: "PiafRun") -> bool:
+    """Vrai si chaque échéance a au moins un cumul lisible : un point sans valeur n'est alors pas une panne de la source."""
+    return all(bool(np.any((step.values >= 0.0) & (step.values <= 500.0))) for step in run.steps)
+
+
 def rain_slice_from_mm_5min(at: datetime, mm_5min: float) -> RainNowcastSlice:
     """Convertit un cumul 5 min en tranche ; seuils identiques au repli AROME 15 min (en mm/h)."""
     mm_h = round(mm_5min * 12.0, 2)
@@ -140,6 +146,10 @@ class PiafRun:
 
 class PiafOutsideError(LookupError):
     """Le point est hors de la carte PIAF (France métropolitaine) : ce n'est pas une panne de la source."""
+
+
+class PiafValueError(ValueError):
+    """La carte n'a pas de valeur lisible en ce point : une panne de la source seulement si toute la carte est ainsi."""
 
 
 class _NoPublishedPiafRunError(LookupError):
@@ -327,10 +337,7 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             )
             log.warning("sondage PIAF en échec : %s", err_msg)
             return False
-        if current is None or epoch_of(loaded.run) > epoch_of(current.run):
-            await self._cache.arecord_success(self.provider_name)
-            return True
-        return False
+        return current is None or epoch_of(loaded.run) > epoch_of(current.run)
 
     async def run_forever(self) -> None:
         """Tâche de fond : vérifie la fenêtre de publication toutes les <= 15 s (aucune requête réseau hors créneau dû)."""
@@ -453,11 +460,7 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             log.warning("chargement PIAF à la demande en échec : %s", err_msg)
             return fallback
 
-        if not loaded.steps:
-            return fallback
-        if current is None or epoch_of(loaded.run) > epoch_of(current.run):
-            await self._cache.arecord_success(self.provider_name)
-        return loaded
+        return loaded if loaded.steps else fallback
 
     async def get_rain_nowcast(
         self,
@@ -485,12 +488,15 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             if age < self._settings.piaf_ttl_seconds:
                 return self._block(payload, self._build_status("fresh", updated_ts, age), ref_now)
 
+        in_memory: PiafRun | None = None
         if await self._cache.ais_circuit_open(self.provider_name):
-            payload, status = await self._fallback_from_cache(cached, now_ts)
-            return self._block(payload, status, ref_now)
+            in_memory = self.current_run()  # encore bonne : le disjoncteur arrête les requêtes, pas la pluie déjà lue
+            if in_memory is None or self._now_ts(ref_now) - in_memory.loaded_at >= self._settings.piaf_grid_max_stale_seconds:
+                payload, status = await self._fallback_from_cache(cached, now_ts)
+                return self._block(payload, status, ref_now)
 
         try:
-            piaf = await self._current_run(headers, ref_now)
+            piaf = in_memory or await self._current_run(headers, ref_now)
             if piaf.is_over(ref_now):  # le portail répond, mais ne publie plus : ni panne à compter, ni pluie à annoncer
                 stale = await self._fallback_from_cache(cached, now_ts, last_error="aucun run PIAF récent")
                 return self._block(*stale, ref_now)
@@ -500,18 +506,19 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             return RainNowcastBlock(status="unavailable", slices=[]), status
         except (httpx.HTTPError, ValueError) as exc:
             err_msg = redact_secret(str(exc), self._settings)
-            await self._cache.arecord_failure(
-                self.provider_name,
-                err_msg,
-                self._settings.circuit_fail_threshold,
-                self._settings.circuit_cooldown_seconds,
-            )
+            if not isinstance(exc, PiafValueError) or not await asyncio.to_thread(_has_a_value, piaf):
+                await self._cache.arecord_failure(
+                    self.provider_name,
+                    err_msg,
+                    self._settings.circuit_fail_threshold,
+                    self._settings.circuit_cooldown_seconds,
+                )
             payload, status = await self._fallback_from_cache(cached, now_ts, last_error=err_msg)
             return self._block(payload, status, ref_now)
 
         payload = [s.model_dump(mode="json") for s in slices]
         updated_ts = await self._cache.aset_cache(cache_key, self.provider_name, payload)
-        await self._cache.arecord_success(self.provider_name)
+        # Pas de succès compté ici : une carte servie de la mémoire ne dit rien du portail (voir `_load`).
         return self._block(payload, self._build_status("fresh", updated_ts, 0), ref_now)
 
     @staticmethod
@@ -552,7 +559,7 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
         for k, raw in enumerate(values, start=1):
             mm = piaf_mm_5min(raw)
             if mm is None:
-                raise ValueError(f"valeur PIAF illisible pour le run {piaf_coverage_id(piaf.run)}")
+                raise PiafValueError(f"valeur PIAF illisible pour le run {piaf_coverage_id(piaf.run)}")
             slices.append(rain_slice_from_mm_5min(piaf.run + timedelta(seconds=PIAF_STEP_SECONDS * k), mm))
         return slices
 
@@ -596,6 +603,7 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
         run, is_new = await self._load_locked(headers, now, seen)
         if is_new:
             self._notify_new_run(run)
+            await self._cache.arecord_success(self.provider_name)
         return run
 
     async def _load_locked(self, headers: dict[str, str], now: datetime, seen: PiafRun | None) -> tuple[PiafRun, bool]:

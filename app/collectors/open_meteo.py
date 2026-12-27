@@ -255,7 +255,9 @@ class OpenMeteoCollector(ResilientCollector):
             return None
 
         def _val(key: str) -> Any:
-            return current.get(f"{key}_{AROME_HD_MODEL}", current.get(f"{key}_{ARPEGE_EUROPE_MODEL}", current.get(key)))
+            # Un modèle qui n'a pas la valeur répond `null` : le suivant est pris, comme pour les heures (`_pick_series_value`).
+            names = (f"{key}_{AROME_HD_MODEL}", f"{key}_{ARPEGE_EUROPE_MODEL}", key)
+            return next((current[name] for name in names if current.get(name) is not None), None)
 
         is_day_raw = _val("is_day")
         return CurrentWeather(
@@ -271,7 +273,7 @@ class OpenMeteoCollector(ResilientCollector):
             cloud_cover_pct=_val("cloud_cover"),
             weather_code=_val("weather_code"),
             is_day=bool(is_day_raw) if is_day_raw is not None else None,
-            source_model=AROME_HD_MODEL if f"temperature_2m_{AROME_HD_MODEL}" in current else ARPEGE_EUROPE_MODEL,
+            source_model=AROME_HD_MODEL if current.get(f"temperature_2m_{AROME_HD_MODEL}") is not None else ARPEGE_EUROPE_MODEL,
         )
 
     @staticmethod
