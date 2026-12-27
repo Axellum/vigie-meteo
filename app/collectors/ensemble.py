@@ -98,6 +98,7 @@ BBOX = ("long(-6,10.5)", "lat(41,51.5)")  # la métropole et la Corse, comme PIA
 FORMAT = "application/wmo-grib"
 RETRY_EVERY_S = 180
 AROME_POOL = 2
+NOISE_PCT = 2.0  # l'écart à 0..100 laissé au bruit de l'empaquetage (100,57 relevé)
 MEMBERS = 35  # 000 (contrôle) à 034
 # Le 400 intermittent du WCS d'ensemble (relevé le 18/11/2026) : la même requête repasse la fois suivante.
 FLAKY_400 = re.compile(r"Lat and long parameters are not allowed", re.IGNORECASE)
@@ -682,6 +683,10 @@ class PeAromeCollector(_EnsembleCollector):
                 return
             async with sem:
                 grid = await self._grid(self._settings.meteofrance_pearome_url, product.coverage.format(run=run_stamp(run)), hour * 3600)
+            least, most = float(grid.values.min()), float(grid.values.max())  # NaN s'il y en a un seul
+            if not (-NOISE_PCT <= least and most <= 100 + NOISE_PCT):
+                # Bornée, une valeur « manquante » deviendrait 100 % (9999) ou 0 % (NaN) ; la carte est refusée, le run précédent reste servi.
+                raise ValueError(f"probabilité {product.key} de {least:g} à {most:g} % (+{hour} h) : impossible")
             geometry = GridGeometry.of(grid, AROME_POOL)
             if self._geometry is None:
                 self._geometry = geometry

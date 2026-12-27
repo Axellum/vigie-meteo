@@ -190,6 +190,33 @@ async def test_a_pe_arome_run_costs_119_maps_and_a_point_reads_them(tmp_path: Pa
     assert far is not None and far["rain_1mm"][6] == 3
 
 
+@pytest.mark.parametrize("value", [9999.0, 250.0, float("nan"), -999.0])
+async def test_pe_arome_a_map_with_an_impossible_probability_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: float) -> None:
+    from app.collectors import ensemble
+
+    collector = arome_collector(tmp_path, FakeAromeWcs())
+    assert await collector.refresh(NOW) is True
+    maps = [0]
+
+    def decode(content: bytes) -> LatLonGrid:
+        grid = decode_latlon_simple(content)
+        maps[0] += 1
+        if maps[0] == 12:  # un nœud, dans une seule des 119 cartes
+            node = grid.index(*PARIS)
+            assert node is not None
+            grid.values[node] = value
+        return grid
+
+    monkeypatch.setattr(ensemble, "decode_latlon_simple", decode)
+    assert await collector.refresh(NOW + 6 * 3600) is False
+    assert collector.last_error is not None and "impossible" in collector.last_error
+    kept = collector.store.latest()
+    assert kept is not None and kept.run == datetime(2026, 11, 18, 9, tzinfo=UTC)  # le run précédent reste servi
+    assert await collector.refresh(NOW + 6 * 3600 + 400) is True  # la carte est redemandée, bonne cette fois
+    run = collector.store.latest()
+    assert run is not None and run.point(*PARIS)["rain_1mm"][6] == 90  # type: ignore[index]
+
+
 async def test_pe_arome_nothing_is_asked_when_the_run_is_kept_or_not_due(tmp_path: Path) -> None:
     wcs = FakeAromeWcs()
     collector = arome_collector(tmp_path, wcs)
