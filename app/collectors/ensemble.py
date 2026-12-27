@@ -54,6 +54,8 @@ import re
 import shutil
 import threading
 import time
+import zipfile
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -259,7 +261,7 @@ class ProbabilityStore:
                 geometry = geometry_from_array(data["geometry"])
                 layers = {name[2:]: data[name] for name in data.files if name.startswith("L_")}
                 hours = {key: tuple(int(h) for h in data[f"H_{key}"]) for key in layers}
-        except (FileNotFoundError, ValueError, KeyError, OSError):
+        except (ValueError, KeyError, OSError, EOFError, zipfile.BadZipFile, zlib.error):
             return None
         if not layers or any(layer.shape[0] != len(hours[key]) for key, layer in layers.items()):
             return None
@@ -275,6 +277,8 @@ class ProbabilityStore:
             if newest == epochs[-1]:
                 return self._memory
             for epoch in reversed(epochs):  # un fichier illisible : le précédent
+                if epoch == newest:
+                    return self._memory  # déjà en mémoire : pas relu à chaque requête
                 run = self.load(epoch)
                 if run is not None:
                     self._memory = run
@@ -540,6 +544,7 @@ class _EnsembleCollector:
         if not self.enabled() or not await self._reads() or not await asyncio.to_thread(self.due, now):
             return False
         self._retry_at = now + RETRY_EVERY_S
+        started = time.monotonic()
         async with _aexclusive(self.store.directory) as mine:
             if not mine:
                 return False
@@ -557,7 +562,8 @@ class _EnsembleCollector:
                 self.last_error = redact_secret(f"{type(exc).__name__}: {exc}", self._settings)[:300]
                 log.warning("%s : %s", self.name, self.last_error)
                 return False
-            finally:
+            finally:  # l'attente se compte depuis la fin : une lecture qui échoue après 6 min ne repart pas aussitôt
+                self._retry_at = now + (time.monotonic() - started) + RETRY_EVERY_S
                 self._after_try()
 
     async def _fetch_new(self, now: float) -> bool:
@@ -611,7 +617,11 @@ class _EnsembleCollector:
     async def run_forever(self) -> None:
         """Tâche de fond : une vérification par minute, un téléchargement seulement quand un run est dû."""
         while True:
-            await self.refresh()
+            try:
+                await self.refresh()
+            except Exception as exc:  # disque plein ou illisible avant la lecture : la tâche de fond doit survivre et réessayer
+                self.last_error = redact_secret(str(exc) or type(exc).__name__, self._settings)[:300]
+                log.warning("%s : vérification interrompue : %s", self.name, self.last_error)
             await asyncio.sleep(60)
 
 

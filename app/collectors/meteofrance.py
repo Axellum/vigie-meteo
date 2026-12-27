@@ -164,6 +164,7 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
         # Serialize GRIB2 decoding across steps to cap peak memory within the container budget.
         self._decode_lock = asyncio.Lock()
         self._refresh: asyncio.Task[None] | None = None
+        self._refresh_failed_at = float("-inf")  # le dernier échec de cette tâche de fond
         self._custom_clock = clock is not None
         self._clock: Callable[[], float] = clock if clock is not None else time.time
         self._neg_probe: tuple[int, float] | None = None
@@ -571,6 +572,9 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             if not self._is_refresh_due(current, now, now_ts, neg):
                 return current
             if age < self._settings.piaf_grid_max_stale_seconds:
+                waited = now_ts - self._refresh_failed_at
+                if 0.0 <= waited < self._settings.piaf_probe_interval_seconds:
+                    return current  # la source vient d'échouer : les visiteurs ne multiplient pas les essais
                 if self._refresh is None or self._refresh.done():
                     self._refresh = asyncio.create_task(self._refresh_quietly(headers, now))
                 return current
@@ -586,8 +590,9 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             await self._load(headers, now, seen=self._run)
         except _NoPublishedPiafRunError:
             return
-        except (httpx.HTTPError, ValueError) as exc:
-            log.warning("rafraîchissement PIAF en échec : %s", redact_secret(str(exc), self._settings))
+        except Exception as exc:  # personne n'attend cette tâche : une erreur qui en sortirait ne serait dite nulle part
+            self._refresh_failed_at = self._now_ts(now)
+            log.warning("rafraîchissement PIAF en échec : %s", redact_secret(str(exc) or type(exc).__name__, self._settings))
 
     async def _load(self, headers: dict[str, str], now: datetime, seen: PiafRun | None) -> PiafRun:
         """Le dernier run publié : relu sur disque si l'autre processus l'a déjà téléchargé, sinon téléchargé (une requête
@@ -673,7 +678,12 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
                     return await asyncio.to_thread(decode_latlon_simple, resp.content)
 
         seconds = [PIAF_STEP_SECONDS * i for i in range(2, self._settings.piaf_steps + 1)]
-        rest = await asyncio.gather(*(step(s) for s in seconds))
+        try:
+            async with asyncio.TaskGroup() as group:  # la première échéance qui échoue arrête les autres : pas de requêtes perdues
+                tasks = [group.create_task(step(s)) for s in seconds]
+        except ExceptionGroup as errors:
+            raise errors.exceptions[0] from None
+        rest = [task.result() for task in tasks]
         grids = [first, *rest]
         shape = first.values.shape
         if any(g.values.shape != shape or g.lat0 != first.lat0 or g.lon0 != first.lon0 for g in grids):

@@ -115,6 +115,8 @@ class ForestsCollector:
                 stamp, departments = parse_forests_csv(resp.text)
                 if not departments:
                     raise ValueError("aucun département lisible dans le fichier")
+                if all(d.level_d1 is None and d.level_d2 is None for d in departments):
+                    raise ValueError("aucun niveau de danger lisible dans le fichier")
                 payload = {
                     "state": "available",
                     "reference_time": stamp.isoformat() if stamp else None,

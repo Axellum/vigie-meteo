@@ -273,17 +273,23 @@ class AromeOmCollector:
         meta_path = work / "crops.json"
 
         def _load_saved_crops() -> dict[str, Crop]:
-            if not meta_path.is_file():
+            try:
+                saved = json.loads(meta_path.read_text(encoding="utf-8"))
+                return {name: Crop(**c) for name, c in saved.items() if (work / f"{name}.npy").is_file()}
+            except FileNotFoundError:
                 return {}
-            saved = json.loads(meta_path.read_text(encoding="utf-8"))
-            return {name: Crop(**c) for name, c in saved.items() if (work / f"{name}.npy").is_file()}
+            except (OSError, ValueError, TypeError, AttributeError) as exc:  # abîmé : les territoires sont relus, le run n'est pas perdu
+                log.warning("AROME-OM : %s illisible (%s), le run est relu", meta_path.name, type(exc).__name__)
+                return {}
 
         def _save_crops() -> None:
             payload = {
                 n: {"j0": c.j0, "j1": c.j1, "i0": c.i0, "i1": c.i1, "lat0": c.lat0, "lon0": c.lon0, "dlat": c.dlat, "dlon": c.dlon}
                 for n, c in crops.items()
             }
-            meta_path.write_text(json.dumps(payload), encoding="utf-8")
+            tmp = meta_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            tmp.replace(meta_path)
 
         crops = await asyncio.to_thread(_load_saved_crops)
         for territory in TERRITORIES:
@@ -345,5 +351,9 @@ class AromeOmCollector:
     async def run_forever(self) -> None:
         """Tâche de fond : une vérification par minute, un téléchargement seulement quand un run est dû."""
         while True:
-            await self.refresh()
+            try:
+                await self.refresh()
+            except Exception as exc:  # disque plein ou illisible avant la lecture : la tâche de fond doit survivre et réessayer
+                self.last_error = redact_secret(str(exc) or type(exc).__name__, self._settings)[:300]
+                log.warning("AROME-OM : vérification interrompue : %s", self.last_error)
             await asyncio.sleep(60)
