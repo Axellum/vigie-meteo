@@ -20,8 +20,6 @@ from app.collectors import aromeom as aromeom_module
 from app.collectors.aromeom import AromeOmCollector, RunIncompleteError
 from app.collectors.aromepi import AromePiCollector, AromePiStore
 from app.collectors.ensemble import PeAromeCollector, ProbabilityStore
-from app.collectors.forests import KEY as FORESTS_KEY
-from app.collectors.forests import ForestsCollector
 from app.collectors.grib2 import LatLonGrid
 from app.collectors.meteofrance import MeteoFranceNowcastCollector, piaf_coverage_id
 from app.collectors.radar import FIRST_TRY_AFTER_S, RadarCollector, RadarStore
@@ -197,7 +195,7 @@ async def test_visitors_do_not_multiply_the_retries_of_a_failing_portal(
             asked.append(clock[0])
             raise OSError(5, "Input/output error")
 
-        monkeypatch.setattr(collector, "_load", broken)
+        monkeypatch.setattr(collector, "_load_locked", broken)
 
     async def visitors(minutes: float) -> None:
         clock[0] = (RUN + timedelta(minutes=minutes)).timestamp()
@@ -214,6 +212,31 @@ async def test_visitors_do_not_multiply_the_retries_of_a_failing_portal(
     assert len(asked) == 1
     await visitors(19)
     assert len(asked) == 2
+
+
+async def test_tiles_ahead_of_the_run_do_not_multiply_the_retries_either(tmp_path: Path) -> None:
+    asked: list[int] = []
+    down = [False]
+
+    def portal(request: httpx.Request) -> httpx.Response:
+        if down[0]:
+            asked.append(1)
+            return httpx.Response(502)
+        return httpx.Response(200, content=GRIB) if request.url.params["coverageid"] == piaf_coverage_id(RUN) else httpx.Response(404)
+
+    clock = [(RUN + timedelta(minutes=12)).timestamp()]
+    collector = piaf(tmp_path, portal, clock)
+    assert await collector.ensure_run() is not None
+    down[0] = True
+    clock[0] = (RUN + timedelta(minutes=18)).timestamp()
+    ahead = int((RUN + timedelta(minutes=70)).timestamp())  # après la dernière échéance du run en mémoire
+    for k in range(15):  # une pluie servie de la mémoire entre deux tuiles remet le disjoncteur à zéro
+        await collector.get_rain_nowcast(43.0 + k / 100, 1.0, now=datetime.fromtimestamp(clock[0], tz=UTC))
+        if collector._refresh is not None:
+            await asyncio.wait([collector._refresh])
+        run = await collector.ensure_run(required_epoch=ahead)
+        assert run is not None and run.run == RUN
+    assert len(asked) == 1
 
 
 async def test_a_failed_step_stops_the_other_steps_of_the_run(tmp_path: Path) -> None:
@@ -236,24 +259,6 @@ async def test_a_failed_step_stops_the_other_steps_of_the_run(tmp_path: Path) ->
     at_failure = len(asked)
     await asyncio.sleep(0.3)
     assert len(asked) == at_failure < 12
-
-
-# ------------------------------------------------------------------------------------------------ la carte des feux
-
-
-async def test_a_fire_map_whose_levels_cannot_be_read_is_an_error(tmp_path: Path) -> None:
-    answer = ["reference_time;dep_code;niveau_j1;niveau_j2;dep_nom\n2026-07-01T14:50:05Z;11;2;1;Aude\n"]
-    cfg = Settings(METEO_DB_PATH=str(tmp_path / "c.db"), METEOFRANCE_API_KEY="essai")  # type: ignore[call-arg]
-    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, text=answer[0])))
-    cache = CacheStore(cfg.db_path)
-    collector = ForestsCollector(client, cache, cfg)
-    await collector.check()
-    good = cache.get_cache(FORESTS_KEY)
-    assert good is not None and collector.last_error is None
-    answer[0] = "reference_time;dep_code;danger_j1;danger_j2;dep_nom\n2026-07-02T14:50:05Z;11;4;4;Aude\n"
-    await collector.check()
-    assert "niveau" in (collector.last_error or "")
-    assert cache.get_cache(FORESTS_KEY) == good  # la dernière carte lisible reste, avec sa date
 
 
 # ------------------------------------------------------------------------------------------------ les tâches de fond

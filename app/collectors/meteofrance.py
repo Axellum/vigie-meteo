@@ -164,7 +164,7 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
         # Serialize GRIB2 decoding across steps to cap peak memory within the container budget.
         self._decode_lock = asyncio.Lock()
         self._refresh: asyncio.Task[None] | None = None
-        self._refresh_failed_at = float("-inf")  # le dernier échec de cette tâche de fond
+        self._load_failed_at = float("-inf")  # la dernière lecture du portail en échec, d'où qu'elle vienne
         self._custom_clock = clock is not None
         self._clock: Callable[[], float] = clock if clock is not None else time.time
         self._neg_probe: tuple[int, float] | None = None
@@ -175,6 +175,10 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
 
     def _now_ts(self, now: datetime) -> float:
         return now.timestamp() if self._custom_clock else self._clock()
+
+    def _just_failed(self, now_ts: float) -> bool:
+        """Vrai si une lecture vient d'échouer : une carte en mémoire est servie telle quelle, les visiteurs ne multiplient pas les essais."""
+        return 0.0 <= now_ts - self._load_failed_at < self._settings.piaf_probe_interval_seconds
 
     def _notify_new_run(self, run: PiafRun) -> None:
         if run.steps and self.on_new_run is not None:
@@ -400,6 +404,7 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
         if (
             current is not None
             and required_epoch is not None
+            and not self._just_failed(now_ts)
             and required_epoch % PIAF_STEP_SECONDS == 0
             and current.step_for_epoch(required_epoch) is None
         ):
@@ -572,9 +577,8 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
             if not self._is_refresh_due(current, now, now_ts, neg):
                 return current
             if age < self._settings.piaf_grid_max_stale_seconds:
-                waited = now_ts - self._refresh_failed_at
-                if 0.0 <= waited < self._settings.piaf_probe_interval_seconds:
-                    return current  # la source vient d'échouer : les visiteurs ne multiplient pas les essais
+                if self._just_failed(now_ts):
+                    return current
                 if self._refresh is None or self._refresh.done():
                     self._refresh = asyncio.create_task(self._refresh_quietly(headers, now))
                 return current
@@ -591,14 +595,19 @@ class MeteoFranceNowcastCollector(_MeteoFranceAuthCollector):
         except _NoPublishedPiafRunError:
             return
         except Exception as exc:  # personne n'attend cette tâche : une erreur qui en sortirait ne serait dite nulle part
-            self._refresh_failed_at = self._now_ts(now)
             log.warning("rafraîchissement PIAF en échec : %s", redact_secret(str(exc) or type(exc).__name__, self._settings))
 
     async def _load(self, headers: dict[str, str], now: datetime, seen: PiafRun | None) -> PiafRun:
         """Le dernier run publié : relu sur disque si l'autre processus l'a déjà téléchargé, sinon téléchargé (une requête
         par échéance), une seule fois à la fois dans ce processus et entre les deux processus. Un run nouveau pour ce
         processus est passé à `on_new_run` (pré-rendu des tuiles)."""
-        run, is_new = await self._load_locked(headers, now, seen)
+        try:
+            run, is_new = await self._load_locked(headers, now, seen)
+        except _NoPublishedPiafRunError:
+            raise  # le portail répond : pas encore publié n'est pas une panne
+        except Exception:
+            self._load_failed_at = self._now_ts(now)
+            raise
         if is_new:
             self._notify_new_run(run)
         return run
