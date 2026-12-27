@@ -316,6 +316,24 @@ Les autres réglages (adresses, âges maximaux, zones, activation de chaque sour
 
 Le défaut du code (12) n'est pas changé : le service tourne avec `METEO_PIAF_STEPS=18`, ce qui fait 18 cartes téléchargées par run PIAF au lieu de 12.
 
+## Licence
+
+Le code est un logiciel libre sous [licence GNU Affero GPL, version 3 ou suivante](LICENSE) (texte en anglais). En bref (c'est
+le texte de la licence qui compte) :
+
+- utilisez-le, modifiez-le et faites-le tourner pour vous comme vous voulez ;
+- si vous le transmettez, ou si vous ouvrez à d'autres, par le réseau, une version que vous avez modifiée, proposez-leur son
+  code source sous la même licence ;
+- ce qui a été publié sous licence MIT avant ce changement le reste ;
+- la licence couvre le code, pas le nom Vigie ni son logo : merci de donner un autre nom à une version modifiée.
+
+Copyright © 2026 Axel Duviella. <!-- vie-privee-ok -->
+
+**Les données n'en font pas partie** : elles gardent les conditions de leurs fournisseurs, dont le crédit est dans les réponses
+et dans les parties ci-dessus. Le modèle `app/data/rain-model.npz` est à nous, appris sur des données ouvertes créditées dans
+[`app/data/rain-model.md`](app/data/rain-model.md). [Open-Meteo](https://github.com/open-meteo/open-meteo), que la passerelle
+interroge par le réseau, est un projet à part, avec sa propre licence.
+
 ## Développement & Tests locaux (Windows PowerShell)
 
 ```powershell
