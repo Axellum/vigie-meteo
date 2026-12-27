@@ -98,6 +98,7 @@ BBOX = ("long(-6,10.5)", "lat(41,51.5)")  # la métropole et la Corse, comme PIA
 FORMAT = "application/wmo-grib"
 RETRY_EVERY_S = 180
 AROME_POOL = 2
+NOISE_PCT = 2.0  # l'écart à 0..100 laissé au bruit de l'empaquetage (100,57 relevé)
 MEMBERS = 35  # 000 (contrôle) à 034
 # Le 400 intermittent du WCS d'ensemble (relevé le 18/11/2026) : la même requête repasse la fois suivante.
 FLAKY_400 = re.compile(r"Lat and long parameters are not allowed", re.IGNORECASE)
@@ -153,6 +154,9 @@ AROME_PRODUCTS = (
 # ------------------------------------------------------------------------------------------------ PE-ARPEGE
 ARPEGE_HOURS = (24, 48, 72, 96)
 ARPEGE_THRESHOLDS_MM = {"rain_1mm": 1.0, "rain_5mm": 5.0, "rain_10mm": 10.0, "rain_20mm": 20.0}
+# Au-delà de ces bornes (mm en 24 h, record mondial 1 825), ce n'est pas une pluie mais une valeur « manquante » (9999, NaN) ou un fichier
+# abîmé. Un peu moins que zéro est permis : c'est l'arrondi de l'empaquetage.
+ARPEGE_POSSIBLE_MM = (-1.0, 3000.0)
 ARPEGE_COVERAGE = "TOTAL_PRECIPITATION__GROUND_OR_WATER_SURFACE___{run}_P1D"
 PARTIAL_MAX_AGE_S = 2 * 86400  # les cartes d'un run jamais fini : jetées après 2 jours
 
@@ -584,9 +588,9 @@ class _EnsembleCollector:
                 self._listed.add(int(run.timestamp()))
             try:
                 loaded = await self._download(run)
-            except RunIncompleteError as exc:
+            except (RunIncompleteError, ValueError) as exc:  # une carte pas publiée, ou illisible à chaque essai
                 if run != started or run == newest:
-                    raise  # le run le plus récent se publie encore : on reprend dans 3 minutes
+                    raise  # le run le plus récent : on reprend dans 3 minutes
                 # Un run plus récent est dû : la carte qui manque à celui-ci ne viendra plus. Sans cela, il retiendrait le plus
                 # récent jusqu'à ne plus être frais (14 ou 20 h), alors que le code d'avant lisait le plus récent tout de suite.
                 self._given_up.add(int(run.timestamp()))
@@ -680,6 +684,10 @@ class PeAromeCollector(_EnsembleCollector):
                 return
             async with sem:
                 grid = await self._grid(self._settings.meteofrance_pearome_url, product.coverage.format(run=run_stamp(run)), run, hour * 3600)
+            least, most = float(grid.values.min()), float(grid.values.max())  # NaN s'il y en a un seul
+            if not (-NOISE_PCT <= least and most <= 100 + NOISE_PCT):
+                # Bornée, une valeur « manquante » deviendrait 100 % (9999) ou 0 % (NaN) ; la carte est refusée, le run précédent reste servi.
+                raise ValueError(f"probabilité {product.key} de {least:g} à {most:g} % (+{hour} h) : impossible")
             geometry = GridGeometry.of(grid, AROME_POOL)
             if self._geometry is None:
                 self._geometry = geometry
@@ -790,6 +798,10 @@ class PeArpegeCollector(_EnsembleCollector):
                 # le faire sans emprise (20 sur 20).
                 full = await self._grid(self._member_url(member), ARPEGE_COVERAGE.format(run=run_stamp(run)), run, hour * 3600, bbox=False)
             grid = await asyncio.to_thread(crop_to_box, full, 41.0, -6.0, 51.5, 10.5)
+            least, most = float(grid.values.min()), float(grid.values.max())  # NaN s'il y en a un seul
+            if not (ARPEGE_POSSIBLE_MM[0] <= least and most <= ARPEGE_POSSIBLE_MM[1]):
+                # Comptée, elle vaudrait une forte pluie (9999) ou un temps sec (NaN) ; le run précédent reste servi.
+                raise ValueError(f"pluie PE-ARPEGE de {least:g} à {most:g} mm (membre {member:03d}, +{hour} h) : impossible")
             geometry = GridGeometry.of(grid, 1)
             if self._geometry is None:
                 self._geometry = geometry

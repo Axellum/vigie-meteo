@@ -394,6 +394,33 @@ async def test_a_half_read_run_that_never_completes_does_not_hold_the_newer_one(
     assert 1 <= len(again_nine) <= 2, len(again_nine)  # un dernier essai pour le run de 09 h, puis plus rien pour lui
 
 
+class NineUnreadable(FakeAromeWcs):
+    """La dernière échéance d'orage du run de 09 h arrive toujours coupée ; les autres runs sont entiers."""
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        answer = super().__call__(request)
+        coverage = request.url.params["coverageid"]
+        last_storm = coverage.startswith("N_PROBA_RFX_40DBZ") and "time(183600)" in request.url.params.get_list("subset")
+        if request.url.path.endswith("/GetCoverage") and "2026-11-18T09.00.00Z" in coverage and last_storm:
+            return httpx.Response(200, content=answer.content[:-100])
+        return answer
+
+
+async def test_a_half_read_run_with_an_unreadable_map_does_not_hold_the_newer_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """La même chose quand la carte arrive, mais illisible à chaque essai : le run de 15 h n'était jamais lu."""
+    clock = Clock(NOW)
+    simulate(monkeypatch, clock)
+    collector, portal, quota, written = collector_behind("arome", tmp_path, clock, Portal)
+    portal.wcs = NineUnreadable()
+    await run_like_the_gateway(collector, clock, 3600)
+    assert not written and "tronqué" in (collector.last_error or "")
+
+    clock.now = NOW + 6 * 3600  # 17 h 05 : le run de 15 h est dû
+    await run_like_the_gateway(collector, clock, 3600)
+    await close(collector, quota)
+    assert written == [datetime(2026, 11, 18, 15, tzinfo=UTC)]
+
+
 async def test_a_refused_ensemble_resumes_its_normal_pace_when_maps_come_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     clock = Clock(NOW)
     simulate(monkeypatch, clock)

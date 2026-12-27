@@ -177,9 +177,26 @@ class AromePiStore:
         return removed
 
 
+# Au-delà de ces bornes, ce n'est pas une prévision mais une valeur « manquante » (9999, NaN) ou un fichier abîmé. Elles sont larges exprès :
+# rafale en m/s (record mondial 113), grêle en kg/m2, visibilité en m (plafonnée à 20 000 par Météo-France), type en code d'un octet,
+# pluie de 15 min en mm (record mondial 198). Un peu moins que zéro est permis : c'est l'arrondi de l'empaquetage.
+POSSIBLE = {"gust": (-1.0, 150.0), "hail": (-1.0, 5000.0), "visibility": (-1.0, 50_000.0), "ptype": (-1.0, 255.0), "rain": (-1.0, 500.0)}
+
+
+def check_possible(product: Product, values: np.ndarray) -> None:
+    """`ValueError` si une valeur de la carte est impossible : rangée, elle serait une rafale de 255 km/h (9999) ou de 0 (NaN).
+
+    La carte entière est refusée, comme une carte abîmée : le format gardé n'a pas de valeur « inconnue », et le run précédent est servi."""
+    low, high = POSSIBLE[product.key]
+    least, most = float(values.min()), float(values.max())  # NaN s'il y en a un seul
+    if not (low <= least and most <= high):
+        raise ValueError(f"carte {product.key} : valeurs de {least:g} à {most:g}, impossibles")
+
+
 def decode_and_reduce(product: Product, content: bytes) -> tuple[Geometry, np.ndarray]:
     """Une carte GRIB2 décodée puis réduite : la carte entière (7 Mo, 60 Mo de temporaires) n'existe que le temps de cet appel."""
     grid = decode_latlon_simple(content)
+    check_possible(product, grid.values)
     return Geometry.of(grid), reduce_step(product, grid)
 
 
