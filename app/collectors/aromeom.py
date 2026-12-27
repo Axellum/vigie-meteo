@@ -66,6 +66,29 @@ KEYS: dict[str, FieldKey] = {
 OPTIONAL_AT_ZERO = {"gust", "cloud", "rain"}  # absents de l'échéance 0 (relevé le 18/11/2026)
 
 
+# Au-delà de ces bornes (unités de `VARIABLES` ; la pression est rangée moins 1 000 hPa, la pluie est ici un cumul de 48 h au plus), ce n'est pas
+# une prévision mais une valeur « manquante » (9999, NaN) ou un champ abîmé. Elles sont larges exprès, l'arrondi de l'empaquetage peut
+# passer un peu sous zéro.
+POSSIBLE: dict[str, tuple[float, float]] = {
+    "temperature_c": (-90.0, 70.0),
+    "humidity_pct": (-2.0, 102.0),
+    "wind_kmh": (-1.0, 540.0),
+    "wind_direction_deg": (-1.0, 361.0),
+    "gust_kmh": (-1.0, 540.0),
+    "pressure_hpa": (-200.0, 100.0),
+    "cloud_cover_pct": (-2.0, 102.0),
+    "precip_mm": (-1.0, 5000.0),
+}
+# Ce que l'arrondi de l'empaquetage laisse dépasser (100,57 %, un vent de -0,02) est ramené au bord : vigie-api refuse toute la réponse sinon.
+EDGES: dict[str, tuple[float, float | None]] = {
+    "humidity_pct": (0.0, 100.0),
+    "wind_kmh": (0.0, None),
+    "wind_direction_deg": (0.0, 360.0),
+    "gust_kmh": (0.0, None),
+    "cloud_cover_pct": (0.0, 100.0),
+}
+
+
 class RunIncompleteError(LookupError):
     """Une échéance du run n'est pas encore publiée."""
 
@@ -81,14 +104,16 @@ def run_stamp(run: datetime) -> str:
     return run.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def extract_step(content: bytes, lead: int, territory: Territory) -> tuple[dict[str, np.ndarray], dict[str, Crop]]:
+def extract_step(content: bytes, run: datetime, lead: int, territory: Territory) -> tuple[dict[str, np.ndarray], dict[str, Crop]]:
     """Un fichier `SP1` : pour chaque fenêtre du territoire, un tableau `[j, i, grandeur]` en float32 (unités de `VARIABLES`).
 
     La pluie est le **cumul** depuis le début du run (la différence entre échéances se fait après). Une grandeur absente de l'échéance 0
-    vaut NaN ; absente ailleurs, ou d'une échéance autre que celle demandée, c'est une erreur."""
+    vaut NaN ; absente ailleurs, ou d'un autre run ou d'une autre échéance que ceux demandés, c'est une erreur."""
     found = {}
     wanted = set(KEYS.values())
     for field in decode_fields(content, wanted):
+        if field.reference_time != run:
+            raise ValueError(f"run {run_stamp(field.reference_time)} dans le fichier du run {run_stamp(run)}")
         if field.lead_hours != lead:
             raise ValueError(f"échéance {field.lead_hours} h dans le fichier de l'échéance {lead} h")
         found[field.key] = field.grid
@@ -127,7 +152,13 @@ def extract_step(content: bytes, lead: int, territory: Territory) -> tuple[dict[
         )
         for k, plane in enumerate(planes):
             if plane is not None:
-                stack[:, :, k] = convert[k](plane)
+                values = convert[k](plane)
+                low, high = POSSIBLE[VARIABLES[k]]
+                least, most = float(values.min()), float(values.max())  # NaN s'il y en a un seul
+                if not (low <= least and most <= high):
+                    # Le fichier entier est refusé : laissée inconnue, une heure manquerait sans bruit au total de pluie du jour.
+                    raise ValueError(f"{VARIABLES[k]} de {least:g} à {most:g} dans {window.name} à l'échéance {lead} h : impossible")
+                stack[:, :, k] = np.clip(values, *EDGES[VARIABLES[k]]) if VARIABLES[k] in EDGES else values
         out[window.name] = stack
         crops[window.name] = crop
     return out, crops
@@ -238,7 +269,7 @@ class AromeOmCollector:
             if known is None:
                 content = await self._fetch_step(run, territory, lead)
                 async with self._decode_lock:
-                    known = await asyncio.to_thread(extract_step, content, lead, territory)
+                    known = await asyncio.to_thread(extract_step, content, run, lead, territory)
                 del content
                 await asyncio.to_thread(save_step, path, *known)
             steps, step_crops = known
@@ -273,17 +304,23 @@ class AromeOmCollector:
         meta_path = work / "crops.json"
 
         def _load_saved_crops() -> dict[str, Crop]:
-            if not meta_path.is_file():
+            try:
+                saved = json.loads(meta_path.read_text(encoding="utf-8"))
+                return {name: Crop(**c) for name, c in saved.items() if (work / f"{name}.npy").is_file()}
+            except FileNotFoundError:
                 return {}
-            saved = json.loads(meta_path.read_text(encoding="utf-8"))
-            return {name: Crop(**c) for name, c in saved.items() if (work / f"{name}.npy").is_file()}
+            except (OSError, ValueError, TypeError, AttributeError) as exc:  # abîmé : les territoires sont relus, le run n'est pas perdu
+                log.warning("AROME-OM : %s illisible (%s), le run est relu", meta_path.name, type(exc).__name__)
+                return {}
 
         def _save_crops() -> None:
             payload = {
                 n: {"j0": c.j0, "j1": c.j1, "i0": c.i0, "i1": c.i1, "lat0": c.lat0, "lon0": c.lon0, "dlat": c.dlat, "dlon": c.dlon}
                 for n, c in crops.items()
             }
-            meta_path.write_text(json.dumps(payload), encoding="utf-8")
+            tmp = meta_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            tmp.replace(meta_path)
 
         crops = await asyncio.to_thread(_load_saved_crops)
         for territory in TERRITORIES:
@@ -345,5 +382,9 @@ class AromeOmCollector:
     async def run_forever(self) -> None:
         """Tâche de fond : une vérification par minute, un téléchargement seulement quand un run est dû."""
         while True:
-            await self.refresh()
+            try:
+                await self.refresh()
+            except Exception as exc:  # disque plein ou illisible avant la lecture : la tâche de fond doit survivre et réessayer
+                self.last_error = redact_secret(str(exc) or type(exc).__name__, self._settings)[:300]
+                log.warning("AROME-OM : vérification interrompue : %s", self.last_error)
             await asyncio.sleep(60)

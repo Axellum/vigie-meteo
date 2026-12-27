@@ -95,6 +95,16 @@ def test_decode_fields_can_skip_unwanted_fields_and_refuses_a_truncated_file() -
         list(decode_fields(data[:-300]))
 
 
+def test_ccsds_is_read_the_same_whatever_byte_order_its_flags_announce() -> None:
+    values = np.arange(4096, dtype=np.float32).reshape(64, 64) / 10
+    message = bytearray(field_message(values, KEYS["t"], RUN, 0, 10.0, 300.0))
+    flags = 16 + 21 + 72 + 34 + 21  # entête, sections 1, 3 et 4, puis l'octet 22 de la section 5
+    assert message[flags] == 14
+    message[flags] = 10  # le même message sans AEC_DATA_MSB : ses données compressées ne changent pas
+    (field,) = decode_fields(bytes(message))
+    assert field.grid.values[::-1] == pytest.approx(values, abs=0.01)
+
+
 def test_simple_packing_is_still_read() -> None:
     message = field_message(np.full((4, 4), 7.0, dtype=np.float32), KEYS["t"], RUN, 0, 10.0, 300.0, packing=0)
     (field,) = decode_fields(message)
@@ -133,7 +143,7 @@ def test_crop_of_a_window_inside_the_map_and_outside() -> None:
 def test_extract_step_converts_units_and_keeps_the_rain_cumulative() -> None:
     from app.aromeom_grid import TERRITORIES
 
-    out, crops = extract_step(sp1(6, temperature=27.0, rain_cumul=3.0, gust_ms=10.0), 6, TERRITORIES[0])
+    out, crops = extract_step(sp1(6, temperature=27.0, rain_cumul=3.0, gust_ms=10.0), RUN, 6, TERRITORIES[0])
     assert set(out) == {"guadeloupe-martinique", "saint-martin-saint-barthelemy"}
     stack = out["guadeloupe-martinique"]
     assert stack.shape == (*crops["guadeloupe-martinique"].shape, len(VARIABLES))
@@ -149,15 +159,82 @@ def test_extract_step_converts_units_and_keeps_the_rain_cumulative() -> None:
 def test_extract_step_zero_has_no_gust_cloud_or_rain_and_a_wrong_lead_is_refused() -> None:
     from app.aromeom_grid import TERRITORIES
 
-    out, _ = extract_step(sp1(0), 0, TERRITORIES[0])
+    out, _ = extract_step(sp1(0), RUN, 0, TERRITORIES[0])
     cell = dict(zip(VARIABLES, out["guadeloupe-martinique"][5, 5], strict=True))
     assert cell["temperature_c"] == pytest.approx(27.0, abs=0.01)
     assert np.isnan(cell["gust_kmh"]) and np.isnan(cell["cloud_cover_pct"]) and np.isnan(cell["precip_mm"])
     with pytest.raises(ValueError, match="échéance"):
-        extract_step(sp1(4), 5, TERRITORIES[0])
+        extract_step(sp1(4), RUN, 5, TERRITORIES[0])
     with pytest.raises(ValueError, match="absent"):
         only_temperature = field_message(full_map(300.0), KEYS["t"], RUN, 2, ANTIL_NORTH, ANTIL_WEST)
-        extract_step(only_temperature, 2, TERRITORIES[0])  # l'échéance 2 doit avoir tous les champs
+        extract_step(only_temperature, RUN, 2, TERRITORIES[0])  # l'échéance 2 doit avoir tous les champs
+
+
+async def test_a_file_of_another_run_is_never_stored_under_the_asked_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Un fichier resté de la veille (même échéance, même grille) : ses heures seraient servies un jour trop tard."""
+    from app.collectors import aromeom
+
+    asked_run = RUN + timedelta(days=1)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=sp1(int(request.url.params["time"][:3])))  # `sp1` écrit la date de `RUN`
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        collector = AromeOmCollector(client, AromeOmStore(tmp_path / "aromeom"), settings_for(tmp_path))
+        monkeypatch.setattr(collector, "_paced", lambda url, params, timeout: client.get(url, params=params))
+        work = tmp_path / "work"
+        with pytest.raises(ValueError, match="2026-11-18T00:00:00Z dans le fichier du run 2026-11-19T00:00:00Z"):
+            await collector._download_territory(asked_run, aromeom.TERRITORIES[0], work)
+        assert not list(work.glob("*"))  # rien n'est gardé pour la reprise
+
+
+@pytest.mark.parametrize(
+    ("name", "raw"),
+    [("t", 9999.0), ("t", 0.0), ("rh", 9999.0), ("ff", 9999.0), ("dd", 9999.0), ("gust", 9999.0), ("pmsl", 9999.0), ("cloud", 9999.0), ("rain", 9999.0), ("rain", float("nan"))],
+)
+def test_a_file_with_an_impossible_value_in_a_window_is_refused(monkeypatch: pytest.MonkeyPatch, name: str, raw: float) -> None:
+    """Un nœud à 9999 dans le champ `name` : servi tel quel, 9999 K serait une température de 9 726 °C."""
+    from app.aromeom_grid import TERRITORIES
+    from app.collectors import aromeom
+
+    real = aromeom.decode_fields
+    crop = extract_step(sp1(6), RUN, 6, TERRITORIES[0])[1]["guadeloupe-martinique"]
+    spot = [(crop.j0 + 5, crop.i0 + 5)]
+
+    def decode(content: bytes, wanted: set):  # type: ignore[no-untyped-def,type-arg]
+        for field in real(content, wanted):
+            if field.key == KEYS[name]:
+                field.grid.values[spot[0]] = raw
+            yield field
+
+    monkeypatch.setattr(aromeom, "decode_fields", decode)
+    with pytest.raises(ValueError, match="impossible"):
+        extract_step(sp1(6), RUN, 6, TERRITORIES[0])
+    spot[0] = (0, 0)  # en pleine mer, hors de toutes les fenêtres : jamais servi, sans importance
+    extract_step(sp1(6), RUN, 6, TERRITORIES[0])
+
+
+@pytest.mark.parametrize(
+    ("name", "raw", "expected"),
+    [("rh", 100.57, 100.0), ("cloud", 100.57, 100.0), ("dd", 360.4, 360.0), ("ff", -0.02, 0.0), ("gust", -0.02, 0.0), ("rh", -0.1, 0.0)],
+)
+def test_the_noise_of_the_packing_is_brought_back_to_the_edge(monkeypatch: pytest.MonkeyPatch, name: str, raw: float, expected: float) -> None:
+    """vigie-api refuse toute la réponse d'un point pour une humidité de 100,57 % : le bruit ne sort pas d'ici."""
+    from app.aromeom_grid import TERRITORIES
+    from app.collectors import aromeom
+
+    real = aromeom.decode_fields
+
+    def decode(content: bytes, wanted: set):  # type: ignore[no-untyped-def,type-arg]
+        for field in real(content, wanted):
+            if field.key == KEYS[name]:
+                field.grid.values[:] = raw
+            yield field
+
+    monkeypatch.setattr(aromeom, "decode_fields", decode)
+    k = ("t", "rh", "ff", "dd", "gust", "pmsl", "cloud", "rain").index(name)
+    stack = extract_step(sp1(6), RUN, 6, TERRITORIES[0])[0]["guadeloupe-martinique"]
+    assert stack[5, 5, k] == expected
 
 
 # ------------------------------------------------------------------------------------------------ le run, le disque, le recollage
@@ -203,6 +280,17 @@ def test_store_lists_loads_purges_and_reads_a_point(tmp_path: Path) -> None:
     assert runs[0].node_latlon(lat, lon) is not None
     assert runs[0].hours(48.85, 2.35) is None
     assert store.latest_runs(1)[0] is runs[0]  # le même objet tant qu'aucun run plus récent n'est écrit
+
+
+@pytest.mark.parametrize("kept", [0, 50, 200])
+def test_a_damaged_newest_run_gives_way_to_the_previous_one(tmp_path: Path, kept: int) -> None:
+    store = AromeOmStore(tmp_path)
+    write_run(store, RUN, temperature=20.0)
+    newer = RUN + timedelta(hours=6)
+    write_run(store, newer, temperature=30.0)
+    damaged = tmp_path / str(int(newer.timestamp())) / "guadeloupe-martinique.npy"
+    damaged.write_bytes(damaged.read_bytes()[:kept])  # 0 : le fichier vide que laisse une coupure de courant
+    assert [r.run for r in store.latest_runs(2)] == [RUN]
 
 
 def test_an_unfinished_run_is_never_listed_or_served(tmp_path: Path) -> None:
@@ -379,8 +467,8 @@ def test_steps_of_different_maps_are_all_read_again(tmp_path: Path, monkeypatch:
     asked: list[int] = []
     real = aromeom.extract_step
 
-    def extract(content: bytes, lead: int, territory: aromeom.Territory):  # type: ignore[no-untyped-def]
-        steps, crops = real(content, lead, territory)
+    def extract(content: bytes, run: datetime, lead: int, territory: aromeom.Territory):  # type: ignore[no-untyped-def]
+        steps, crops = real(content, run, lead, territory)
         return steps, {n: replace(c, lat0=c.lat0 + 1.0) if lead == shifted["lead"] else c for n, c in crops.items()}
 
     def handler(request: httpx.Request) -> httpx.Response:

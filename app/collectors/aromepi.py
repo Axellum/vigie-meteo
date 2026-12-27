@@ -28,6 +28,8 @@ import logging
 import os
 import threading
 import time
+import zipfile
+import zlib
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -137,7 +139,7 @@ class AromePiStore:
                     ptype=data["ptype"],
                     rain_mm=data["rain_mm"] if "rain_mm" in data.files else None,  # run écrit avant la pluie
                 )
-        except (FileNotFoundError, ValueError, KeyError, OSError):
+        except (ValueError, KeyError, OSError, EOFError, zipfile.BadZipFile, zlib.error):
             return None
         if run.gust_kmh.shape[0] != STEPS:
             return None
@@ -153,6 +155,8 @@ class AromePiStore:
             if newest == epochs[-1]:
                 return self._memory
             for epoch in reversed(epochs):  # un fichier illisible : le précédent
+                if epoch == newest:
+                    return self._memory  # déjà en mémoire : pas relu à chaque requête
                 run = self.load(epoch)
                 if run is not None:
                     self._memory = run
@@ -173,9 +177,26 @@ class AromePiStore:
         return removed
 
 
+# Au-delà de ces bornes, ce n'est pas une prévision mais une valeur « manquante » (9999, NaN) ou un fichier abîmé. Elles sont larges exprès :
+# rafale en m/s (record mondial 113), grêle en kg/m2, visibilité en m (plafonnée à 20 000 par Météo-France), type en code d'un octet,
+# pluie de 15 min en mm (record mondial 198). Un peu moins que zéro est permis : c'est l'arrondi de l'empaquetage.
+POSSIBLE = {"gust": (-1.0, 150.0), "hail": (-1.0, 5000.0), "visibility": (-1.0, 50_000.0), "ptype": (-1.0, 255.0), "rain": (-1.0, 500.0)}
+
+
+def check_possible(product: Product, values: np.ndarray) -> None:
+    """`ValueError` si une valeur de la carte est impossible : rangée, elle serait une rafale de 255 km/h (9999) ou de 0 (NaN).
+
+    La carte entière est refusée, comme une carte abîmée : le format gardé n'a pas de valeur « inconnue », et le run précédent est servi."""
+    low, high = POSSIBLE[product.key]
+    least, most = float(values.min()), float(values.max())  # NaN s'il y en a un seul
+    if not (low <= least and most <= high):
+        raise ValueError(f"carte {product.key} : valeurs de {least:g} à {most:g}, impossibles")
+
+
 def decode_and_reduce(product: Product, content: bytes) -> tuple[Geometry, np.ndarray]:
     """Une carte GRIB2 décodée puis réduite : la carte entière (7 Mo, 60 Mo de temporaires) n'existe que le temps de cet appel."""
     grid = decode_latlon_simple(content)
+    check_possible(product, grid.values)
     return Geometry.of(grid), reduce_step(product, grid)
 
 
@@ -329,6 +350,7 @@ class AromePiCollector:
         if not self.enabled() or not await asyncio.to_thread(self.due, now):
             return False
         self._last_try = now
+        started = time.monotonic()
         async with _aexclusive(self.store.directory) as mine:
             if not mine:
                 return False
@@ -342,6 +364,8 @@ class AromePiCollector:
                 self.last_error = redact_secret(f"{type(exc).__name__}: {exc}", self._settings)[:300]
                 log.warning("AROME-PI : %s", self.last_error)
                 return False
+            finally:  # l'attente se compte depuis la fin : une lecture qui échoue après 6 min ne repart pas aussitôt
+                self._last_try = now + (time.monotonic() - started)
 
     async def _fetch_new(self, now: float) -> bool:
         epochs = await asyncio.to_thread(self.store.epochs)
@@ -361,5 +385,9 @@ class AromePiCollector:
     async def run_forever(self) -> None:
         """Tâche de fond : une vérification par minute, un téléchargement seulement quand un run est dû."""
         while True:
-            await self.refresh()
+            try:
+                await self.refresh()
+            except Exception as exc:  # disque plein ou illisible avant la lecture : la tâche de fond doit survivre et réessayer
+                self.last_error = redact_secret(str(exc) or type(exc).__name__, self._settings)[:300]
+                log.warning("AROME-PI : vérification interrompue : %s", self.last_error)
             await asyncio.sleep(60)

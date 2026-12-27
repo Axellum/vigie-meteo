@@ -53,6 +53,16 @@ COLUMNS = {
     "FFM": "wind_mean_ms",
     "FXI": "gust_ms",
 }
+# Hors de ces bornes, une valeur ne peut pas être une mesure (repère manquant comme -999, unité changée, `nan`) : elle est inconnue. Elles sont plus
+# larges que les records mondiaux (1 825 mm en 24 h à La Réunion, -89 et +57 °C, 113 m/s) pour ne jamais écarter un vrai extrême.
+POSSIBLE = {
+    "rain_mm": (0.0, 2000.0),
+    "tmin_c": (-90.0, 60.0),
+    "tmax_c": (-90.0, 60.0),
+    "tmean_c": (-90.0, 60.0),
+    "wind_mean_ms": (0.0, 120.0),
+    "gust_ms": (0.0, 120.0),
+}
 DOUBTFUL = "2"  # « donnée douteuse en cours de vérification » (descriptif des données quotidiennes de base)
 
 
@@ -86,7 +96,8 @@ def _number(raw: str) -> float | None:
 
 
 def parse_daily_csv(text: str) -> list[StationDay]:
-    """Les jours d'un CSV de commande quotidienne, du plus ancien au plus récent. Une valeur au code qualité 2 est écartée et nommée dans `doubtful`.
+    """Les jours d'un CSV de commande quotidienne, du plus ancien au plus récent. Une valeur au code qualité 2 est écartée et nommée dans `doubtful` ;
+    une valeur impossible (`POSSIBLE`) est écartée sans y être nommée : ce n'est pas Météo-France qui la dit douteuse.
 
     `ValueError` si le texte n'est pas ce fichier (page de maintenance, colonnes renommées) : ce n'est pas une station sans mesure."""
     reader = csv.DictReader(io.StringIO(text.lstrip("﻿")), delimiter=";")
@@ -109,6 +120,10 @@ def parse_daily_csv(text: str) -> list[StationDay]:
             if value is not None and (row.get("Q" + column) or "").strip() == DOUBTFUL:
                 value = None
                 doubtful.append(field)
+            low, high = POSSIBLE[field]
+            if value is not None and not low <= value <= high:
+                log.warning("DPClim : %s impossible (%s) le %s, écartée", column, value, day)
+                value = None
             values[field] = value
         days.append(StationDay(date=day, doubtful=doubtful, **values))
     days.sort(key=lambda d: d.date)
