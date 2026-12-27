@@ -15,7 +15,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.cache import CacheStore
-from app.collectors.dpclim import BusyError, StationDailyCollector, UpstreamError, last_available_day, parse_daily_csv
+from app.collectors.dpclim import (
+    COLUMNS,
+    BusyError,
+    StationDailyCollector,
+    UpstreamError,
+    last_available_day,
+    parse_daily_csv,
+)
 from app.collectors.forests import ForestsCollector, parse_forests_csv
 from app.config import Settings
 from app.main import create_app
@@ -55,6 +62,29 @@ def test_a_doubtful_value_is_withheld_and_named() -> None:
     assert last.gust_ms is None  # 26,1 m/s au code qualité 2 : « douteuse en cours de vérification »
     assert last.doubtful == ["gust_ms"]
     assert parse_daily_csv(CLIM_CSV)[0].doubtful == []
+
+
+@pytest.mark.parametrize(
+    ("column", "raw", "expected"),
+    [
+        ("RR", "-5,0", None),
+        ("RR", "nan", None),
+        ("RR", "0,0", 0.0),
+        ("RR", "1825,0", 1825.0),  # le record mondial en 24 h, à La Réunion
+        ("TN", "-999,9", None),
+        ("TN", "-60,2", -60.2),
+        ("TX", "999", None),
+        ("TX", "288,1", None),  # des kelvins
+        ("TM", "inf", None),
+        ("FFM", "-1", None),
+        ("FXI", "999", None),
+        ("FXI", "72,0", 72.0),
+    ],
+)
+def test_a_value_that_cannot_be_a_measure_is_unknown(column: str, raw: str, expected: float | None) -> None:
+    (day,) = parse_daily_csv(f"POSTE;DATE;{column};Q{column}\n1;20261117;{raw};1\n")
+    assert getattr(day, COLUMNS[column]) == expected
+    assert day.doubtful == []  # ce n'est pas Météo-France qui la dit douteuse
 
 
 def test_parse_ignores_a_header_only_file_and_a_row_with_a_bad_date() -> None:
