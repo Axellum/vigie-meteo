@@ -25,7 +25,7 @@ from app.collectors.ensemble import (
     ProbabilityStore,
     run_candidates,
 )
-from app.collectors.grib2 import LatLonGrid
+from app.collectors.grib2 import LatLonGrid, decode_latlon_simple
 from app.config import Settings
 from app.ensemble_grid import GridGeometry, ProbabilityRun, crop_to_box, pool_mean, to_percent
 from app.main import create_app
@@ -377,6 +377,33 @@ async def test_pe_arpege_counts_the_members_above_each_threshold(tmp_path: Path)
     assert point["rain_1mm"][24] == 0 and point["rain_20mm"][72] == 0
     corner = run.point(41.0, -6.0)
     assert corner is not None and corner["rain_20mm"][24] == 20  # 7 membres sur 35
+
+
+@pytest.mark.parametrize("value", [9999.0, float("nan"), -999.0])
+async def test_pe_arpege_a_member_with_an_impossible_rain_is_never_counted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: float) -> None:
+    from app.collectors import ensemble
+
+    collector = arpege_collector(tmp_path, FakePearpWcs())
+    assert await collector.refresh(NOW_PEARP) is True
+    maps = [0]
+
+    def decode(content: bytes) -> LatLonGrid:
+        grid = decode_latlon_simple(content)
+        maps[0] += 1
+        if maps[0] == 12:  # un nœud, dans une seule carte d'un seul membre
+            node = grid.index(*PARIS_A)
+            assert node is not None
+            grid.values[node] = value
+        return grid
+
+    monkeypatch.setattr(ensemble, "decode_latlon_simple", decode)
+    assert await collector.refresh(NOW_PEARP + 6 * 3600) is False
+    assert collector.last_error is not None and "impossible" in collector.last_error
+    kept = collector.store.latest()
+    assert kept is not None and kept.run == datetime(2026, 11, 18, 6, tzinfo=UTC)  # le run précédent reste servi
+    assert await collector.refresh(NOW_PEARP + 6 * 3600 + 400) is True  # la carte est redemandée, bonne cette fois
+    run = collector.store.latest()
+    assert run is not None and run.point(*PARIS_A)["rain_1mm"][48] == round(100 * 34 / 35)  # type: ignore[index]
 
 
 async def test_pe_arpege_retries_the_intermittent_400_and_counts_each_member_once(tmp_path: Path) -> None:
