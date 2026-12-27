@@ -71,8 +71,10 @@ async def test_yesterdays_maps_are_not_stored_as_todays_run(
     monkeypatch.setattr(aromepi.asyncio, "sleep", no_wait)
     run = now.replace(hour=6 if make is _pearp else 9, minute=0)
     written = [run - timedelta(days=1)]
+    asked: list[str] = []
 
     def portal(request: httpx.Request) -> httpx.Response:
+        asked.append(str(request.url))
         return httpx.Response(200, content=dated(MESSAGE, written[0]))
 
     cfg = Settings(METEO_DB_PATH=str(tmp_path / "c.db"), METEOFRANCE_API_KEY="essai")  # type: ignore[call-arg]
@@ -81,6 +83,7 @@ async def test_yesterdays_maps_are_not_stored_as_todays_run(
         assert await collector.refresh(now.timestamp()) is False
         assert "carte du run 2026-11-17" in (collector.last_error or "")
         assert collector.store.latest() is None
+        assert len(asked) == len(set(asked))  # la même carte n'est pas redemandée aussitôt
         written[0] = run
         assert await collector.refresh(now.timestamp() + ensemble.RETRY_EVERY_S + 60) is True
         kept = collector.store.latest()

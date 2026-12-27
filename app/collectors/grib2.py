@@ -70,8 +70,12 @@ def check_layout(scan: int, di: float, dj: float) -> None:
         raise ValueError("pas de la grille GRIB2 absent ou impossible")
 
 
+class WrongRunError(ValueError):
+    """La carte reçue est celle d'un autre run : la redemander aussitôt rendrait la même."""
+
+
 def check_run(data: bytes, run: datetime) -> None:
-    """`ValueError` si la date de référence écrite dans le message (section 1) n'est pas celle du run demandé.
+    """`WrongRunError` si la date de référence écrite dans le message (section 1) n'est pas celle du run demandé.
 
     Sans cela, une carte de la veille serait rangée et servie comme celle du run demandé. Une date absente (que des zéros) ou illisible ne
     prouve rien : le message est laissé au décodeur."""
@@ -82,7 +86,7 @@ def check_run(data: bytes, run: datetime) -> None:
     except ValueError:
         return
     if found != run:
-        raise ValueError(f"carte du run {found:%Y-%m-%d %H:%M} UTC reçue pour celui de {run.astimezone(UTC):%Y-%m-%d %H:%M} UTC")
+        raise WrongRunError(f"carte du run {found:%Y-%m-%d %H:%M} UTC reçue pour celui de {run.astimezone(UTC):%Y-%m-%d %H:%M} UTC")
 
 
 def decode_latlon_simple(data: bytes) -> LatLonGrid:

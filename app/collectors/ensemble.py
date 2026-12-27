@@ -65,7 +65,7 @@ from typing import IO, Any, TypeVar
 import httpx
 import numpy as np
 
-from app.collectors.grib2 import LatLonGrid, check_run, decode_latlon_simple
+from app.collectors.grib2 import LatLonGrid, WrongRunError, check_run, decode_latlon_simple
 from app.collectors.radar import _aexclusive
 from app.config import Settings, redact_secret
 from app.ensemble_grid import GridGeometry, ProbabilityRun, crop_to_box, pool_mean, to_percent
@@ -499,7 +499,7 @@ class _EnsembleCollector:
                 check_run(resp.content, run)
                 async with self._decode_lock:
                     return await asyncio.to_thread(decode_latlon_simple, resp.content)
-            except RunIncompleteError:
+            except (RunIncompleteError, WrongRunError):
                 raise
             except (httpx.HTTPError, ValueError) as exc:
                 last = exc

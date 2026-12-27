@@ -38,7 +38,7 @@ import httpx
 import numpy as np
 
 from app.aromepi_grid import STEP_SECONDS, STEPS, AromePiRun, Geometry, pool_code, pool_max, pool_mean, pool_min
-from app.collectors.grib2 import LatLonGrid, check_run, decode_latlon_simple
+from app.collectors.grib2 import LatLonGrid, WrongRunError, check_run, decode_latlon_simple
 from app.collectors.radar import _aexclusive
 from app.config import Settings, redact_secret
 
@@ -268,7 +268,7 @@ class AromePiCollector:
                 check_run(resp.content, run)
                 async with self._decode_lock:
                     return await asyncio.to_thread(decode_and_reduce, product, resp.content)
-            except RunIncompleteError:
+            except (RunIncompleteError, WrongRunError):
                 raise
             except (httpx.HTTPError, ValueError) as exc:
                 last = exc
