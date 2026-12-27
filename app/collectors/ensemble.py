@@ -65,7 +65,7 @@ from typing import IO, Any, TypeVar
 import httpx
 import numpy as np
 
-from app.collectors.grib2 import LatLonGrid, WrongRunError, check_run, decode_latlon_simple
+from app.collectors.grib2 import LatLonGrid, decode_latlon_simple
 from app.collectors.radar import _aexclusive
 from app.config import Settings, redact_secret
 from app.ensemble_grid import GridGeometry, ProbabilityRun, crop_to_box, pool_mean, to_percent
@@ -477,7 +477,7 @@ class _EnsembleCollector:
                 best = (epoch, count)
         return datetime.fromtimestamp(best[0], tz=UTC) if best else None
 
-    async def _grid(self, service_url: str, coverage: str, run: datetime, seconds: int, bbox: bool = True) -> LatLonGrid:
+    async def _grid(self, service_url: str, coverage: str, seconds: int, bbox: bool = True) -> LatLonGrid:
         """La carte d'une échéance (`seconds` après le run), décodée. `RunIncompleteError` quand elle n'est pas publiée.
 
         `bbox=False` : toute la grille du service, sans `subset` de latitude ni de longitude (voir `PeArpegeCollector`)."""
@@ -500,10 +500,9 @@ class _EnsembleCollector:
                 if resp.status_code in (400, 404):
                     raise RunIncompleteError(f"échéance +{seconds // 3600} h de {coverage[:40]} pas encore publiée")
                 resp.raise_for_status()
-                check_run(resp.content, run)
                 async with self._decode_lock:
                     return await asyncio.to_thread(decode_latlon_simple, resp.content)
-            except (RunIncompleteError, WrongRunError):
+            except RunIncompleteError:
                 raise
             except (httpx.HTTPError, ValueError) as exc:
                 last = exc
@@ -683,7 +682,7 @@ class PeAromeCollector(_EnsembleCollector):
             if (product.key, hour) in self._partial:
                 return
             async with sem:
-                grid = await self._grid(self._settings.meteofrance_pearome_url, product.coverage.format(run=run_stamp(run)), run, hour * 3600)
+                grid = await self._grid(self._settings.meteofrance_pearome_url, product.coverage.format(run=run_stamp(run)), hour * 3600)
             least, most = float(grid.values.min()), float(grid.values.max())  # NaN s'il y en a un seul
             if not (-NOISE_PCT <= least and most <= 100 + NOISE_PCT):
                 # Bornée, une valeur « manquante » deviendrait 100 % (9999) ou 0 % (NaN) ; la carte est refusée, le run précédent reste servi.
@@ -796,7 +795,7 @@ class PeArpegeCollector(_EnsembleCollector):
                 # Toute l'Europe (772 Ko) puis découpe ici : avec un `subset` de latitude et de longitude, le service répond
                 # « Lat and long parameters are not allowed » deux fois sur trois (mesuré le 18/11, jusqu'à 7 de suite), sans jamais
                 # le faire sans emprise (20 sur 20).
-                full = await self._grid(self._member_url(member), ARPEGE_COVERAGE.format(run=run_stamp(run)), run, hour * 3600, bbox=False)
+                full = await self._grid(self._member_url(member), ARPEGE_COVERAGE.format(run=run_stamp(run)), hour * 3600, bbox=False)
             grid = await asyncio.to_thread(crop_to_box, full, 41.0, -6.0, 51.5, 10.5)
             least, most = float(grid.values.min()), float(grid.values.max())  # NaN s'il y en a un seul
             if not (ARPEGE_POSSIBLE_MM[0] <= least and most <= ARPEGE_POSSIBLE_MM[1]):
