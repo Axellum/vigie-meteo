@@ -66,6 +66,29 @@ KEYS: dict[str, FieldKey] = {
 OPTIONAL_AT_ZERO = {"gust", "cloud", "rain"}  # absents de l'échéance 0 (relevé le 18/11/2026)
 
 
+# Au-delà de ces bornes (unités de `VARIABLES` ; la pression est rangée moins 1 000 hPa, la pluie est ici un cumul de 48 h au plus), ce n'est pas
+# une prévision mais une valeur « manquante » (9999, NaN) ou un champ abîmé. Elles sont larges exprès, l'arrondi de l'empaquetage peut
+# passer un peu sous zéro.
+POSSIBLE: dict[str, tuple[float, float]] = {
+    "temperature_c": (-90.0, 70.0),
+    "humidity_pct": (-2.0, 102.0),
+    "wind_kmh": (-1.0, 540.0),
+    "wind_direction_deg": (-1.0, 361.0),
+    "gust_kmh": (-1.0, 540.0),
+    "pressure_hpa": (-200.0, 100.0),
+    "cloud_cover_pct": (-2.0, 102.0),
+    "precip_mm": (-1.0, 5000.0),
+}
+# Ce que l'arrondi de l'empaquetage laisse dépasser (100,57 %, un vent de -0,02) est ramené au bord : vigie-api refuse toute la réponse sinon.
+EDGES: dict[str, tuple[float, float | None]] = {
+    "humidity_pct": (0.0, 100.0),
+    "wind_kmh": (0.0, None),
+    "wind_direction_deg": (0.0, 360.0),
+    "gust_kmh": (0.0, None),
+    "cloud_cover_pct": (0.0, 100.0),
+}
+
+
 class RunIncompleteError(LookupError):
     """Une échéance du run n'est pas encore publiée."""
 
@@ -129,7 +152,13 @@ def extract_step(content: bytes, run: datetime, lead: int, territory: Territory)
         )
         for k, plane in enumerate(planes):
             if plane is not None:
-                stack[:, :, k] = convert[k](plane)
+                values = convert[k](plane)
+                low, high = POSSIBLE[VARIABLES[k]]
+                least, most = float(values.min()), float(values.max())  # NaN s'il y en a un seul
+                if not (low <= least and most <= high):
+                    # Le fichier entier est refusé : laissée inconnue, une heure manquerait sans bruit au total de pluie du jour.
+                    raise ValueError(f"{VARIABLES[k]} de {least:g} à {most:g} dans {window.name} à l'échéance {lead} h : impossible")
+                stack[:, :, k] = np.clip(values, *EDGES[VARIABLES[k]]) if VARIABLES[k] in EDGES else values
         out[window.name] = stack
         crops[window.name] = crop
     return out, crops
