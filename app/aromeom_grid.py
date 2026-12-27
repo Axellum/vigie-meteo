@@ -212,7 +212,7 @@ class AromeOmStore:
             for name, c in meta.items():
                 if name in WINDOWS_BY_NAME:
                     series[name] = WindowSeries(WINDOWS_BY_NAME[name], Crop(**c), np.load(folder / f"{name}.npy", mmap_mode="r"))
-        except (FileNotFoundError, ValueError, KeyError, OSError, TypeError):
+        except (ValueError, KeyError, OSError, TypeError, EOFError):  # EOFError : fichier vide
             return None
         return AromeOmRun(datetime.fromtimestamp(epoch, tz=UTC), folder, series)
 
