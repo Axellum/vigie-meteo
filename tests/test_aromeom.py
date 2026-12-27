@@ -198,7 +198,7 @@ def test_a_file_with_an_impossible_value_in_a_window_is_refused(monkeypatch: pyt
     from app.collectors import aromeom
 
     real = aromeom.decode_fields
-    crop = extract_step(sp1(6), 6, TERRITORIES[0])[1]["guadeloupe-martinique"]
+    crop = extract_step(sp1(6), RUN, 6, TERRITORIES[0])[1]["guadeloupe-martinique"]
     spot = [(crop.j0 + 5, crop.i0 + 5)]
 
     def decode(content: bytes, wanted: set):  # type: ignore[no-untyped-def,type-arg]
@@ -209,9 +209,9 @@ def test_a_file_with_an_impossible_value_in_a_window_is_refused(monkeypatch: pyt
 
     monkeypatch.setattr(aromeom, "decode_fields", decode)
     with pytest.raises(ValueError, match="impossible"):
-        extract_step(sp1(6), 6, TERRITORIES[0])
+        extract_step(sp1(6), RUN, 6, TERRITORIES[0])
     spot[0] = (0, 0)  # en pleine mer, hors de toutes les fenêtres : jamais servi, sans importance
-    extract_step(sp1(6), 6, TERRITORIES[0])
+    extract_step(sp1(6), RUN, 6, TERRITORIES[0])
 
 
 @pytest.mark.parametrize(
@@ -233,7 +233,7 @@ def test_the_noise_of_the_packing_is_brought_back_to_the_edge(monkeypatch: pytes
 
     monkeypatch.setattr(aromeom, "decode_fields", decode)
     k = ("t", "rh", "ff", "dd", "gust", "pmsl", "cloud", "rain").index(name)
-    stack = extract_step(sp1(6), 6, TERRITORIES[0])[0]["guadeloupe-martinique"]
+    stack = extract_step(sp1(6), RUN, 6, TERRITORIES[0])[0]["guadeloupe-martinique"]
     assert stack[5, 5, k] == expected
 
 
